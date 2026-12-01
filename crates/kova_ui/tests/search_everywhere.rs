@@ -342,3 +342,220 @@ fn search_everywhere_modal_supports_option_chars_actions_and_escape() {
     assert_eq!(modal.hits().len(), 0);
     assert_eq!(modal.query().text(), "");
 }
+
+fn case_search_entries() -> Vec<SearchEntry> {
+    let mut entries = sample_entries();
+    entries.extend([
+        SearchEntry {
+            kind: SearchEntryKind::Class,
+            title: "WebClientProcessor".to_owned(),
+            subtitle: "Class · WebClientProcessor.java:1".to_owned(),
+            match_text: "WebClientProcessor".to_owned(),
+            icon: "C",
+            shortcut_hint: None,
+            target: SearchTarget::Symbol {
+                path: Some(PathBuf::from(
+                    "src/main/java/com/kitopi/WebClientProcessor.java",
+                )),
+                line: 1,
+                col: 1,
+            },
+        },
+        SearchEntry {
+            kind: SearchEntryKind::Class,
+            title: "webClientProcessor".to_owned(),
+            subtitle: "Class · webClientProcessor.java:1".to_owned(),
+            match_text: "webClientProcessor".to_owned(),
+            icon: "C",
+            shortcut_hint: None,
+            target: SearchTarget::Symbol {
+                path: Some(PathBuf::from(
+                    "src/main/java/com/kitopi/webClientProcessor.java",
+                )),
+                line: 1,
+                col: 1,
+            },
+        },
+        SearchEntry {
+            kind: SearchEntryKind::File,
+            title: "WebClientProcessor.java".to_owned(),
+            subtitle: "src/main/java/com/kitopi".to_owned(),
+            match_text: "src/main/java/com/kitopi/WebClientProcessor.java".to_owned(),
+            icon: "F",
+            shortcut_hint: None,
+            target: SearchTarget::File {
+                path: PathBuf::from("src/main/java/com/kitopi/WebClientProcessor.java"),
+                line: None,
+            },
+        },
+        SearchEntry {
+            kind: SearchEntryKind::File,
+            title: "web_client_processor.rs".to_owned(),
+            subtitle: "crates/kova_ui/src".to_owned(),
+            match_text: "crates/kova_ui/src/web_client_processor.rs".to_owned(),
+            icon: "F",
+            shortcut_hint: None,
+            target: SearchTarget::File {
+                path: PathBuf::from("crates/kova_ui/src/web_client_processor.rs"),
+                line: None,
+            },
+        },
+        SearchEntry {
+            kind: SearchEntryKind::Symbol,
+            title: "webClientProcessor".to_owned(),
+            subtitle: "Method · WebClientProcessor.java:12".to_owned(),
+            match_text: "webClientProcessor".to_owned(),
+            icon: "m",
+            shortcut_hint: None,
+            target: SearchTarget::Symbol {
+                path: Some(PathBuf::from(
+                    "src/main/java/com/kitopi/WebClientProcessor.java",
+                )),
+                line: 12,
+                col: 10,
+            },
+        },
+    ]);
+    entries
+}
+
+fn type_shift_letters(modal: &mut SearchEverywhereState, letters: &str) {
+    for ch in letters.chars() {
+        assert_eq!(
+            modal.handle_key(&ks(&format!("shift-{}", ch.to_ascii_lowercase()))),
+            SearchKeyOutcome::Consumed
+        );
+    }
+}
+
+#[test]
+fn typing_uppercase_sequences_with_shift_never_triggers_double_shift_and_filters_all_scopes() {
+    let t0 = Instant::now();
+    let search_ctx = DispatchContext {
+        leaf: FocusContext::SearchEverywhere,
+        vim_enabled: false,
+        editor_read_only: false,
+    };
+
+    let entries = case_search_entries();
+    let mut layer = KeyDispatchLayer::new(Platform::MacOs);
+    let mut modal = SearchEverywhereState::new();
+    modal.open(entries.clone());
+
+    // Sequence 1: Shift↓ -> W -> Shift↑ -> Shift↓ -> C -> Shift↑ (repeated Shift taps interleaved
+    // with uppercase typing must NEVER trigger OpenSearchEverywhere / scope switch).
+    for (idx, stroke) in [ks("shift-w"), ks("shift-c")].into_iter().enumerate() {
+        let base = t0 + Duration::from_millis(u64::try_from(idx).unwrap_or(0) * 80);
+        assert_eq!(
+            layer.dispatch_modifiers_changed(gpui::Modifiers::shift(), false, search_ctx, base),
+            DispatchOutcome::Unhandled
+        );
+        layer.cancel_modifier_tap();
+        assert_eq!(modal.handle_key(&stroke), SearchKeyOutcome::Consumed);
+        assert_eq!(
+            layer.dispatch_modifiers_changed(
+                gpui::Modifiers::none(),
+                false,
+                search_ctx,
+                base + Duration::from_millis(25),
+            ),
+            DispatchOutcome::Unhandled
+        );
+    }
+    assert_eq!(modal.scope(), SearchScope::All);
+    assert_eq!(modal.query().text(), "WC");
+
+    // Sequence 2: Shift↓ -> W -> C -> P -> Shift↑ (continuous Shift held across WCP).
+    assert_eq!(
+        modal.handle_key(&ks("cmd-backspace")),
+        SearchKeyOutcome::Consumed
+    );
+    let seq2_start = t0 + Duration::from_millis(300);
+    assert_eq!(
+        layer.dispatch_modifiers_changed(gpui::Modifiers::shift(), false, search_ctx, seq2_start),
+        DispatchOutcome::Unhandled
+    );
+    for stroke in [ks("shift-w"), ks("shift-c"), ks("shift-p")] {
+        layer.cancel_modifier_tap();
+        assert_eq!(modal.handle_key(&stroke), SearchKeyOutcome::Consumed);
+    }
+    assert_eq!(
+        layer.dispatch_modifiers_changed(
+            gpui::Modifiers::none(),
+            false,
+            search_ctx,
+            seq2_start + Duration::from_millis(90),
+        ),
+        DispatchOutcome::Unhandled
+    );
+    assert_eq!(modal.scope(), SearchScope::All);
+    assert_eq!(modal.query().text(), "WCP");
+    for expected in [
+        "WebClientProcessor",
+        "WebClientProcessor.java",
+        "webClientProcessor",
+        "web_client_processor.rs",
+    ] {
+        assert!(
+            modal.hits().iter().any(|h| h.entry.title == expected),
+            "All scope WCP should include {expected}"
+        );
+    }
+
+    // Check Classes, Files, Symbols tabs with WCP query.
+    assert_eq!(modal.handle_key(&ks("tab")), SearchKeyOutcome::Consumed);
+    assert_eq!(modal.scope(), SearchScope::Classes);
+    assert_eq!(modal.hits()[0].entry.title, "WebClientProcessor");
+
+    assert_eq!(modal.handle_key(&ks("tab")), SearchKeyOutcome::Consumed);
+    assert_eq!(modal.scope(), SearchScope::Files);
+    assert!(
+        modal
+            .hits()
+            .iter()
+            .any(|h| h.entry.title == "WebClientProcessor.java")
+    );
+    assert!(
+        modal
+            .hits()
+            .iter()
+            .any(|h| h.entry.title == "web_client_processor.rs")
+    );
+
+    assert_eq!(modal.handle_key(&ks("tab")), SearchKeyOutcome::Consumed);
+    assert_eq!(modal.scope(), SearchScope::Symbols);
+    assert_eq!(modal.hits()[0].entry.title, "webClientProcessor");
+}
+
+#[test]
+fn typing_uppercase_without_key_char_filters_actions_and_all_scopes() {
+    let entries = case_search_entries();
+    let mut modal = SearchEverywhereState::new();
+    modal.open(entries.clone());
+
+    modal.set_scope(SearchScope::Actions);
+    type_shift_letters(&mut modal, "settings");
+    assert_eq!(modal.query().text(), "SETTINGS");
+    assert!(
+        modal
+            .hits()
+            .iter()
+            .any(|h| h.entry.target == SearchTarget::Action(ShellAction::OpenSettings))
+    );
+
+    modal.open(entries);
+    type_shift_letters(&mut modal, "webclientpr");
+    assert_eq!(modal.query().text(), "WEBCLIENTPR");
+    assert!(
+        modal
+            .hits()
+            .iter()
+            .any(|h| h.entry.title == "WebClientProcessor")
+    );
+    assert!(
+        modal
+            .hits()
+            .iter()
+            .any(|h| h.entry.title == "WebClientProcessor.java")
+    );
+}

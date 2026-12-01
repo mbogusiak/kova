@@ -145,6 +145,8 @@ pub struct SymbolSearchHit {
 const EXACT_NAME_BONUS: u32 = 500;
 /// Ranking bonus for a simple name that starts with the typed pattern.
 const PREFIX_NAME_BONUS: u32 = 200;
+/// Ranking bonus when a query with uppercase letters also matches case-sensitively (`Smart`).
+const CASE_MATCH_BONUS: u32 = 80;
 /// Ranking penalty for `@Deprecated` types and members.
 const DEPRECATION_PENALTY: u32 = 150;
 /// Snapshots with at least this many types are scored on several threads.
@@ -195,19 +197,78 @@ impl QueryScratch {
         }
     }
 
-    /// Runs `pattern` against `haystack` and returns the sorted,
-    /// deduplicated 0-based character indices.
-    fn match_indices(&mut self, pattern: &Pattern, haystack: Utf32Str<'_>) -> Vec<u32> {
-        self.indices.clear();
-        if pattern
-            .indices(haystack, &mut self.matcher, &mut self.indices)
-            .is_none()
+    /// Runs `pattern` against `haystack` (preferring case-sensitive `Smart` indices when present
+    /// and matching, otherwise falling back to `Ignore`) and returns sorted, deduplicated 0-based
+    /// character indices.
+    fn match_dual_indices(&mut self, pattern: &DualPattern, haystack: Utf32Str<'_>) -> Vec<u32> {
+        pattern.match_indices(haystack, &mut self.matcher, &mut self.indices)
+    }
+
+    /// UTF-32-converts `text` in `self.utf32_buf` and returns sorted, deduplicated 0-based
+    /// character indices via [`DualPattern::match_indices`].
+    fn match_dual_indices_str(&mut self, pattern: &DualPattern, text: &str) -> Vec<u32> {
+        self.utf32_buf.clear();
+        let haystack = Utf32Str::new(text, &mut self.utf32_buf);
+        pattern.match_indices(haystack, &mut self.matcher, &mut self.indices)
+    }
+}
+
+/// Case-insensitive `nucleo-matcher` pattern paired with an optional `Smart` pattern when the
+/// query contains uppercase characters, enabling exact/CamelCase ranking bonus and highlights.
+struct DualPattern {
+    ignore: Pattern,
+    smart: Option<Pattern>,
+}
+
+impl DualPattern {
+    fn new(pattern: &str) -> Self {
+        Self {
+            ignore: fuzzy_ignore(pattern),
+            smart: pattern.chars().any(char::is_uppercase).then(|| {
+                Pattern::new(
+                    pattern,
+                    CaseMatching::Smart,
+                    Normalization::Smart,
+                    AtomKind::Fuzzy,
+                )
+            }),
+        }
+    }
+
+    fn score(&self, haystack: Utf32Str<'_>, matcher: &mut Matcher) -> Option<u32> {
+        let base = self.ignore.score(haystack, matcher)?;
+        if let Some(smart) = &self.smart
+            && smart.score(haystack, matcher).is_some()
         {
+            return Some(base.saturating_add(CASE_MATCH_BONUS));
+        }
+        Some(base)
+    }
+
+    fn match_indices(
+        &self,
+        haystack: Utf32Str<'_>,
+        matcher: &mut Matcher,
+        indices: &mut Vec<u32>,
+    ) -> Vec<u32> {
+        let found = if let Some(smart) = &self.smart {
+            indices.clear();
+            if smart.indices(haystack, matcher, indices).is_some() {
+                true
+            } else {
+                indices.clear();
+                self.ignore.indices(haystack, matcher, indices).is_some()
+            }
+        } else {
+            indices.clear();
+            self.ignore.indices(haystack, matcher, indices).is_some()
+        };
+        if !found {
             return Vec::new();
         }
-        self.indices.sort_unstable();
-        self.indices.dedup();
-        self.indices.clone()
+        indices.sort_unstable();
+        indices.dedup();
+        indices.clone()
     }
 }
 
@@ -240,8 +301,9 @@ impl JvmQueryEngine {
         }
 
         let parsed = parse_class_query(raw_query);
-        let type_pattern = (!parsed.type_pattern.is_empty()).then(|| fuzzy(&parsed.type_pattern));
-        let pkg_pattern = parsed.package_filter.as_deref().map(fuzzy);
+        let type_pattern =
+            (!parsed.type_pattern.is_empty()).then(|| DualPattern::new(&parsed.type_pattern));
+        let pkg_pattern = parsed.package_filter.as_deref().map(fuzzy_ignore);
 
         let query = ClassQuery {
             type_pattern: type_pattern.as_ref(),
@@ -296,7 +358,9 @@ impl JvmQueryEngine {
             .filter_map(|&(score, idx)| {
                 let ty = types.get(idx)?;
                 let matched_char_indices = match (&type_pattern, snapshot.simple_name_utf32(idx)) {
-                    (Some(pattern), Some(name)) => scratch.match_indices(pattern, name.slice(..)),
+                    (Some(pattern), Some(name)) => {
+                        scratch.match_dual_indices(pattern, name.slice(..))
+                    }
                     _ => Vec::new(),
                 };
                 Some(ClassSearchHit {
@@ -345,9 +409,9 @@ impl JvmQueryEngine {
             return Vec::new();
         }
 
-        let member_pattern = fuzzy(&member_query);
-        let owner_pattern = owner_query.as_deref().map(fuzzy);
-        let pkg_pattern = pkg_query.as_deref().map(fuzzy);
+        let member_pattern = DualPattern::new(&member_query);
+        let owner_pattern = owner_query.as_deref().map(DualPattern::new);
+        let pkg_pattern = pkg_query.as_deref().map(fuzzy_ignore);
 
         // (score, global member index, owner type index)
         let mut candidates: Vec<(u32, usize, usize)> = Vec::new();
@@ -427,7 +491,7 @@ impl JvmQueryEngine {
 fn build_symbol_hits(
     snapshot: &JvmIndexSnapshot,
     candidates: &[(u32, usize, usize)],
-    member_pattern: &Pattern,
+    member_pattern: &DualPattern,
     scratch: &mut QueryScratch,
 ) -> Vec<SymbolSearchHit> {
     let all_members = snapshot.members();
@@ -437,12 +501,7 @@ fn build_symbol_hits(
         .filter_map(|&(score, member_idx, ty_idx)| {
             let member = all_members.get(member_idx)?;
             let ty = types.get(ty_idx)?;
-            scratch.utf32_buf.clear();
-            let haystack = Utf32Str::new(&member.name, &mut scratch.utf32_buf);
-            scratch.indices.clear();
-            member_pattern.indices(haystack, &mut scratch.matcher, &mut scratch.indices);
-            scratch.indices.sort_unstable();
-            scratch.indices.dedup();
+            let matched_char_indices = scratch.match_dual_indices_str(member_pattern, &member.name);
             Some(SymbolSearchHit {
                 owner_fqcn: ty.fqcn.clone(),
                 owner_simple_name: ty.simple_name.clone(),
@@ -451,7 +510,7 @@ fn build_symbol_hits(
                 display_signature: member.display_signature.clone(),
                 origin: ty.origin.clone(),
                 score,
-                matched_char_indices: scratch.indices.clone(),
+                matched_char_indices,
             })
         })
         .collect()
@@ -459,7 +518,7 @@ fn build_symbol_hits(
 
 /// Compiled *Go to Class* query shared (read-only) by all scoring chunks.
 struct ClassQuery<'a> {
-    type_pattern: Option<&'a Pattern>,
+    type_pattern: Option<&'a DualPattern>,
     type_text: &'a str,
     pkg_pattern: Option<&'a Pattern>,
     options: &'a SearchQueryOptions,
@@ -526,10 +585,10 @@ fn class_select_key(
     )
 }
 
-fn fuzzy(pattern: &str) -> Pattern {
+fn fuzzy_ignore(pattern: &str) -> Pattern {
     Pattern::new(
         pattern,
-        CaseMatching::Smart,
+        CaseMatching::Ignore,
         Normalization::Smart,
         AtomKind::Fuzzy,
     )
@@ -668,5 +727,33 @@ mod tests {
             |a: &i32, b: &i32| b.cmp(a),
         );
         assert_eq!(values, vec![9, 7, 5]);
+    }
+
+    #[test]
+    fn dual_pattern_matches_case_insensitively_and_prefers_smart_case_humps() {
+        let pattern = DualPattern::new("WCP");
+        let mut scratch = QueryScratch::new();
+
+        let mut buf_upper = Vec::new();
+        let upper_score = pattern.score(
+            Utf32Str::new("WebClientProcessor", &mut buf_upper),
+            &mut scratch.matcher,
+        );
+        let mut buf_lower = Vec::new();
+        let lower_score = pattern.score(
+            Utf32Str::new("webClientProcessor", &mut buf_lower),
+            &mut scratch.matcher,
+        );
+        assert!(upper_score.is_some());
+        assert!(lower_score.is_some());
+        assert!(upper_score > lower_score);
+
+        // `Smart` indices win on `WebComponentProcessor` -> [0, 3, 12].
+        let smart_indices = scratch.match_dual_indices_str(&pattern, "WebComponentProcessor");
+        assert_eq!(smart_indices, vec![0, 3, 12]);
+
+        // Fallback to `Ignore` clears any partial buffer and returns clean indices on lowercase.
+        let fallback_indices = scratch.match_dual_indices_str(&pattern, "webClientProcessor");
+        assert_eq!(fallback_indices, vec![0, 3, 9]);
     }
 }

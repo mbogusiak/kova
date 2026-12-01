@@ -116,14 +116,23 @@ fn camel_humps_package_prefix_line_suffix_and_utf8_indices() {
     let mut scratch = QueryScratch::new();
     let opts = SearchQueryOptions::default();
 
-    for query in ["OS", "OrdSer"] {
-        let hits = engine.search_classes(&snap, query, &opts, &mut scratch);
-        assert_eq!(hits.len(), 3, "query {query}");
-        assert_eq!(hits[0].fqcn, "com.example.OrderService", "query {query}");
-    }
-    let os = engine.search_classes(&snap, "OS", &opts, &mut scratch);
-    assert_eq!(os[0].matched_char_indices, vec![0, 5]);
+    let os_hits = engine.search_classes(&snap, "OS", &opts, &mut scratch);
+    assert_eq!(
+        os_hits.len(),
+        4,
+        "query OS includes case-insensitive ŻółćService"
+    );
+    assert_eq!(os_hits[0].fqcn, "com.example.OrderService");
+    assert_eq!(os_hits[0].matched_char_indices, vec![0, 5]);
+    assert!(
+        os_hits
+            .iter()
+            .any(|h| h.fqcn == "com.example.\u{17B}\u{F3}\u{142}\u{107}Service")
+    );
+
     let ord_ser = engine.search_classes(&snap, "OrdSer", &opts, &mut scratch);
+    assert_eq!(ord_ser.len(), 3, "query OrdSer");
+    assert_eq!(ord_ser[0].fqcn, "com.example.OrderService");
     assert_eq!(ord_ser[0].matched_char_indices, vec![0, 1, 2, 5, 6, 7]);
 
     let pkg_hits = engine.search_classes(&snap, "j.u.ArrLi", &opts, &mut scratch);
@@ -453,4 +462,111 @@ fn cancelled_job_reports_cancelled_phase() {
     assert!(job.join());
     assert_eq!(service.phase(), IndexPhase::Cancelled);
     assert!(service.last_metrics().is_none());
+}
+
+#[test]
+fn case_insensitive_and_camelcase_search_classes_and_symbols() {
+    let snap = JvmIndexSnapshot::from_units(&[
+        ParsedClassUnit {
+            ty: make_type(
+                "com.kitopi.WebClientProcessor",
+                project("src/main/java/com/kitopi/WebClientProcessor.java"),
+                false,
+            ),
+            members: vec![make_method(
+                "com.kitopi.WebClientProcessor",
+                "webClientProcessor",
+                false,
+            )],
+        },
+        ParsedClassUnit {
+            ty: make_type(
+                "com.kitopi.webClientProcessor",
+                project("src/main/java/com/kitopi/webClientProcessor.java"),
+                false,
+            ),
+            members: Vec::new(),
+        },
+        ParsedClassUnit {
+            ty: make_type(
+                "com.kitopi.WebComponentProcessor",
+                project("src/main/java/com/kitopi/WebComponentProcessor.java"),
+                false,
+            ),
+            members: Vec::new(),
+        },
+        ParsedClassUnit {
+            ty: make_type(
+                "com.example.OrderService",
+                project("src/main/java/com/example/OrderService.java"),
+                false,
+            ),
+            members: vec![make_method("com.example.OrderService", "placeOrder", false)],
+        },
+    ]);
+
+    let engine = JvmQueryEngine::new();
+    let mut scratch = QueryScratch::new();
+    let opts = SearchQueryOptions::default();
+
+    for query in [
+        "WCP",
+        "wcp",
+        "WebClientPr",
+        "webclientpr",
+        "WEBCLIENTPR",
+        "Webclientpr",
+        "WebClientPR",
+        "C.K.WCP",
+    ] {
+        let hits = engine.search_classes(&snap, query, &opts, &mut scratch);
+        assert!(
+            hits.iter()
+                .any(|h| h.fqcn == "com.kitopi.WebClientProcessor"),
+            "search_classes({query}) should match com.kitopi.WebClientProcessor"
+        );
+        assert_eq!(
+            hits[0].fqcn, "com.kitopi.WebClientProcessor",
+            "search_classes({query}) should rank WebClientProcessor first"
+        );
+    }
+
+    let wcp_hits = engine.search_classes(&snap, "WCP", &opts, &mut scratch);
+    let pos_upper = wcp_hits
+        .iter()
+        .position(|h| h.fqcn == "com.kitopi.WebClientProcessor");
+    let pos_lower = wcp_hits
+        .iter()
+        .position(|h| h.fqcn == "com.kitopi.webClientProcessor");
+    assert!(pos_upper < pos_lower);
+
+    let comp_hit = wcp_hits
+        .iter()
+        .find(|h| h.fqcn == "com.kitopi.WebComponentProcessor")
+        .expect("WebComponentProcessor hit");
+    assert_eq!(comp_hit.matched_char_indices, vec![0, 3, 12]);
+
+    let web_client_pr = engine.search_classes(&snap, "WEBCLIENTPR", &opts, &mut scratch);
+    assert_eq!(
+        web_client_pr[0].matched_char_indices,
+        (0..11).collect::<Vec<u32>>()
+    );
+
+    for query in [
+        "PO",
+        "PLACEORDER",
+        "PlaceOrder",
+        "placeorder",
+        "Orderservice#placeOrder",
+        "Orderservice#PO",
+        "C.E.Orderservice#PLACEORDER",
+    ] {
+        let sym_hits = engine.search_symbols(&snap, query, &opts, &mut scratch);
+        assert!(
+            sym_hits.iter().any(
+                |h| h.owner_fqcn == "com.example.OrderService" && h.member_name == "placeOrder"
+            ),
+            "search_symbols({query}) should match OrderService#placeOrder"
+        );
+    }
 }

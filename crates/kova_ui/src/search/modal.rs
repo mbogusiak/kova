@@ -263,26 +263,12 @@ impl SearchEverywhereState {
             return SearchKeyOutcome::Consumed;
         }
 
-        // `Option+<key>` on macOS (`mods.alt`) produces national letters (e.g. `ą`, `ę`) when
-        // paired with a single character key; ignore named function/navigation keys (`Alt+Up`).
-        let is_character_key = key.chars().count() == 1 || key == "space";
-        if (!mods.alt || is_character_key)
-            && let Some(text) = keystroke.key_char.as_deref()
-            && !text.is_empty()
-            && !text
-                .chars()
-                .any(|ch| ch.is_control() || ('\u{f700}'..='\u{f8ff}').contains(&ch))
-        {
+        let mut utf8_buf = [0u8; 4];
+        if let Some(text) = printable_key_text(keystroke, &mut utf8_buf) {
             if self.query.insert(text) == TextInputEvent::Edited {
                 self.selected = 0;
                 self.recompute();
             }
-            return SearchKeyOutcome::Consumed;
-        }
-
-        if !mods.alt && key == "space" && self.query.insert(" ") == TextInputEvent::Edited {
-            self.selected = 0;
-            self.recompute();
             return SearchKeyOutcome::Consumed;
         }
 
@@ -304,6 +290,47 @@ impl SearchEverywhereState {
         if self.selected >= self.hits.len() {
             self.selected = self.hits.len().saturating_sub(1);
         }
+    }
+}
+
+fn is_pua_or_control(ch: char) -> bool {
+    ch.is_control() || ('\u{f700}'..='\u{f8ff}').contains(&ch)
+}
+
+fn printable_key_text<'a>(
+    keystroke: &'a gpui::Keystroke,
+    utf8_buf: &'a mut [u8; 4],
+) -> Option<&'a str> {
+    let mods = &keystroke.modifiers;
+    let key = keystroke.key.as_str();
+    let is_character_key = key.chars().count() == 1 || key == "space";
+
+    // `Option+<key>` on macOS (`mods.alt`) produces national letters (e.g. `ą`, `ę`) when
+    // paired with a single character key; ignore named function/navigation keys (`Alt+Up`).
+    if (!mods.alt || is_character_key)
+        && let Some(text) = keystroke.key_char.as_deref()
+        && !text.is_empty()
+        && !text.chars().any(is_pua_or_control)
+    {
+        return Some(text);
+    }
+
+    if mods.alt || keystroke.key_char.is_some() {
+        return None;
+    }
+    if key == "space" {
+        return Some(" ");
+    }
+
+    let mut chars = key.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() || is_pua_or_control(ch) {
+        return None;
+    }
+    if mods.shift && ch.is_ascii_lowercase() {
+        Some(ch.to_ascii_uppercase().encode_utf8(utf8_buf))
+    } else {
+        Some(key)
     }
 }
 
@@ -1015,5 +1042,104 @@ mod tests {
                 split: false
             }
         );
+    }
+
+    #[test]
+    fn shift_letter_inserts_uppercase_with_and_without_key_char_while_preserving_other_keys() {
+        let mut modal = SearchEverywhereState::new();
+        modal.open(vec![
+            SearchEntry {
+                kind: SearchEntryKind::Class,
+                title: "WebClientProcessor".to_owned(),
+                subtitle: "Class".to_owned(),
+                match_text: "WebClientProcessor".to_owned(),
+                icon: "C",
+                shortcut_hint: None,
+                target: SearchTarget::File {
+                    path: PathBuf::from("src/WebClientProcessor.java"),
+                    line: None,
+                },
+            },
+            SearchEntry {
+                kind: SearchEntryKind::Symbol,
+                title: "ŻółćHelper".to_owned(),
+                subtitle: "Method · 5".to_owned(),
+                match_text: "ŻółćHelper".to_owned(),
+                icon: "m",
+                shortcut_hint: None,
+                target: SearchTarget::Symbol {
+                    path: None,
+                    line: 5,
+                    col: 1,
+                },
+            },
+        ]);
+
+        // With `key_char` present (`shift-w`, `shift-c`, `shift-p`).
+        for (src, ch) in [("shift-w", "W"), ("shift-c", "C"), ("shift-p", "P")] {
+            assert_eq!(
+                modal.handle_key(&ks_char(src, ch)),
+                SearchKeyOutcome::Consumed
+            );
+        }
+        assert_eq!(modal.query().text(), "WCP");
+        assert_eq!(modal.hits().len(), 1);
+        assert_eq!(modal.hits()[0].entry.title, "WebClientProcessor");
+
+        // Clear and test fallback when `key_char` is `None` (`shift-w` and `W` style strokes).
+        assert_eq!(
+            modal.handle_key(&ks("cmd-backspace")),
+            SearchKeyOutcome::Consumed
+        );
+        assert_eq!(modal.query().text(), "");
+
+        let mut upper_no_char = ks("w");
+        upper_no_char.key = "W".to_owned();
+        assert_eq!(modal.handle_key(&ks("shift-w")), SearchKeyOutcome::Consumed);
+        assert_eq!(modal.handle_key(&ks("shift-c")), SearchKeyOutcome::Consumed);
+        assert_eq!(modal.handle_key(&upper_no_char), SearchKeyOutcome::Consumed);
+        assert_eq!(modal.query().text(), "WCW");
+
+        // `Shift+Backspace` still deletes, `Shift+Tab` switches scope, `Shift+Enter` activates split.
+        assert_eq!(
+            modal.handle_key(&ks("shift-backspace")),
+            SearchKeyOutcome::Consumed
+        );
+        assert_eq!(modal.query().text(), "WC");
+        assert_eq!(
+            modal.handle_key(&ks("shift-tab")),
+            SearchKeyOutcome::Consumed
+        );
+        assert_eq!(modal.scope(), SearchScope::Actions);
+        assert_eq!(modal.handle_key(&ks("tab")), SearchKeyOutcome::Consumed);
+        assert_eq!(modal.scope(), SearchScope::All);
+        assert_eq!(
+            modal.handle_key(&ks("shift-enter")),
+            SearchKeyOutcome::Activate {
+                index: 0,
+                split: true,
+            }
+        );
+
+        // `space` fallback works without `alt`, `alt-space` does not insert space without key_char.
+        assert_eq!(
+            modal.handle_key(&ks("alt-space")),
+            SearchKeyOutcome::Ignored
+        );
+        assert_eq!(modal.handle_key(&ks("space")), SearchKeyOutcome::Consumed);
+        assert_eq!(modal.query().text(), "WC ");
+
+        // `Option+Shift+z` (`Ż`) continues to work via `key_char`.
+        assert_eq!(
+            modal.handle_key(&ks("cmd-backspace")),
+            SearchKeyOutcome::Consumed
+        );
+        assert_eq!(
+            modal.handle_key(&ks_char("alt-shift-z", "Ż")),
+            SearchKeyOutcome::Consumed
+        );
+        assert_eq!(modal.query().text(), "Ż");
+        assert_eq!(modal.hits().len(), 1);
+        assert_eq!(modal.hits()[0].entry.title, "ŻółćHelper");
     }
 }
