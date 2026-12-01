@@ -9,12 +9,12 @@ pub const LEFT_DOCK_MAX_WIDTH_PX: f32 = 520.0;
 /// Default width of the left dock in logical pixels (matches `UiSettings::sidebar_width`).
 pub const LEFT_DOCK_DEFAULT_WIDTH_PX: f32 = 260.0;
 
-/// Minimum width of the right dock (`Structure`) in logical pixels.
+/// Minimum width of the right dock (`Structure` / `Database`) in logical pixels.
 pub const RIGHT_DOCK_MIN_WIDTH_PX: f32 = 220.0;
-/// Maximum width of the right dock (`Structure`) in logical pixels.
-pub const RIGHT_DOCK_MAX_WIDTH_PX: f32 = 360.0;
-/// Default width of the right dock (`Structure`) in logical pixels.
-pub const RIGHT_DOCK_DEFAULT_WIDTH_PX: f32 = 260.0;
+/// Maximum width of the right dock (`Structure` / `Database`) in logical pixels.
+pub const RIGHT_DOCK_MAX_WIDTH_PX: f32 = 520.0;
+/// Default width of the right dock (`Structure` / `Database`) in logical pixels.
+pub const RIGHT_DOCK_DEFAULT_WIDTH_PX: f32 = 280.0;
 
 /// Minimum height of the bottom panel in logical pixels.
 pub const BOTTOM_PANEL_MIN_HEIGHT_PX: f32 = 100.0;
@@ -36,6 +36,8 @@ pub enum DockToolId {
     Problems,
     /// Document symbol structure outline (`Alt+7`).
     Structure,
+    /// Database & Schema Explorer tool window (`Cmd+2` / `Alt+2`, `KOVA-067`).
+    Database,
     /// Integrated terminal tool window (`Alt+F12`).
     Terminal,
     /// `JUnit` Test Runner tool window (`Alt+8`, `KOVA-040`).
@@ -46,7 +48,7 @@ pub enum DockToolId {
 
 impl DockToolId {
     /// All dockable tool window identifiers in canonical order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Project,
         Self::Commit,
         Self::Run,
@@ -55,6 +57,7 @@ impl DockToolId {
         Self::Tests,
         Self::Terminal,
         Self::Structure,
+        Self::Database,
     ];
 
     /// Returns the human-readable title of this tool window.
@@ -66,6 +69,7 @@ impl DockToolId {
             Self::Run => "Run",
             Self::Problems => "Problems",
             Self::Structure => "Structure",
+            Self::Database => "Database",
             Self::Terminal => "Terminal",
             Self::Tests => "Tests",
             Self::Debug => "Debug",
@@ -81,6 +85,7 @@ impl DockToolId {
             Self::Run => "RUN",
             Self::Problems => "PRB",
             Self::Structure => "STR",
+            Self::Database => "DB",
             Self::Terminal => "TRM",
             Self::Tests => "TST",
             Self::Debug => "DBG",
@@ -96,6 +101,7 @@ impl DockToolId {
             Self::Run => "Alt+4",
             Self::Problems => "Alt+6",
             Self::Structure => "Alt+7",
+            Self::Database => "Alt+2",
             Self::Terminal => "Alt+F12",
             Self::Tests => "Alt+8",
             Self::Debug => "Alt+5",
@@ -116,6 +122,7 @@ impl DockToolId {
                 Self::Tests => "⌥8",
                 Self::Terminal => "⌥F12",
                 Self::Structure => "⌘7",
+                Self::Database => "⌘2",
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -129,6 +136,7 @@ impl DockToolId {
                 Self::Tests => "Alt+8",
                 Self::Terminal => "Alt+F12",
                 Self::Structure => "Alt+7",
+                Self::Database => "Alt+2",
             }
         }
     }
@@ -145,7 +153,7 @@ impl DockToolId {
     pub const fn side(self) -> DockSide {
         match self {
             Self::Project | Self::Commit => DockSide::Left,
-            Self::Structure => DockSide::Right,
+            Self::Structure | Self::Database => DockSide::Right,
             Self::Run | Self::Problems | Self::Terminal | Self::Tests | Self::Debug => {
                 DockSide::Bottom
             }
@@ -169,7 +177,7 @@ pub const LEFT_STRIPE_BOTTOM_TOOLS: [DockToolId; 3] = [
 ];
 
 /// Top tool-window group rendered on the right stripe rail.
-pub const RIGHT_STRIPE_TOP_TOOLS: [DockToolId; 1] = [DockToolId::Structure];
+pub const RIGHT_STRIPE_TOP_TOOLS: [DockToolId; 2] = [DockToolId::Structure, DockToolId::Database];
 
 /// Bottom tool-window group rendered on the right stripe rail.
 pub const RIGHT_STRIPE_BOTTOM_TOOLS: [DockToolId; 0] = [];
@@ -412,13 +420,13 @@ mod tests {
         state.set_left_width(f32::NAN);
         assert!((state.left_width - LEFT_DOCK_MIN_WIDTH_PX).abs() < f32::EPSILON);
 
-        state.set_right_width(500.0);
+        state.set_right_width(700.0);
         assert!((state.right_width - RIGHT_DOCK_MAX_WIDTH_PX).abs() < f32::EPSILON);
     }
 
     #[test]
     fn display_shortcut_and_tooltip_label_cover_all_tools_on_current_platform() {
-        let expected: [(DockToolId, &str, &str); 8] = if cfg!(target_os = "macos") {
+        let expected: [(DockToolId, &str, &str); 9] = if cfg!(target_os = "macos") {
             [
                 (DockToolId::Project, "⌘1", "Project (⌘1)"),
                 (DockToolId::Commit, "⌘9", "Commit (⌘9)"),
@@ -428,6 +436,7 @@ mod tests {
                 (DockToolId::Tests, "⌥8", "Tests (⌥8)"),
                 (DockToolId::Terminal, "⌥F12", "Terminal (⌥F12)"),
                 (DockToolId::Structure, "⌘7", "Structure (⌘7)"),
+                (DockToolId::Database, "⌘2", "Database (⌘2)"),
             ]
         } else {
             [
@@ -439,6 +448,7 @@ mod tests {
                 (DockToolId::Tests, "Alt+8", "Tests (Alt+8)"),
                 (DockToolId::Terminal, "Alt+F12", "Terminal (Alt+F12)"),
                 (DockToolId::Structure, "Alt+7", "Structure (Alt+7)"),
+                (DockToolId::Database, "Alt+2", "Database (Alt+2)"),
             ]
         };
 
@@ -475,7 +485,10 @@ mod tests {
             );
         }
         assert!(LEFT_STRIPE_TOP_TOOLS.contains(&DockToolId::Debug));
-        assert_eq!(RIGHT_STRIPE_TOP_TOOLS, [DockToolId::Structure]);
+        assert_eq!(
+            RIGHT_STRIPE_TOP_TOOLS,
+            [DockToolId::Structure, DockToolId::Database]
+        );
         assert_eq!(RIGHT_STRIPE_BOTTOM_TOOLS.as_slice(), []);
     }
 

@@ -327,6 +327,7 @@ impl ShellAction {
             ids::TOOL_WINDOW_STRUCTURE | ids::NAVIGATION_FILE_STRUCTURE => {
                 Self::ToggleTool(DockToolId::Structure)
             }
+            ids::TOOL_WINDOW_DATABASE => Self::ToggleTool(DockToolId::Database),
             ids::TOOL_WINDOW_RUN => Self::ToggleTool(DockToolId::Run),
             ids::TOOL_WINDOW_PROBLEMS => Self::ToggleTool(DockToolId::Problems),
             ids::TOOL_WINDOW_GIT => Self::ToggleTool(DockToolId::Commit),

@@ -67,7 +67,10 @@ impl BottomTab {
             DockToolId::Terminal => Some(Self::Terminal),
             DockToolId::Tests => Some(Self::Tests),
             DockToolId::Debug => Some(Self::Debug),
-            DockToolId::Project | DockToolId::Commit | DockToolId::Structure => None,
+            DockToolId::Project
+            | DockToolId::Commit
+            | DockToolId::Structure
+            | DockToolId::Database => None,
         }
     }
 }

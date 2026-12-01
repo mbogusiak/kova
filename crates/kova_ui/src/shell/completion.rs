@@ -198,7 +198,7 @@ impl WorkspaceShell {
         self.apply_completion_result(request_id, outcome, cx);
     }
 
-    pub(super) fn close_completion_popup(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn close_completion_popup(&mut self, cx: &mut Context<'_, Self>) {
         if self.completion_popup.is_open()
             || self.pending_completion_request_id.is_some()
             || self.completion_origin.is_some()

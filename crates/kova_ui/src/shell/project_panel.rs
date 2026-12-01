@@ -599,7 +599,7 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    pub(super) fn close_project_options(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn close_project_options(&mut self, cx: &mut Context<'_, Self>) {
         if self.project_options_open {
             self.project_options_open = false;
             self.project_options_bounds.set(None);

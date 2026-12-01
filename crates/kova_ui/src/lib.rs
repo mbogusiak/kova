@@ -5,6 +5,7 @@
 
 pub mod app_menu;
 pub mod controls;
+pub mod database;
 pub mod debugger;
 pub mod dock;
 pub mod document;
@@ -21,6 +22,16 @@ pub mod terminal;
 pub mod test_runner;
 pub mod theme;
 
+pub use database::{
+    AddDataSourceModal, AddSourceField, AddSourceKeyOutcome, AddSourceTab, ColumnMeta,
+    ConnectionStatus, ConnectionTestError, ConnectionTestSuccess, DataSourceConfig, DataSourceId,
+    DataSourceSecrets, DataSourceSummary, DatabaseCommand, DatabaseCommandSink, DatabaseEvent,
+    DatabaseExplorerModel, DbCategoryKind, DbEngine, DbNodeKey, DbObjectKind, DbTreeKeyOutcome,
+    DbTreeRow, DbTreeRowKind, EnvironmentTag, ForeignKeyRef, FunctionMeta, IndexMeta, LoadState,
+    ModalMode, PasswordStorage, PlaceholderKind, RefreshScope, SchemaMeta, SchemaObjects,
+    SecretRef, SequenceMeta, SshAuthMethod, SshTunnelConfig, SslConfig, SslMode, TableMeta,
+    TestConnectionState, ViewMeta,
+};
 pub use debugger::{
     BreakpointIcon, BreakpointSpec, DebugCommand, DebugCommandSink, DebugLaunchRequest, DebugStep,
     DebugTargetKind, DebugUpdate, DebuggerModel, DebuggerStatus, EvaluateTarget, FrameItem,

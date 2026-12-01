@@ -50,7 +50,47 @@ pub fn render_tool_icon(tool: DockToolId, color: Hsla) -> AnyElement {
         DockToolId::Tests => paint_flask_icon(ox, oy, window, color),
         DockToolId::Terminal => paint_terminal_icon(ox, oy, window, color),
         DockToolId::Structure => paint_structure_tree_icon(ox, oy, window, color),
+        DockToolId::Database => paint_database_cylinder_icon(ox, oy, window, color),
     })
+}
+
+/// Paints a crisp `16×16 px` 3-ring Bézier database cylinder icon at `(ox, oy)` (`KOVA-067`).
+pub(crate) fn paint_database_cylinder_icon(ox: f32, oy: f32, window: &mut Window, color: Hsla) {
+    let mut builder = PathBuilder::stroke(px(1.35));
+    // Top ellipse (two cubic Bézier halves between `(2.8, 4.4)` and `(13.2, 4.4)`).
+    builder.move_to(pt(ox, oy, 2.8, 4.4));
+    builder.cubic_bezier_to(
+        pt(ox, oy, 13.2, 4.4),
+        pt(ox, oy, 4.6, 2.2),
+        pt(ox, oy, 11.4, 2.2),
+    );
+    builder.cubic_bezier_to(
+        pt(ox, oy, 2.8, 4.4),
+        pt(ox, oy, 11.4, 6.6),
+        pt(ox, oy, 4.6, 6.6),
+    );
+    // Side walls.
+    builder.move_to(pt(ox, oy, 2.8, 4.4));
+    builder.line_to(pt(ox, oy, 2.8, 11.8));
+    builder.move_to(pt(ox, oy, 13.2, 4.4));
+    builder.line_to(pt(ox, oy, 13.2, 11.8));
+    // Middle ring.
+    builder.move_to(pt(ox, oy, 2.8, 8.1));
+    builder.cubic_bezier_to(
+        pt(ox, oy, 13.2, 8.1),
+        pt(ox, oy, 4.6, 10.1),
+        pt(ox, oy, 11.4, 10.1),
+    );
+    // Bottom arc.
+    builder.move_to(pt(ox, oy, 2.8, 11.8));
+    builder.cubic_bezier_to(
+        pt(ox, oy, 13.2, 11.8),
+        pt(ox, oy, 4.6, 13.8),
+        pt(ox, oy, 11.4, 13.8),
+    );
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
 }
 
 fn paint_git_branch_icon(ox: f32, oy: f32, window: &mut Window, color: Hsla) {
