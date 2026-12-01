@@ -7,6 +7,7 @@ pub mod element;
 pub mod find;
 pub mod folding;
 pub mod highlight;
+pub mod hover_doc;
 pub mod ime;
 pub mod input;
 pub mod line_cache;
@@ -159,6 +160,17 @@ pub enum EditorEvent {
         /// Whether the click landed in the gutter rather than the code area.
         in_gutter: bool,
     },
+    /// Pointer lingered `~300 ms` over a navigable identifier without `Cmd`/`Ctrl` held (`KOVA-075`).
+    HoverDocRequested {
+        /// Hovered UTF-8 byte offset.
+        byte: usize,
+        /// Byte range of the hovered identifier.
+        ident_range: Range<usize>,
+    },
+    /// Pointer moved off the previously hovered identifier or outside the editor canvas (`KOVA-075`).
+    HoverPointerLeft,
+    /// Editor scrolled or received a pointer press that should dismiss any open Quick Doc card (`KOVA-075`).
+    HoverDismissRequested,
 }
 
 /// Identifier currently underlined under `Cmd+Hover` / `Ctrl+Hover` (`KOVA-051`).
@@ -236,6 +248,8 @@ pub struct EditorView {
     git_diff_task: Option<Task<()>>,
     language_hint: SourceLanguageKind,
     hover_link: HoverLinkState,
+    hover_doc_epoch: u64,
+    hover_doc_ident: Option<Range<usize>>,
     find_bar: FindBarState,
     find_focus_handle: FocusHandle,
 }
@@ -286,6 +300,8 @@ impl EditorView {
             git_diff_task: None,
             language_hint: SourceLanguageKind::Unknown,
             hover_link: HoverLinkState::default(),
+            hover_doc_epoch: 0,
+            hover_doc_ident: None,
             find_bar: FindBarState::new(),
             find_focus_handle: cx.focus_handle(),
         }
@@ -328,9 +344,43 @@ impl EditorView {
     /// underlined identifier immediately without requiring mouse movement.
     pub fn set_go_to_def_modifier_held(&mut self, held: bool, cx: &mut Context<'_, Self>) {
         self.hover_link.modifier_held = held;
+        if held {
+            self.cancel_hover_doc_timer();
+        }
         if self.recompute_hovered_link() {
             cx.notify();
         }
+    }
+
+    fn cancel_hover_doc_timer(&mut self) {
+        self.hover_doc_ident = None;
+        self.hover_doc_epoch = self.hover_doc_epoch.wrapping_add(1);
+    }
+
+    /// Returns `(byte, ident_range)` for a navigable identifier directly under `pos` (excluding
+    /// gutter, scrollbar, and blank space past line end).
+    #[must_use]
+    pub fn ident_at_window_point(&self, pos: Point<Pixels>) -> Option<(usize, Range<usize>)> {
+        if self.language_hint == SourceLanguageKind::Unknown {
+            return None;
+        }
+        let local_x = f32::from(pos.x) - f32::from(self.last_canvas_bounds.origin.x);
+        if !self.last_canvas_bounds.contains(&pos) || self.is_in_scrollbar_hit_zone(local_x) {
+            return None;
+        }
+        let (row, byte, in_gutter) = self.hit_test_point(pos);
+        if in_gutter {
+            return None;
+        }
+        let content_x = local_x - self.last_gutter_width_px + self.scroll_offset.x;
+        if let Some(line) = self.visible_shaped_lines.iter().find(|l| l.row == row)
+            && content_x > line.x_offset + f32::from(line.shaped.width)
+        {
+            return None;
+        }
+        let snap = self.state.snapshot();
+        let range = navigable_identifier_at_byte(&snap, byte, self.language_hint)?;
+        Some((byte, range))
     }
 
     fn recompute_hovered_link(&mut self) -> bool {
@@ -1544,6 +1594,8 @@ impl EditorView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.cancel_hover_doc_timer();
+        cx.emit(EditorEvent::HoverDismissRequested);
         let line_step = px(self.last_viewport.line_height * SCROLL_LINES_MULTIPLIER);
         let pixel_delta = event.delta.pixel_delta(line_step);
         // In GPUI, scrolling down yields negative delta.y, so negate to advance viewport downward.
@@ -1933,6 +1985,8 @@ impl EditorView {
         cx: &mut Context<'_, Self>,
     ) {
         let started = Instant::now();
+        self.cancel_hover_doc_timer();
+        cx.emit(EditorEvent::HoverDismissRequested);
         window.focus(&self.focus_handle);
         self.reset_cursor_blink(window, cx);
         self.state.sync_external_edits();
@@ -2004,6 +2058,8 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.cancel_hover_doc_timer();
+        cx.emit(EditorEvent::HoverDismissRequested);
         window.focus(&self.focus_handle);
         self.reset_cursor_blink(window, cx);
         self.state.sync_external_edits();
@@ -2080,15 +2136,19 @@ impl EditorView {
         }
     }
 
-    /// Handles hover over the scrollbar zone and `Cmd+Hover` link highlighting (only while
-    /// the pointer is over the editor).
+    /// Handles hover over the scrollbar zone, `Cmd+Hover` link highlighting, and Quick Doc
+    /// 300 ms hover debounce (only while the pointer is over the editor).
     fn handle_hover_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if self.scrollbar_drag.is_some() || self.is_selecting() {
+            if self.hover_doc_ident.take().is_some() {
+                self.hover_doc_epoch = self.hover_doc_epoch.wrapping_add(1);
+                cx.emit(EditorEvent::HoverPointerLeft);
+            }
             if self.hover_link.link.take().is_some() {
                 cx.notify();
             }
@@ -2106,6 +2166,45 @@ impl EditorView {
         self.hover_link.modifier_held =
             is_go_to_def_modifiers(event.modifiers, cfg!(target_os = "macos"));
         let link_changed = self.recompute_hovered_link();
+
+        if self.hover_link.modifier_held {
+            if self.hover_doc_ident.take().is_some() {
+                self.hover_doc_epoch = self.hover_doc_epoch.wrapping_add(1);
+                cx.emit(EditorEvent::HoverPointerLeft);
+            }
+        } else if let Some((byte, range)) = self.ident_at_window_point(event.position) {
+            if self.hover_doc_ident.as_ref() != Some(&range) {
+                if self.hover_doc_ident.is_some() {
+                    cx.emit(EditorEvent::HoverPointerLeft);
+                }
+                self.hover_doc_ident = Some(range.clone());
+                self.hover_doc_epoch = self.hover_doc_epoch.wrapping_add(1);
+                let epoch = self.hover_doc_epoch;
+                let delay = Duration::from_millis(hover_doc::HOVER_DOC_DELAY_MS);
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(delay).await;
+                    this.update(cx, |editor, cx| {
+                        if editor.hover_doc_epoch == epoch
+                            && !editor.hover_link.modifier_held
+                            && !editor.is_selecting()
+                            && editor.scrollbar_drag.is_none()
+                            && editor.hover_doc_ident.as_ref() == Some(&range)
+                        {
+                            cx.emit(EditorEvent::HoverDocRequested {
+                                byte,
+                                ident_range: range,
+                            });
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        } else if self.hover_doc_ident.take().is_some() {
+            self.hover_doc_epoch = self.hover_doc_epoch.wrapping_add(1);
+            cx.emit(EditorEvent::HoverPointerLeft);
+        }
+
         if scrollbar_changed || link_changed {
             cx.notify();
         }
@@ -2143,6 +2242,10 @@ impl EditorView {
         if !self.is_selecting() || !event.dragging() {
             if !self.last_canvas_bounds.contains(&event.position) {
                 self.hover_link.last_position = None;
+                if self.hover_doc_ident.take().is_some() {
+                    self.hover_doc_epoch = self.hover_doc_epoch.wrapping_add(1);
+                    cx.emit(EditorEvent::HoverPointerLeft);
+                }
                 if self.hover_link.link.take().is_some() {
                     cx.notify();
                 }

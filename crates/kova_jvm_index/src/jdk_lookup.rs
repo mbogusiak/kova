@@ -379,6 +379,23 @@ impl JdkOnDemandIndex {
         self.jmods_dir.is_some() || self.rt_jar.is_some()
     }
 
+    /// Reads the `.java` source text for `fqcn` from `lib/src.zip`, if available (`KOVA-075`).
+    #[must_use]
+    pub fn read_source_text(&self, fqcn: &str) -> Option<String> {
+        let src_zip = self.src_zip.as_ref()?;
+        let entries = self
+            .source_entries
+            .get_or_init(|| list_source_entries(src_zip));
+        let rel = format!("{}.java", fqcn.replace('.', "/"));
+        let entry_name = entries.get(&rel)?;
+        let mut archive = open_zip_archive(src_zip)?;
+        let bytes = archive
+            .by_name(entry_name)
+            .ok()
+            .and_then(|mut e| read_zip_entry_bounded(&mut e, MAX_JDK_SOURCE_BYTES))?;
+        String::from_utf8(bytes).ok()
+    }
+
     /// Looks up and caches a single class by canonical FQCN (e.g. `java.util.Objects`).
     #[must_use]
     pub fn lookup_class(&self, fqcn: &str) -> Option<ParsedClassUnit> {

@@ -1404,7 +1404,7 @@ fn is_same_position(source_text: &str, byte: usize, hit: &ResolvedLocation) -> b
     line == hit.line && col == hit.column
 }
 
-fn byte_to_line_col(text: &str, byte: usize) -> (usize, usize) {
+pub(crate) fn byte_to_line_col(text: &str, byte: usize) -> (usize, usize) {
     let clamped = byte.min(text.len());
     let prefix = &text[..clamped];
     let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
@@ -1503,7 +1503,7 @@ pub(crate) fn count_braces(line: &str) -> (isize, isize) {
     (opens, closes)
 }
 
-fn match_local_var_decl_in_line(
+pub(crate) fn match_local_var_decl_in_line(
     line: &str,
     ident: &str,
     lang: SourceLanguageKind,
@@ -1570,7 +1570,11 @@ fn match_local_var_decl_in_line(
     }
 }
 
-fn match_param_decl_in_line(line: &str, ident: &str, lang: SourceLanguageKind) -> Option<usize> {
+pub(crate) fn match_param_decl_in_line(
+    line: &str,
+    ident: &str,
+    lang: SourceLanguageKind,
+) -> Option<usize> {
     let open = line.find('(')?;
     let close = line[open + 1..]
         .find(')')
@@ -2205,7 +2209,7 @@ fn find_callable_in_text(
     None
 }
 
-fn find_java_method_or_ctor_in_line(line: &str, name: &str) -> Option<usize> {
+pub(crate) fn find_java_method_or_ctor_in_line(line: &str, name: &str) -> Option<usize> {
     let trimmed = line.trim_start();
     if trimmed.starts_with("if ")
         || trimmed.starts_with("if(")

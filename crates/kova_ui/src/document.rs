@@ -6,12 +6,14 @@
 //! [`DocumentState::finish_save`].
 
 use std::fmt;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kova_buffer::BufferSnapshot;
 use kova_core::completion::{CompletionProposal, CompletionTriggerKind};
+use kova_core::hover::{HoverDocTrigger, HoverQuickDoc};
 
 /// Status-bar message when saving an *Untitled* buffer without a path.
 pub const SAVE_PATH_REQUIRED_MESSAGE: &str = "Save path required (open via `kova <path>`)";
@@ -176,6 +178,54 @@ pub enum CompletionOutcome {
 
 /// Callback that resolves a [`CompletionRequest`] off the UI thread (`KOVA-052`).
 pub type CompletionSink = Arc<dyn Fn(CompletionRequest) + Send + Sync>;
+
+/// Request to resolve Quick Documentation at `cursor_byte` (`KOVA-075`), dispatched to a host
+/// [`HoverDocSink`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoverDocRequest {
+    /// Monotonic request identifier so stale async replies can be discarded.
+    pub request_id: u64,
+    /// Open workspace root directory, if any.
+    pub project_root: Option<PathBuf>,
+    /// Active document key (project-relative inside workspace, or absolute outside).
+    pub source_path: PathBuf,
+    /// Full text snapshot of the active document.
+    pub source_text: String,
+    /// Byte offset of the identifier under the mouse pointer or caret.
+    pub cursor_byte: usize,
+    /// How this request was triggered (`MouseHover` or `Shortcut`).
+    pub trigger: HoverDocTrigger,
+    /// In-memory contents of currently open buffers.
+    pub open_buffers: Vec<(PathBuf, String)>,
+    /// Project-relative paths from the workspace tree.
+    pub workspace_files: Vec<PathBuf>,
+}
+
+/// Outcome returned by the host [`HoverDocSink`] for a [`HoverDocRequest`] (`KOVA-075`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Ready carries the single HoverQuickDoc payload without extra indirection"
+)]
+pub enum HoverDocOutcome {
+    /// Quick Documentation resolved for `ident_range` (from Level 1/1.5 or Level 2 LSP).
+    Ready {
+        /// Documentation payload to render.
+        doc: HoverQuickDoc,
+        /// Byte range of the target identifier in `source_text`.
+        ident_range: Range<usize>,
+        /// `true` when no further asynchronous LSP update will follow.
+        is_final: bool,
+    },
+    /// No documentation available for this stage.
+    Empty {
+        /// `true` when no further asynchronous LSP update will follow.
+        is_final: bool,
+    },
+}
+
+/// Callback that resolves a [`HoverDocRequest`] off the UI thread (`KOVA-075`).
+pub type HoverDocSink = Arc<dyn Fn(HoverDocRequest) + Send + Sync>;
 
 /// Severity of the transient status-bar message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

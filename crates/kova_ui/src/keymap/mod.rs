@@ -264,6 +264,8 @@ pub enum ShellAction {
     EditorEscape,
     /// Trigger basic code completion (`Ctrl+Space`).
     CompleteBasic,
+    /// Show Quick Documentation popup at caret (`F1` on macOS, `Ctrl+Q` on Linux/Windows).
+    QuickDocumentation,
     /// Collapse foldable region at caret (`Cmd+-` / `Ctrl+-`).
     FoldRegion,
     /// Expand foldable region at caret (`Cmd+=` / `Ctrl+=`).
@@ -365,6 +367,7 @@ impl ShellAction {
             ids::EDITOR_SAVE => Self::Save,
             ids::EDITOR_ESCAPE => Self::EditorEscape,
             ids::EDITOR_COMPLETE_BASIC => Self::CompleteBasic,
+            ids::EDITOR_QUICK_DOC => Self::QuickDocumentation,
             ids::EDITOR_DUPLICATE_LINE => Self::DuplicateLine,
             ids::EDITOR_DELETE_LINE => Self::DeleteLine,
             ids::EDITOR_TOGGLE_LINE_COMMENT => Self::ToggleLineComment,
@@ -1571,5 +1574,20 @@ mod tests {
                 "{platform:?} vim insert"
             );
         }
+    }
+
+    #[test]
+    fn f1_and_ctrl_q_resolve_to_quick_documentation() {
+        let now = Instant::now();
+        let mut mac = KeyDispatchLayer::new(Platform::MacOs);
+        assert_eq!(
+            press(&mut mac, "f1", FocusContext::EditorText, false, now),
+            DispatchOutcome::Action(ShellAction::QuickDocumentation)
+        );
+        let mut linux = KeyDispatchLayer::new(Platform::Linux);
+        assert_eq!(
+            press(&mut linux, "ctrl-q", FocusContext::EditorText, false, now),
+            DispatchOutcome::Action(ShellAction::QuickDocumentation)
+        );
     }
 }
