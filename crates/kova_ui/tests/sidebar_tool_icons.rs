@@ -32,7 +32,10 @@ fn stripe_rails_include_debug_and_preserve_island_geometry() {
             DockToolId::Terminal,
         ]
     );
-    assert_eq!(RIGHT_STRIPE_TOP_TOOLS, [DockToolId::Structure]);
+    assert_eq!(
+        RIGHT_STRIPE_TOP_TOOLS,
+        [DockToolId::Structure, DockToolId::Database]
+    );
     assert_eq!(RIGHT_STRIPE_BOTTOM_TOOLS.as_slice(), []);
 
     let mut layout = DockLayoutState::default();
@@ -40,6 +43,10 @@ fn stripe_rails_include_debug_and_preserve_island_geometry() {
     assert_eq!(layout.bottom_open, Some(DockToolId::Debug));
     assert_eq!(layout.focused, FocusedRegion::BottomPanel);
     assert!(layout.is_tool_active(DockToolId::Debug));
+
+    layout.toggle_tool(DockToolId::Database, PaneId(1));
+    assert_eq!(layout.right_open, Some(DockToolId::Database));
+    assert_eq!(DockToolId::Database.side(), DockSide::Right);
 
     layout.toggle_tool(DockToolId::Structure, PaneId(1));
     assert_eq!(layout.right_open, Some(DockToolId::Structure));

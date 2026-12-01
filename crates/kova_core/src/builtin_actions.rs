@@ -187,6 +187,8 @@ pub mod ids {
     pub const TOOL_WINDOW_PROJECT: &str = "tool_window.project";
     /// Toggle or focus the *Structure* tool window.
     pub const TOOL_WINDOW_STRUCTURE: &str = "tool_window.structure";
+    /// Toggle or focus the *Database* tool window.
+    pub const TOOL_WINDOW_DATABASE: &str = "tool_window.database";
     /// Toggle or focus the *Run* tool window.
     pub const TOOL_WINDOW_RUN: &str = "tool_window.run";
     /// Toggle or focus the *Debug* tool window.
@@ -866,6 +868,13 @@ const BUILTIN_SPECS: &[BuiltinActionSpec] = &[
         "Structure",
         ActionCategory::ToolWindow,
         "Toggle or focus the File Structure tool window",
+        WhenScope::Workspace,
+    ),
+    spec(
+        ids::TOOL_WINDOW_DATABASE,
+        "Database",
+        ActionCategory::ToolWindow,
+        "Toggle or focus the Database explorer tool window",
         WhenScope::Workspace,
     ),
     spec(

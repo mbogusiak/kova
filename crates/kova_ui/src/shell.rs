@@ -82,6 +82,12 @@ pub use update_modal::{
 };
 
 use crate::app_menu::{OpenSettings, SearchEverywhere};
+use crate::database::add_source_modal::AddDataSourceModal;
+use crate::database::explorer::DatabaseExplorerModel;
+use crate::database::{
+    ConnectionStatus, DataSourceConfig, DataSourceId, DataSourceSecrets, DataSourceSummary,
+    DatabaseCommand, DatabaseCommandSink, DatabaseEvent, SecretRef,
+};
 use crate::debugger::{DebugCommand, DebugCommandSink, DebuggerModel};
 use crate::dock::bottom_panel::BOTTOM_TAB_BAR_HEIGHT_PX;
 use crate::dock::focus::{
@@ -160,7 +166,7 @@ const STATUSBAR_RADIUS_PX: f32 = 8.0;
 const STRIPE_INDICATOR_WIDTH_PX: f32 = 2.5;
 /// Split ratio step of one `ResizeSplit` shortcut.
 const RESIZE_SPLIT_STEP: f32 = 0.05;
-const DOCK_HEADER_HEIGHT_PX: f32 = 32.0;
+pub(crate) const DOCK_HEADER_HEIGHT_PX: f32 = 32.0;
 const FILTER_BAR_HEIGHT_PX: f32 = 26.0;
 /// Debounce applied before re-running `kova_syntax` analysis after an edit. Editors keep
 /// painting the previous syntax snapshot (stale fallback) until the new one arrives.
@@ -364,29 +370,29 @@ pub type CancelRunSink = Arc<dyn Fn(CancelRunKind) + Send + Sync>;
 
 /// Resolved Hsla colours for one frame (copied into row closures without borrowing the theme).
 #[derive(Debug, Clone, Copy)]
-struct Palette {
-    island: Hsla,
-    hover: Hsla,
-    active: Hsla,
-    tab_active: Hsla,
-    input: Hsla,
-    border_island: Hsla,
-    border_subtle: Hsla,
-    border_focus: Hsla,
-    tab_indicator: Hsla,
-    text_primary: Hsla,
-    text_secondary: Hsla,
-    text_muted: Hsla,
-    run_icon: Hsla,
-    warning: Hsla,
-    error: Hsla,
+pub(crate) struct Palette {
+    pub(crate) island: Hsla,
+    pub(crate) hover: Hsla,
+    pub(crate) active: Hsla,
+    pub(crate) tab_active: Hsla,
+    pub(crate) input: Hsla,
+    pub(crate) border_island: Hsla,
+    pub(crate) border_subtle: Hsla,
+    pub(crate) border_focus: Hsla,
+    pub(crate) tab_indicator: Hsla,
+    pub(crate) text_primary: Hsla,
+    pub(crate) text_secondary: Hsla,
+    pub(crate) text_muted: Hsla,
+    pub(crate) run_icon: Hsla,
+    pub(crate) warning: Hsla,
+    pub(crate) error: Hsla,
     badge_groovy: RgbaColor,
     badge_xml: RgbaColor,
     badge_yaml: RgbaColor,
 }
 
 impl Palette {
-    fn from_theme(theme: &KovaTheme) -> Self {
+    pub(crate) fn from_theme(theme: &KovaTheme) -> Self {
         Self {
             island: hsla_from_rgba(theme.surfaces().island),
             hover: hsla_from_rgba(theme.surfaces().hover),
@@ -537,7 +543,7 @@ pub struct WorkspaceShell {
     on_first_frame: Option<FirstFrameCallback>,
     /// Active project: root, titlebar name and generation-tagged loading phase (`KOVA-049`).
     project: ActiveProject,
-    dock_layout: DockLayoutState,
+    pub(crate) dock_layout: DockLayoutState,
     project_tree: ProjectTreeModel,
     project_scroll: UniformListScrollHandle,
     structure: StructureModel,
@@ -557,7 +563,7 @@ pub struct WorkspaceShell {
     config_notice: Option<(StatusKind, String)>,
     window_title: String,
     status_bar: StatusBarState,
-    focus_handle: FocusHandle,
+    pub(crate) focus_handle: FocusHandle,
     drag: Option<DragState>,
     syntax_engine: Option<Arc<SyntaxEngine>>,
     analysis_task: Option<Task<()>>,
@@ -565,11 +571,11 @@ pub struct WorkspaceShell {
     /// Focus Mode snapshot and Islands / Tiling density (`KOVA-026`).
     focus_tiling: FocusTilingController,
     /// `JetBrains` keymap bridge with the chord session (`KOVA-026`).
-    keymap: KeyDispatchLayer,
+    pub(crate) keymap: KeyDispatchLayer,
     /// Status bar hint of a pending chord prefix (`ctrl+w …`).
-    chord_hint: Option<String>,
+    pub(crate) chord_hint: Option<String>,
     /// Open Vim Ex / search command line.
-    ex_line: Option<ExCommandLine>,
+    pub(crate) ex_line: Option<ExCommandLine>,
     /// Whether modal Vim editing is enabled for every editor.
     vim_enabled: bool,
     /// Last rendered window size in logical pixels (for directional focus navigation).
@@ -701,7 +707,17 @@ pub struct WorkspaceShell {
     /// Automatically reveal the active editor file in the `Project` tree when switching tabs.
     always_select_opened_file: bool,
     /// Draw vertical indent guide lines inside the `Project` tree (off by default).
-    show_indent_guides: bool,
+    pub(crate) show_indent_guides: bool,
+    /// Headless `Database` & Schema Explorer tree model (`KOVA-067`).
+    pub(crate) db_explorer: DatabaseExplorerModel,
+    /// Scroll handle for the virtualized `Database` tree (`KOVA-067`).
+    pub(crate) db_scroll: UniformListScrollHandle,
+    /// Active `+ Add Data Source` / `Data Source Properties` modal dialog (`KOVA-067`).
+    pub(crate) add_source_modal: Option<AddDataSourceModal>,
+    /// Async host callback handling database commands (`KOVA-067`).
+    db_sink: Option<DatabaseCommandSink>,
+    /// Monotonic counter for `TestConnection` requests (`KOVA-067`).
+    pub(crate) next_db_test_request_id: u64,
 }
 
 impl fmt::Debug for WorkspaceShell {
@@ -860,6 +876,11 @@ impl WorkspaceShell {
             context_menu: None,
             always_select_opened_file: false,
             show_indent_guides: false,
+            db_explorer: DatabaseExplorerModel::new(),
+            db_scroll: UniformListScrollHandle::new(),
+            add_source_modal: None,
+            db_sink: None,
+            next_db_test_request_id: 1,
         }
     }
 
@@ -1927,7 +1948,7 @@ impl WorkspaceShell {
         }
     }
 
-    fn focus_active_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+    pub(crate) fn focus_active_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.dock_layout
             .focus(FocusedRegion::EditorPane(self.active_pane));
         if let Some(pane) = self.panes.get(&self.active_pane) {
@@ -2039,7 +2060,7 @@ impl WorkspaceShell {
         self.open_path(&resolved, None, window, cx);
     }
 
-    fn focus_dock(
+    pub(crate) fn focus_dock(
         &mut self,
         region: FocusedRegion,
         window: &mut Window,
@@ -2822,7 +2843,13 @@ impl WorkspaceShell {
             }
             (None, _) => match self.dock_layout.focused {
                 FocusedRegion::ProjectDock => kova_core::FocusContext::ProjectTree,
-                FocusedRegion::StructureDock => kova_core::FocusContext::StructureView,
+                FocusedRegion::StructureDock => {
+                    if self.dock_layout.right_open == Some(DockToolId::Database) {
+                        kova_core::FocusContext::ToolWindow
+                    } else {
+                        kova_core::FocusContext::StructureView
+                    }
+                }
                 FocusedRegion::BottomPanel => kova_core::FocusContext::ToolWindow,
                 FocusedRegion::EditorPane(_) => kova_core::FocusContext::Workspace,
             },
@@ -2851,6 +2878,7 @@ impl WorkspaceShell {
             || self.commit_panel_open
             || self.branches_popup_open
             || self.open_project_modal.is_some()
+            || self.add_source_modal.is_some()
             || self.new_item_modal.is_open()
             || self.find_in_files.is_open()
             || self.ex_line.is_some()
@@ -2990,6 +3018,10 @@ impl WorkspaceShell {
             return true;
         }
         if self.handle_open_project_modal_key(keystroke, window, cx) {
+            cx.stop_propagation();
+            return true;
+        }
+        if self.handle_add_source_modal_key(keystroke, window, cx) {
             cx.stop_propagation();
             return true;
         }
@@ -3271,6 +3303,134 @@ impl WorkspaceShell {
     /// Installs the host code-completion resolver (`KOVA-052`).
     pub fn set_completion_sink(&mut self, sink: CompletionSink) {
         self.completion_sink = Some(sink);
+    }
+
+    /// Installs the async database host command sink (`KOVA-067`).
+    pub fn set_database_sink(&mut self, sink: DatabaseCommandSink) {
+        self.db_sink = Some(sink);
+    }
+
+    /// Returns the headless `Database` explorer model (`KOVA-067`).
+    #[must_use]
+    pub const fn database_explorer(&self) -> &DatabaseExplorerModel {
+        &self.db_explorer
+    }
+
+    /// Returns a mutable reference to the headless `Database` explorer model (`KOVA-067`).
+    #[must_use]
+    pub const fn database_explorer_mut(&mut self) -> &mut DatabaseExplorerModel {
+        &mut self.db_explorer
+    }
+
+    /// Applies an asynchronous [`DatabaseEvent`] emitted by the host backend (`KOVA-067`).
+    pub fn apply_database_event(
+        &mut self,
+        event: DatabaseEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match event {
+            DatabaseEvent::TestConnectionResult {
+                request_id,
+                outcome,
+            } => {
+                if let Some(modal) = self.add_source_modal.as_mut() {
+                    modal.apply_test_result(request_id, outcome);
+                    cx.notify();
+                }
+            }
+            DatabaseEvent::DdlGenerated { title, sql } => {
+                self.open_generated_sql_tab(title, &sql, window, cx);
+            }
+            other => {
+                self.db_explorer.apply_event(other);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn dispatch_database_command(
+        &mut self,
+        cmd: DatabaseCommand,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let missing_notice = match &cmd {
+            DatabaseCommand::JumpToData { table, limit, .. } => Some(format!(
+                "Jump to Data queued: SELECT * FROM {table} LIMIT {limit}"
+            )),
+            DatabaseCommand::OpenQueryConsole { .. } => {
+                Some("Query Console requires a connected database host".to_owned())
+            }
+            _ => None,
+        };
+        if let Some(sink) = self.db_sink.clone() {
+            sink(cmd);
+        } else if let Some(msg) = missing_notice {
+            self.set_notice(StatusKind::Info, msg, cx);
+        }
+    }
+
+    pub(super) fn duplicate_data_source(
+        &mut self,
+        source_id: &DataSourceId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(existing) = self.db_explorer.source_config(source_id).cloned() else {
+            return;
+        };
+        let copy_id = DataSourceId(format!("{}-copy", existing.id.0));
+        let mut copy = DataSourceConfig {
+            id: copy_id.clone(),
+            name: format!("{} (copy)", existing.effective_name()),
+            secret_ref: match existing.secret_ref {
+                SecretRef::Keychain(_) => SecretRef::Keychain(copy_id),
+                SecretRef::SessionOnly => SecretRef::SessionOnly,
+                SecretRef::Prompt => SecretRef::Prompt,
+            },
+            ..existing
+        };
+        if self.db_explorer.source_config(&copy.id).is_some() {
+            copy.id = DataSourceId(format!("{}-copy-2", source_id.0));
+        }
+        self.db_explorer.upsert_source(DataSourceSummary {
+            config: copy.clone(),
+            status: ConnectionStatus::default(),
+        });
+        self.dispatch_database_command(
+            DatabaseCommand::SaveDataSource {
+                config: copy,
+                secrets: DataSourceSecrets::default(),
+                is_edit: false,
+            },
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn open_generated_sql_tab(
+        &mut self,
+        title: String,
+        sql: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let file_name = if title.to_ascii_lowercase().ends_with(".sql") {
+            title
+        } else {
+            format!("{title}.sql")
+        };
+        let key = PathBuf::from(format!("<ddl>/{file_name}"));
+        let shared = SharedBuffer::new(Buffer::from_text(sql));
+        self.doc_states.insert(
+            key.clone(),
+            DocumentState::opened(None, shared.version().as_u64(), true),
+        );
+        self.documents.insert(key.clone(), shared.clone());
+        self.show_document(&key, shared, None, window, cx);
+        cx.notify();
     }
 
     /// Returns the headless code-completion popup state (`KOVA-052`).
@@ -4782,6 +4942,7 @@ impl WorkspaceShell {
         {
             let tool = match key {
                 "1" => Some(DockToolId::Project),
+                "2" => Some(DockToolId::Database),
                 "0" => Some(DockToolId::Commit),
                 "4" => Some(DockToolId::Run),
                 "6" => Some(DockToolId::Problems),
@@ -4807,6 +4968,16 @@ impl WorkspaceShell {
             };
             self.split_active_pane(axis, window, cx);
             cx.stop_propagation();
+            return;
+        }
+
+        if self.focus_handle.is_focused(window)
+            && self.dock_layout.focused == FocusedRegion::StructureDock
+            && self.dock_layout.right_open == Some(DockToolId::Database)
+            && self.handle_database_key(keystroke, window, cx)
+        {
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
 
@@ -5495,19 +5666,29 @@ impl WorkspaceShell {
         )
     }
 
-    fn render_right_dock(&self, p: Palette, cx: &Context<'_, Self>) -> Option<Div> {
+    fn render_right_dock(&self, p: Palette, cx: &Context<'_, Self>) -> Option<AnyElement> {
         let tool = self.dock_layout.right_open?;
+        let island = self
+            .island(FocusedRegion::StructureDock, p)
+            .w(px(self.dock_layout.right_width))
+            .h_full()
+            .flex_none()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    this.focus_dock(FocusedRegion::StructureDock, window, cx);
+                }),
+            );
+
+        if tool == DockToolId::Database {
+            return Some(
+                self.render_database_dock(island.id("right-dock-database"), p, cx)
+                    .into_any_element(),
+            );
+        }
+
         Some(
-            self.island(FocusedRegion::StructureDock, p)
-                .w(px(self.dock_layout.right_width))
-                .h_full()
-                .flex_none()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                        this.focus_dock(FocusedRegion::StructureDock, window, cx);
-                    }),
-                )
+            island
                 .child(Self::dock_header(
                     tool.title(),
                     format!("{} symbols", self.structure.items().len()),
@@ -5523,7 +5704,8 @@ impl WorkspaceShell {
                     .flex_1()
                     .w_full()
                     .py(px(4.0)),
-                ),
+                )
+                .into_any_element(),
         )
     }
 
@@ -6655,7 +6837,7 @@ impl WorkspaceShell {
         .child(
             div()
                 .text_color(p.text_muted)
-                .child(status.focused_region.label()),
+                .child(self.status_focus_label(status.focused_region)),
         )
         .child(
             div()
@@ -6663,6 +6845,16 @@ impl WorkspaceShell {
                 .child(doc_status_text),
         )
         .children(config_notice)
+    }
+
+    const fn status_focus_label(&self, region: FocusedRegion) -> &'static str {
+        if matches!(region, FocusedRegion::StructureDock)
+            && matches!(self.dock_layout.right_open, Some(DockToolId::Database))
+        {
+            "Focus: Database"
+        } else {
+            region.label()
+        }
     }
 
     fn render_statusbar(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
@@ -6972,6 +7164,10 @@ impl WorkspaceShell {
             None => root,
         };
         let root = match self.render_open_project_overlay(cx) {
+            Some(overlay) => root.child(overlay),
+            None => root,
+        };
+        let root = match self.render_add_data_source_overlay(cx) {
             Some(overlay) => root.child(overlay),
             None => root,
         };

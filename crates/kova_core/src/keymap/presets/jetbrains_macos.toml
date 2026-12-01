@@ -406,6 +406,11 @@ action = "tool_window.project"
 
 [[bindings]]
 context = "Workspace"
+key = "cmd+2"
+action = "tool_window.database"
+
+[[bindings]]
+context = "Workspace"
 key = "cmd+4"
 action = "tool_window.run"
 

@@ -20,6 +20,8 @@ use kova_syntax::{
 };
 
 use super::{NewEntryKind, Palette, WorkspaceShell, line_comment_prefix};
+use crate::database::explorer::{DB_JUMP_TO_DATA_LIMIT, DbNodeKey};
+use crate::database::{ConnectionStatus, DataSourceId, DatabaseCommand, DbObjectKind};
 use crate::dock::project_tree::{
     fallback_fqcn_for_test_file, is_test_file_path, test_package_for_dir,
 };
@@ -88,6 +90,47 @@ pub(super) enum ContextMenuAction {
     ProjectCopyPath(PathBuf),
     /// Reveal the clicked node in the OS file manager (`Finder` / `Explorer` / file manager).
     ProjectRevealInFinder(PathBuf),
+    /// Execute `SELECT * FROM <table> LIMIT 100` for a database table or view (`KOVA-067`).
+    DbJumpToData {
+        /// Owning data source.
+        source_id: DataSourceId,
+        /// Optional schema name.
+        schema: Option<String>,
+        /// Target table or view name.
+        table: String,
+    },
+    /// Generate a DDL script for a database object (`KOVA-067`).
+    DbGenerateDdl {
+        /// Owning data source.
+        source_id: DataSourceId,
+        /// Object kind.
+        object_kind: DbObjectKind,
+        /// Optional schema name.
+        schema: Option<String>,
+        /// Object name.
+        name: String,
+    },
+    /// Open or focus a SQL Query Console for a data source / schema (`KOVA-067`).
+    DbOpenQueryConsole {
+        /// Owning data source.
+        source_id: DataSourceId,
+        /// Optional preselected schema.
+        default_schema: Option<String>,
+    },
+    /// Copy the dialect-quoted qualified name or simple name to the clipboard (`KOVA-067`).
+    DbCopyQualifiedName(String),
+    /// Refresh metadata for the clicked database node (`KOVA-067`).
+    DbRefresh(DbNodeKey),
+    /// Connect to a data source (`KOVA-067`).
+    DbConnect(DataSourceId),
+    /// Disconnect from a data source (`KOVA-067`).
+    DbDisconnect(DataSourceId),
+    /// Open `Data Source Properties` modal for editing (`KOVA-067`).
+    DbProperties(DataSourceId),
+    /// Duplicate an existing data source configuration (`KOVA-067`).
+    DbDuplicateSource(DataSourceId),
+    /// Remove a configured data source (`KOVA-067`).
+    DbRemoveSource(DataSourceId),
 }
 
 /// Single entry inside a [`ContextMenuModel`].
@@ -438,6 +481,245 @@ pub(super) fn build_project_tree_context_menu(
     items
 }
 
+/// Builds the deterministic item list for a *Database* explorer right-click context menu (`KOVA-067`).
+#[must_use]
+#[allow(
+    clippy::too_many_lines,
+    reason = "covers each DbNodeKey variant cleanly in one self-contained menu builder"
+)]
+pub(super) fn build_database_context_menu(
+    node: &DbNodeKey,
+    status: Option<&ConnectionStatus>,
+    copy_text: Option<String>,
+    macos: bool,
+) -> Vec<ContextMenuItem> {
+    let (sc_ddl, sc_console, sc_copy, sc_refresh) = if macos {
+        ("⌘⌥G", "⇧⌘F10", "⌘C", "⌘R")
+    } else {
+        ("Ctrl+Alt+G", "Ctrl+Shift+F10", "Ctrl+C", "F5")
+    };
+    let mut items = Vec::new();
+
+    match node {
+        DbNodeKey::Table(source_id, schema, name) | DbNodeKey::View(source_id, schema, name) => {
+            let object_kind = if matches!(node, DbNodeKey::Table(..)) {
+                DbObjectKind::Table
+            } else {
+                DbObjectKind::View
+            };
+            let schema_opt = (!schema.is_empty()).then(|| schema.clone());
+            items.push(ContextMenuItem::Action {
+                id: "db-jump-to-data",
+                icon: ContextMenuIcon::Run,
+                label: "Jump to Data".to_owned(),
+                shortcut: Some("F4"),
+                enabled: true,
+                action: ContextMenuAction::DbJumpToData {
+                    source_id: source_id.clone(),
+                    schema: schema_opt.clone(),
+                    table: name.clone(),
+                },
+            });
+            items.push(ContextMenuItem::Action {
+                id: "db-generate-ddl",
+                icon: ContextMenuIcon::None,
+                label: "Generate DDL".to_owned(),
+                shortcut: Some(sc_ddl),
+                enabled: true,
+                action: ContextMenuAction::DbGenerateDdl {
+                    source_id: source_id.clone(),
+                    object_kind,
+                    schema: schema_opt.clone(),
+                    name: name.clone(),
+                },
+            });
+            items.push(ContextMenuItem::Action {
+                id: "db-open-console",
+                icon: ContextMenuIcon::None,
+                label: "Open Query Console".to_owned(),
+                shortcut: Some(sc_console),
+                enabled: true,
+                action: ContextMenuAction::DbOpenQueryConsole {
+                    source_id: source_id.clone(),
+                    default_schema: schema_opt,
+                },
+            });
+            items.push(ContextMenuItem::Separator);
+            items.push(ContextMenuItem::Action {
+                id: "db-copy-qualified",
+                icon: ContextMenuIcon::None,
+                label: "Copy Qualified Name".to_owned(),
+                shortcut: Some(sc_copy),
+                enabled: copy_text.is_some(),
+                action: ContextMenuAction::DbCopyQualifiedName(copy_text.unwrap_or_default()),
+            });
+            items.push(ContextMenuItem::Action {
+                id: "db-refresh",
+                icon: ContextMenuIcon::None,
+                label: "Refresh".to_owned(),
+                shortcut: Some(sc_refresh),
+                enabled: true,
+                action: ContextMenuAction::DbRefresh(node.clone()),
+            });
+        }
+        DbNodeKey::DataSource(source_id) => {
+            let is_connected = matches!(status, Some(ConnectionStatus::Connected { .. }));
+            items.push(ContextMenuItem::Action {
+                id: "db-open-console",
+                icon: ContextMenuIcon::None,
+                label: "Open Query Console".to_owned(),
+                shortcut: Some(sc_console),
+                enabled: true,
+                action: ContextMenuAction::DbOpenQueryConsole {
+                    source_id: source_id.clone(),
+                    default_schema: None,
+                },
+            });
+            items.push(ContextMenuItem::Action {
+                id: "db-properties",
+                icon: ContextMenuIcon::None,
+                label: "Properties…".to_owned(),
+                shortcut: None,
+                enabled: true,
+                action: ContextMenuAction::DbProperties(source_id.clone()),
+            });
+            if is_connected {
+                items.push(ContextMenuItem::Action {
+                    id: "db-disconnect",
+                    icon: ContextMenuIcon::None,
+                    label: "Disconnect".to_owned(),
+                    shortcut: None,
+                    enabled: true,
+                    action: ContextMenuAction::DbDisconnect(source_id.clone()),
+                });
+            } else {
+                items.push(ContextMenuItem::Action {
+                    id: "db-connect",
+                    icon: ContextMenuIcon::Run,
+                    label: "Connect".to_owned(),
+                    shortcut: None,
+                    enabled: true,
+                    action: ContextMenuAction::DbConnect(source_id.clone()),
+                });
+            }
+            items.push(ContextMenuItem::Separator);
+            items.push(ContextMenuItem::Action {
+                id: "db-refresh",
+                icon: ContextMenuIcon::None,
+                label: "Refresh".to_owned(),
+                shortcut: Some(sc_refresh),
+                enabled: true,
+                action: ContextMenuAction::DbRefresh(node.clone()),
+            });
+            items.push(ContextMenuItem::Action {
+                id: "db-duplicate",
+                icon: ContextMenuIcon::None,
+                label: "Duplicate Data Source".to_owned(),
+                shortcut: None,
+                enabled: true,
+                action: ContextMenuAction::DbDuplicateSource(source_id.clone()),
+            });
+            items.push(ContextMenuItem::Action {
+                id: "db-remove",
+                icon: ContextMenuIcon::None,
+                label: "Remove Data Source".to_owned(),
+                shortcut: None,
+                enabled: true,
+                action: ContextMenuAction::DbRemoveSource(source_id.clone()),
+            });
+        }
+        DbNodeKey::Schema(source_id, schema) => {
+            items.push(ContextMenuItem::Action {
+                id: "db-open-console",
+                icon: ContextMenuIcon::None,
+                label: "Open Query Console".to_owned(),
+                shortcut: Some(sc_console),
+                enabled: true,
+                action: ContextMenuAction::DbOpenQueryConsole {
+                    source_id: source_id.clone(),
+                    default_schema: Some(schema.clone()),
+                },
+            });
+            items.push(ContextMenuItem::Action {
+                id: "db-refresh",
+                icon: ContextMenuIcon::None,
+                label: "Refresh".to_owned(),
+                shortcut: Some(sc_refresh),
+                enabled: true,
+                action: ContextMenuAction::DbRefresh(node.clone()),
+            });
+        }
+        DbNodeKey::Column(..) => {
+            items.push(ContextMenuItem::Action {
+                id: "db-copy-name",
+                icon: ContextMenuIcon::None,
+                label: "Copy Name".to_owned(),
+                shortcut: Some(sc_copy),
+                enabled: copy_text.is_some(),
+                action: ContextMenuAction::DbCopyQualifiedName(copy_text.unwrap_or_default()),
+            });
+            items.push(ContextMenuItem::Action {
+                id: "db-refresh",
+                icon: ContextMenuIcon::None,
+                label: "Refresh".to_owned(),
+                shortcut: Some(sc_refresh),
+                enabled: true,
+                action: ContextMenuAction::DbRefresh(node.clone()),
+            });
+        }
+        DbNodeKey::Index(source_id, schema, name)
+        | DbNodeKey::Sequence(source_id, schema, name)
+        | DbNodeKey::Function(source_id, schema, name) => {
+            let object_kind = match node {
+                DbNodeKey::Index(..) => DbObjectKind::Index,
+                DbNodeKey::Sequence(..) => DbObjectKind::Sequence,
+                _ => DbObjectKind::Function,
+            };
+            items.push(ContextMenuItem::Action {
+                id: "db-copy-name",
+                icon: ContextMenuIcon::None,
+                label: "Copy Name".to_owned(),
+                shortcut: Some(sc_copy),
+                enabled: copy_text.is_some(),
+                action: ContextMenuAction::DbCopyQualifiedName(copy_text.unwrap_or_default()),
+            });
+            items.push(ContextMenuItem::Action {
+                id: "db-generate-ddl",
+                icon: ContextMenuIcon::None,
+                label: "Generate DDL".to_owned(),
+                shortcut: Some(sc_ddl),
+                enabled: true,
+                action: ContextMenuAction::DbGenerateDdl {
+                    source_id: source_id.clone(),
+                    object_kind,
+                    schema: (!schema.is_empty()).then(|| schema.clone()),
+                    name: name.clone(),
+                },
+            });
+            items.push(ContextMenuItem::Action {
+                id: "db-refresh",
+                icon: ContextMenuIcon::None,
+                label: "Refresh".to_owned(),
+                shortcut: Some(sc_refresh),
+                enabled: true,
+                action: ContextMenuAction::DbRefresh(node.clone()),
+            });
+        }
+        DbNodeKey::Category(..) | DbNodeKey::Placeholder(..) => {
+            items.push(ContextMenuItem::Action {
+                id: "db-refresh",
+                icon: ContextMenuIcon::None,
+                label: "Refresh".to_owned(),
+                shortcut: Some(sc_refresh),
+                enabled: true,
+                action: ContextMenuAction::DbRefresh(node.clone()),
+            });
+        }
+    }
+
+    items
+}
+
 /// Outcome of feeding a keystroke into [`ContextMenuModel::handle_key`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ContextMenuKeyOutcome {
@@ -638,6 +920,35 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    /// Opens the *Database* explorer right-click context menu for visible `row` at `position` (`KOVA-067`).
+    pub(crate) fn open_database_context_menu(
+        &mut self,
+        row: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.close_completion_popup(cx);
+        self.close_project_options(cx);
+        self.db_explorer.set_filter_active(false);
+        self.db_explorer.select_index(row);
+        self.dock_layout.focus(FocusedRegion::StructureDock);
+        window.focus(&self.focus_handle);
+
+        let Some(entry) = self.db_explorer.visible_rows().get(row).cloned() else {
+            return;
+        };
+        let status = self.db_explorer.source_status(entry.key.source_id());
+        let copy_text = self.db_explorer.copy_name_for_key(&entry.key);
+        let items =
+            build_database_context_menu(&entry.key, status, copy_text, cfg!(target_os = "macos"));
+        self.context_menu = Some(ContextMenuState::new(ContextMenuModel::new(
+            (f32::from(position.x), f32::from(position.y)),
+            items,
+        )));
+        cx.notify();
+    }
+
     /// Opens the *Project* tree right-click context menu for visible `row` at `position`.
     pub(super) fn open_project_context_menu(
         &mut self,
@@ -678,7 +989,7 @@ impl WorkspaceShell {
     }
 
     /// Closes the floating context menu if open.
-    pub(super) fn close_context_menu(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn close_context_menu(&mut self, cx: &mut Context<'_, Self>) {
         if self.context_menu.take().is_some() {
             cx.notify();
         }
@@ -816,8 +1127,93 @@ impl WorkspaceShell {
             ContextMenuAction::ProjectRevealInFinder(rel_path) => {
                 self.reveal_project_node_in_file_manager(&rel_path, cx);
             }
+            db_action => {
+                self.execute_db_context_menu_action(db_action, window, cx);
+            }
         }
         cx.notify();
+    }
+
+    fn execute_db_context_menu_action(
+        &mut self,
+        action: ContextMenuAction,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match action {
+            ContextMenuAction::DbJumpToData {
+                source_id,
+                schema,
+                table,
+            } => {
+                self.dispatch_database_command(
+                    DatabaseCommand::JumpToData {
+                        source_id,
+                        schema,
+                        table,
+                        limit: DB_JUMP_TO_DATA_LIMIT,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            ContextMenuAction::DbGenerateDdl {
+                source_id,
+                object_kind,
+                schema,
+                name,
+            } => {
+                self.dispatch_database_command(
+                    DatabaseCommand::GenerateDdl {
+                        source_id,
+                        object_kind,
+                        schema,
+                        name,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            ContextMenuAction::DbOpenQueryConsole {
+                source_id,
+                default_schema,
+            } => {
+                self.dispatch_database_command(
+                    DatabaseCommand::OpenQueryConsole {
+                        source_id,
+                        default_schema,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            ContextMenuAction::DbCopyQualifiedName(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                self.set_notice(StatusKind::Info, format!("Copied: {text}"), cx);
+            }
+            ContextMenuAction::DbRefresh(key) => {
+                for cmd in self.db_explorer.refresh_commands_for_key(&key) {
+                    self.dispatch_database_command(cmd, window, cx);
+                }
+            }
+            ContextMenuAction::DbConnect(id) => {
+                self.dispatch_database_command(DatabaseCommand::Connect(id), window, cx);
+            }
+            ContextMenuAction::DbDisconnect(id) => {
+                self.dispatch_database_command(DatabaseCommand::Disconnect(id), window, cx);
+            }
+            ContextMenuAction::DbProperties(id) => {
+                self.open_add_data_source_modal(Some(&id), window, cx);
+            }
+            ContextMenuAction::DbDuplicateSource(id) => {
+                self.duplicate_data_source(&id, window, cx);
+            }
+            ContextMenuAction::DbRemoveSource(id) => {
+                self.db_explorer.remove_source(&id);
+                self.dispatch_database_command(DatabaseCommand::RemoveDataSource(id), window, cx);
+            }
+            _ => {}
+        }
     }
 
     fn open_syntax_has_tests(&self, rel_path: &Path, cx: &Context<'_, Self>) -> bool {
@@ -1433,5 +1829,95 @@ mod tests {
             model.handle_key(&Keystroke::parse("escape").unwrap()),
             ContextMenuKeyOutcome::Close
         );
+    }
+
+    #[test]
+    fn database_context_menu_covers_table_source_schema_and_objects() {
+        let src_id = DataSourceId("pg-prod".to_owned());
+        let table_node = DbNodeKey::Table(src_id.clone(), "public".to_owned(), "orders".to_owned());
+        let table_items = build_database_context_menu(
+            &table_node,
+            Some(&ConnectionStatus::Connected {
+                server_version: Some("16.4".to_owned()),
+            }),
+            Some("\"public\".\"orders\"".to_owned()),
+            true,
+        );
+        let table_labels: Vec<&str> = table_items
+            .iter()
+            .filter_map(|item| match item {
+                ContextMenuItem::Action { label, .. } => Some(label.as_str()),
+                ContextMenuItem::Separator => None,
+            })
+            .collect();
+        assert_eq!(
+            table_labels,
+            vec![
+                "Jump to Data",
+                "Generate DDL",
+                "Open Query Console",
+                "Copy Qualified Name",
+                "Refresh",
+            ]
+        );
+        assert!(matches!(
+            &table_items[0],
+            ContextMenuItem::Action {
+                action: ContextMenuAction::DbJumpToData { table, .. },
+                ..
+            } if table == "orders"
+        ));
+
+        let ds_node = DbNodeKey::DataSource(src_id.clone());
+        let disconnected_items = build_database_context_menu(
+            &ds_node,
+            Some(&ConnectionStatus::Disconnected),
+            None,
+            false,
+        );
+        assert!(disconnected_items.iter().any(|i| matches!(
+            i,
+            ContextMenuItem::Action {
+                action: ContextMenuAction::DbConnect(_),
+                ..
+            }
+        )));
+        assert!(disconnected_items.iter().any(|i| matches!(
+            i,
+            ContextMenuItem::Action {
+                action: ContextMenuAction::DbDuplicateSource(_),
+                ..
+            }
+        )));
+
+        let connected_items = build_database_context_menu(
+            &ds_node,
+            Some(&ConnectionStatus::Connected {
+                server_version: None,
+            }),
+            None,
+            false,
+        );
+        assert!(connected_items.iter().any(|i| matches!(
+            i,
+            ContextMenuItem::Action {
+                action: ContextMenuAction::DbDisconnect(_),
+                ..
+            }
+        )));
+
+        let idx_node = DbNodeKey::Index(src_id, "public".to_owned(), "idx_orders".to_owned());
+        let idx_items =
+            build_database_context_menu(&idx_node, None, Some("idx_orders".to_owned()), false);
+        assert!(idx_items.iter().any(|i| matches!(
+            i,
+            ContextMenuItem::Action {
+                action: ContextMenuAction::DbGenerateDdl {
+                    object_kind: DbObjectKind::Index,
+                    ..
+                },
+                ..
+            }
+        )));
     }
 }
