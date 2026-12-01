@@ -191,6 +191,7 @@ const EXPECTED_REQUIRED_IDS: &[&str] = &[
     ids::TOOL_WINDOW_HIDE_ALL,
     ids::VIEW_TOGGLE_FOCUS_MODE,
     ids::VIEW_OPEN_SETTINGS,
+    ids::APP_CHECK_FOR_UPDATES,
     ids::VIEW_CLOSE_TAB,
     ids::GIT_COMMIT,
     ids::GIT_BRANCHES,
