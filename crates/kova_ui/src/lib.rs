@@ -51,8 +51,9 @@ pub use shell::{
     OpenProjectKeyOutcome, OpenProjectModal, OpenProjectModalMode, OpenProjectRequestOutcome,
     PendingProjectSwitch, ProjectDropdownAction, ProjectDropdownKeyOutcome, ProjectDropdownModel,
     ProjectDropdownRow, ProjectHostCommand, ProjectHostSink, StartupMetrics, SwitchProjectError,
-    SwitchProjectMode, WorkspaceShell, canonicalize_or_raw, create_project_item_on_disk,
-    paths_match,
+    SwitchProjectMode, UpdateBannerAction, UpdateFailureKind, UpdateHostCommand, UpdateHostSink,
+    UpdateKeyOutcome, UpdateModalButton, UpdateModalModel, UpdateUiState, WorkspaceShell,
+    canonicalize_or_raw, create_project_item_on_disk, format_bytes, paths_match,
 };
 pub use terminal::{TerminalDock, TerminalLaunch, TerminalView};
 pub use test_runner::{TestRunRequest, TestRunSink, TestRunnerAction, TestRunnerModel};

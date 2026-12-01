@@ -239,6 +239,12 @@ impl KovaPaths {
         self.cache.join("workspaces")
     }
 
+    /// Returns `~/.cache/kova/updates`.
+    #[must_use]
+    pub fn updates_cache_dir(&self) -> PathBuf {
+        self.cache.join("updates")
+    }
+
     /// Computes a deterministic 32-character lowercase hex SHA-256 hash prefix
     /// for the canonicalized `project_root`.
     ///
@@ -462,6 +468,10 @@ mod tests {
         assert_eq!(
             paths.workspaces_cache_dir(),
             PathBuf::from("/Users/tester/.cache/kova/workspaces")
+        );
+        assert_eq!(
+            paths.updates_cache_dir(),
+            PathBuf::from("/Users/tester/.cache/kova/updates")
         );
     }
 

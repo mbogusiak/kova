@@ -25,6 +25,7 @@ fn omakase_defaults_match_specification() {
     assert!(defaults.jvm.auto_decompile_class);
     assert!(defaults.jvm.lombok_enabled);
     assert!(defaults.terminal.inject_java_home);
+    assert!(defaults.updates.auto_check_updates);
 }
 
 #[test]
@@ -410,4 +411,34 @@ fn non_finite_floats_nan_and_infinity_are_rejected_and_rolled_back() {
         }
     ));
     assert_eq!(doc.to_toml_string(), raw);
+}
+
+#[test]
+fn updates_section_defaults_to_true_preserves_comments_and_is_known() {
+    let default_doc = SettingsDocument::default_template().expect("default template");
+    assert!(default_doc.settings().updates.auto_check_updates);
+    assert_eq!(default_doc.unknown_keys(), Vec::<String>::new());
+
+    let commented = "\
+# Personal Kova settings
+[updates]
+# Check on launch
+auto_check_updates = true # keep inline comment
+";
+    let mut doc = SettingsDocument::from_toml_str(commented).expect("parse updates");
+    assert!(doc.settings().updates.auto_check_updates);
+    assert_eq!(doc.unknown_keys(), Vec::<String>::new());
+
+    doc.set_setting(SettingUpdate::UpdatesAutoCheckUpdates(false))
+        .expect("toggle auto_check_updates");
+    assert!(!doc.settings().updates.auto_check_updates);
+    assert_eq!(
+        doc.to_toml_string(),
+        "\
+# Personal Kova settings
+[updates]
+# Check on launch
+auto_check_updates = false # keep inline comment
+"
+    );
 }

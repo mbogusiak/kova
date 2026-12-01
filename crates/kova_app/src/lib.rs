@@ -16,6 +16,7 @@ pub mod io;
 pub mod menus;
 pub mod test_runs;
 pub mod theme_watch;
+pub mod updater;
 
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -33,7 +34,7 @@ use gpui::{
 use kova_ui::settings::{SettingsWriteRequest, SettingsWriteSink};
 use kova_ui::{
     KovaTheme, ProjectHostCommand, ProjectHostSink, SaveRequest, SaveSink, StartupMetrics,
-    StatusKind, WorkspaceShell, canonicalize_or_raw,
+    StatusKind, UpdateHostCommand, UpdateHostSink, WorkspaceShell, canonicalize_or_raw,
 };
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{mpsc, oneshot};
@@ -215,6 +216,10 @@ pub enum ProcessEvent {
     RecentProjects(Result<Vec<kova_core::RecentProject>, String>),
     /// A window requested a multi-window or `Recent Projects` host operation.
     ProjectHost(ProjectHostCommand),
+    /// A window or global menu requested a self-update host command (`KOVA-072`).
+    UpdateHost(UpdateHostCommand),
+    /// Background self-update worker progress or completion event (`KOVA-072`).
+    UpdateWorker(updater::UpdateWorkerEvent),
 }
 
 /// One registered workspace window and its dedicated event channel (`KOVA-054`).
@@ -331,6 +336,10 @@ pub(crate) struct AppHostState {
         WindowRegistry<WindowId, WindowHandle<WorkspaceShell>, mpsc::UnboundedSender<AppEvent>>,
     /// Latest `Recent Projects` list, seeded into windows opened later (`KOVA-065`).
     pub(crate) recent_projects: Vec<kova_core::RecentProject>,
+    /// Whether `--probe-startup` / `KOVA_STARTUP_PROBE=1` was passed (`KOVA-072`).
+    pub(crate) exit_after_first_frame: bool,
+    /// Process-wide self-update controller (`KOVA-072`).
+    pub(crate) update_controller: updater::UpdateController,
 }
 
 impl gpui::Global for AppHostState {}
@@ -609,11 +618,13 @@ fn handle_process_event(event: ProcessEvent, cx: &mut App) {
             }
         }
         ProcessEvent::Theme(ThemeWatchEvent::Settings(source)) => {
+            let settings = updater::settings_from_source(&source);
             for window in windows {
                 drop(window.update(cx, |shell, _, cx| {
                     shell.update_settings_source(source.clone(), cx);
                 }));
             }
+            updater::maybe_start_auto_check(&settings, cx);
         }
         ProcessEvent::Theme(ThemeWatchEvent::SettingsInvalid(message)) => {
             for window in windows {
@@ -643,6 +654,8 @@ fn handle_process_event(event: ProcessEvent, cx: &mut App) {
             }
         }
         ProcessEvent::ProjectHost(command) => handle_project_host_command(command, cx),
+        ProcessEvent::UpdateHost(command) => updater::handle_update_command(command, cx),
+        ProcessEvent::UpdateWorker(worker_event) => updater::handle_worker_event(worker_event, cx),
     }
 }
 
@@ -764,13 +777,22 @@ pub fn open_workspace_window(
         (host.runtime.clone(), host.process_tx.clone())
     };
     let (events_tx, events_rx) = mpsc::unbounded_channel::<AppEvent>();
+    let process_for_project = process_tx.clone();
     let project_host_sink: ProjectHostSink = Arc::new(move |cmd| {
-        drop(process_tx.send(ProcessEvent::ProjectHost(cmd)));
+        drop(process_for_project.send(ProcessEvent::ProjectHost(cmd)));
+    });
+    let update_host_sink: UpdateHostSink = Arc::new(move |cmd| {
+        drop(process_tx.send(ProcessEvent::UpdateHost(cmd)));
     });
 
     let runtime_for_shell = runtime;
     let events_for_shell = events_tx.clone();
     let recent_projects = cx.global::<AppHostState>().recent_projects.clone();
+    let update_state = cx
+        .global::<AppHostState>()
+        .update_controller
+        .ui_state()
+        .clone();
     let window = cx
         .open_window(default_window_options(cx), move |_, cx| {
             cx.activate(true);
@@ -781,8 +803,10 @@ pub fn open_workspace_window(
                     &runtime_for_shell,
                     &events_for_shell,
                     project_host_sink,
+                    update_host_sink,
                 );
                 shell.set_recent_projects(recent_projects, cx);
+                shell.apply_update_state(update_state, false, cx);
                 match project_root {
                     Some(root) => shell.with_project_root(root),
                     None => shell,
@@ -899,6 +923,8 @@ fn launch_initial_app(
         process_tx: process_tx.clone(),
         registry: WindowRegistry::new(),
         recent_projects: Vec::new(),
+        exit_after_first_frame: options.exit_after_first_frame,
+        update_controller: updater::UpdateController::new(),
     });
 
     cx.on_window_closed(|cx| {
@@ -916,6 +942,10 @@ fn launch_initial_app(
     let process_for_shell = process_tx.clone();
     let project_host_sink: ProjectHostSink = Arc::new(move |cmd| {
         drop(process_for_shell.send(ProcessEvent::ProjectHost(cmd)));
+    });
+    let process_for_updates = process_tx.clone();
+    let update_host_sink: UpdateHostSink = Arc::new(move |cmd| {
+        drop(process_for_updates.send(ProcessEvent::UpdateHost(cmd)));
     });
 
     let open_result = cx.open_window(default_window_options(cx), move |_, cx| {
@@ -940,6 +970,7 @@ fn launch_initial_app(
                 &runtime_for_shell,
                 &events_for_shell,
                 project_host_sink,
+                update_host_sink,
             );
             match project_root {
                 Some(root) => shell.with_project_root(root),
@@ -995,6 +1026,7 @@ fn install_shell_sinks(
     runtime: &Handle,
     events: &mpsc::UnboundedSender<AppEvent>,
     project_host_sink: ProjectHostSink,
+    update_host_sink: UpdateHostSink,
 ) {
     shell.set_save_sink(save_sink(runtime.clone(), events.clone()));
     shell.set_settings_sink(settings_write_sink(runtime, events.clone()));
@@ -1010,6 +1042,7 @@ fn install_shell_sinks(
     shell.set_definition_sink(definition::definition_sink(runtime.clone(), events.clone()));
     shell.set_completion_sink(completion::completion_sink(runtime.clone(), events.clone()));
     shell.set_project_host_sink(project_host_sink);
+    shell.set_update_host_sink(update_host_sink);
 }
 
 fn default_window_options(cx: &App) -> WindowOptions {

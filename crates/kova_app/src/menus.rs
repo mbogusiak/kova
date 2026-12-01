@@ -11,8 +11,8 @@ use gpui::{App, PathPromptOptions, WindowHandle, WindowId};
 use kova_config::KovaPaths;
 use kova_core::{MAX_RECENT_PROJECTS_IN_MENU, RecentProject, RecentProjectsStore};
 use kova_ui::app_menu::{
-    ClearRecentProjects, OpenFile, OpenProject, OpenProjectInNewWindow, OpenRecentProject, Quit,
-    app_menus, bind_menu_keys,
+    CheckForUpdates, ClearRecentProjects, OpenFile, OpenProject, OpenProjectInNewWindow,
+    OpenRecentProject, Quit, app_menus, bind_menu_keys,
 };
 use kova_ui::{StatusKind, WorkspaceShell};
 use tokio::runtime::Handle;
@@ -85,6 +85,10 @@ pub fn install(cx: &mut App) {
     cx.set_menus(app_menus(&[]));
 
     cx.on_action(|_: &Quit, cx| cx.quit());
+
+    cx.on_action(|_: &CheckForUpdates, cx| {
+        crate::updater::trigger_interactive_check(cx);
+    });
 
     cx.on_action(|_: &OpenProject, cx| {
         prompt_and_open_project(cx);

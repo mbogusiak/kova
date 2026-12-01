@@ -232,6 +232,8 @@ pub enum ShellAction {
     PrevProblem,
     /// Open *Settings* (`Cmd+,`).
     OpenSettings,
+    /// Check for newer Kova releases (`app.check_for_updates`).
+    CheckForUpdates,
     /// Open or close the Git *Commit* panel (`Cmd+K` / `Ctrl+K`).
     ToggleCommitPanel,
     /// Open or close the *Git Branches* popup (`Ctrl+V` / `Cmd+Shift+grave` on macOS, `Alt+grave` / `Ctrl+Shift+grave` on Linux).
@@ -386,6 +388,7 @@ impl ShellAction {
             ids::EDITOR_FIND_IN_FILES => Self::FindInFiles,
             ids::NAVIGATION_SEARCH_EVERYWHERE => Self::OpenSearchEverywhere,
             ids::VIEW_OPEN_SETTINGS => Self::OpenSettings,
+            ids::APP_CHECK_FOR_UPDATES => Self::CheckForUpdates,
             ids::GIT_COMMIT => Self::ToggleCommitPanel,
             ids::GIT_BRANCHES => Self::ToggleBranchesPopup,
             ids::BUILD_BUILD_PROJECT => Self::BuildProject,

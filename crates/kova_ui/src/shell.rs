@@ -52,6 +52,7 @@ mod open_project_modal;
 mod project;
 mod project_dropdown;
 mod project_panel;
+mod update_modal;
 
 use context_menu::ContextMenuState;
 
@@ -72,6 +73,10 @@ pub use project_dropdown::{
 use project_panel::NewProjectItemModal;
 pub use project_panel::{
     NewEntryKind, NewItemKeyOutcome, NewProjectItemState, create_project_item_on_disk,
+};
+pub use update_modal::{
+    UpdateBannerAction, UpdateFailureKind, UpdateHostCommand, UpdateHostSink, UpdateKeyOutcome,
+    UpdateModalButton, UpdateModalModel, UpdateUiState, format_bytes,
 };
 
 use crate::app_menu::{OpenSettings, SearchEverywhere};
@@ -569,6 +574,10 @@ pub struct WorkspaceShell {
     close_after_save: Option<PathBuf>,
     /// Interactive *Open Project* modal state (`KOVA-054`).
     open_project_modal: Option<OpenProjectModal>,
+    /// Self-update modal and top banner state (`KOVA-072`).
+    update_modal: UpdateModalModel,
+    /// Host callback coordinating self-update checks, installs, and relaunch (`KOVA-072`).
+    update_host_sink: Option<UpdateHostSink>,
     /// Pending *Save & Switch* batch-save state (`KOVA-054`).
     pending_project_switch: Option<PendingProjectSwitch>,
     /// Host callback coordinating `Recent Projects` and multi-window opens (`KOVA-054`).
@@ -761,6 +770,8 @@ impl WorkspaceShell {
             viewport_px: (1440.0, 900.0),
             close_after_save: None,
             open_project_modal: None,
+            update_modal: UpdateModalModel::new(),
+            update_host_sink: None,
             pending_project_switch: None,
             project_host_sink: None,
             recent_projects: Vec::new(),
@@ -2927,6 +2938,10 @@ impl WorkspaceShell {
             cx.stop_propagation();
             return true;
         }
+        if self.handle_update_modal_key(keystroke, window, cx) {
+            cx.stop_propagation();
+            return true;
+        }
         if self.handle_new_item_modal_key(keystroke, window, cx) {
             cx.stop_propagation();
             return true;
@@ -3132,6 +3147,7 @@ impl WorkspaceShell {
             ShellAction::RunLast => self.run_last_action(cx),
             ShellAction::RunAllTests => self.run_all_tests_action(cx),
             ShellAction::OpenSettings => self.open_settings(window, cx),
+            ShellAction::CheckForUpdates => self.trigger_check_for_updates(window, cx),
             ShellAction::ToggleCommitPanel => self.toggle_commit_panel(window, cx),
             ShellAction::ToggleBranchesPopup => self.toggle_branches_popup(window, cx),
             ShellAction::GoToDefinition => self.go_to_definition_at(None, window, cx),
@@ -6790,8 +6806,11 @@ impl Render for WorkspaceShell {
             .flex_col()
             .px(px(density.outer_margin_px()))
             .pb(px(density.outer_margin_px()))
-            .gap(px(density.island_gap_px()))
-            .child(self.render_workspace(p, cx));
+            .gap(px(density.island_gap_px()));
+        if let Some(banner) = self.render_update_banner_view(cx) {
+            workspace = workspace.child(banner);
+        }
+        workspace = workspace.child(self.render_workspace(p, cx));
         if self.show_status_bar {
             workspace = workspace.child(self.render_statusbar(p, cx));
         }
@@ -6809,6 +6828,7 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::toggle_branches_popup_action))
             .on_action(cx.listener(Self::close_tab_action))
             .on_action(cx.listener(Self::open_settings_action))
+            .on_action(cx.listener(Self::check_for_updates_action))
             .on_action(cx.listener(Self::search_everywhere_action))
             .on_action(cx.listener(Self::toggle_project_tree_action))
             .on_action(cx.listener(Self::toggle_terminal_action))
@@ -6881,6 +6901,10 @@ impl WorkspaceShell {
             None => root,
         };
         let root = match self.render_open_project_overlay(cx) {
+            Some(overlay) => root.child(overlay),
+            None => root,
+        };
+        let root = match self.render_update_overlay(cx) {
             Some(overlay) => root.child(overlay),
             None => root,
         };

@@ -36,6 +36,9 @@ lombok_enabled = true
 [terminal]
 font_size = 12.5
 inject_java_home = true
+
+[updates]
+auto_check_updates = true
 "#;
 
 /// Bidirectional `settings.toml` document holding both the lossless TOML CST
@@ -362,7 +365,8 @@ fn collect_unknown_keys(table: &dyn TableLike, prefix: &str, out: &mut Vec<Strin
             format!("{prefix}.{key}")
         };
         if let Some(sub) = item.as_table_like() {
-            if matches!(key, "editor" | "ui" | "jvm" | "terminal") && prefix.is_empty() {
+            if matches!(key, "editor" | "ui" | "jvm" | "terminal" | "updates") && prefix.is_empty()
+            {
                 collect_unknown_keys(sub, &full, out);
             } else {
                 out.push(full);
@@ -402,5 +406,6 @@ fn is_known_setting_key(dotted: &str) -> bool {
             | "terminal.font_size"
             | "terminal.inject_java_home"
             | "terminal.scrollback_lines"
+            | "updates.auto_check_updates"
     )
 }

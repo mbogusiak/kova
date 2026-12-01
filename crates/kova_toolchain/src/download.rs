@@ -100,8 +100,19 @@ impl ReqwestTransport {
     /// # Errors
     /// Returns [`ToolchainError::DownloadFailed`] if the underlying HTTP client cannot be constructed.
     pub fn new(cancelled: Arc<AtomicBool>) -> Result<Self, ToolchainError> {
+        Self::with_user_agent(cancelled, "kova-toolchain/0.1")
+    }
+
+    /// Creates a new [`ReqwestTransport`] with a 30-second connect timeout and a custom `User-Agent`.
+    ///
+    /// # Errors
+    /// Returns [`ToolchainError::DownloadFailed`] if the underlying HTTP client cannot be constructed.
+    pub fn with_user_agent(
+        cancelled: Arc<AtomicBool>,
+        user_agent: &str,
+    ) -> Result<Self, ToolchainError> {
         let client = Client::builder()
-            .user_agent("kova-toolchain/0.1")
+            .user_agent(user_agent)
             .connect_timeout(Duration::from_secs(30))
             .build()
             .map_err(|err| ToolchainError::DownloadFailed {
