@@ -1,15 +1,20 @@
-//! Database & Schema Explorer domain contracts, connection models, and UI views (`KOVA-067`).
+//! Native Database Client UI contracts, Explorer, Data Grid, and Exporters (`KOVA-067` & `KOVA-069` / Epic E12).
 //!
-//! All state models in [`explorer`] and [`add_source_modal`] are headless Rust structures
-//! decoupled from I/O drivers via [`DatabaseCommand`] / [`DatabaseCommandSink`] and
-//! [`DatabaseEvent`].
+//! All domain models in [`explorer`], [`add_source_modal`], [`grid`], and [`export`]
+//! are headless Rust structures decoupled from I/O drivers via
+//! [`DatabaseCommand`] / [`DatabaseCommandSink`] and [`DatabaseEvent`].
 
 pub mod add_source_modal;
 pub mod explorer;
+pub mod export;
+pub mod grid;
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+use kova_tools::db::{CellValue, DatabaseDialect, DbError, QueryResultSet};
 
 pub use add_source_modal::{
     AddDataSourceModal, AddSourceField, AddSourceKeyOutcome, AddSourceTab, ModalMode,
@@ -18,6 +23,18 @@ pub use add_source_modal::{
 pub use explorer::{
     DB_FILTER_BAR_HEIGHT_PX, DB_ROW_HEIGHT_PX, DB_TREE_INDENT_PX, DatabaseExplorerModel,
     DbCategoryKind, DbNodeKey, DbTreeKeyOutcome, DbTreeRow, DbTreeRowKind, PlaceholderKind,
+};
+pub use export::{
+    ExportDestination, ExportFormat, ExportOptions, ExportScope, NullRepr, export_csv, export_json,
+    export_markdown, export_rows, export_sql_insert, export_tsv, write_export_to_path,
+};
+pub use grid::{
+    DataGridAction, DataGridState, DatabaseResultsModel, EditBlockedReason, FilterMode,
+    FilterState, GRID_HEADER_HEIGHT_PX, GRID_ROW_HEIGHT_PX, GRID_ROW_NUMBER_WIDTH_PX, GridRowRef,
+    INSPECTOR_DEFAULT_WIDTH_PX, INSPECTOR_MAX_WIDTH_PX, INSPECTOR_MIN_WIDTH_PX, InsertedRow,
+    InspectorMode, PAGE_SIZE_OPTIONS, PendingChanges, QueryOutcome, ResultTabState,
+    SqlErrorSnippet, SqlSnippetLine, ValueInspectorState, build_dml_batch, extract_error_snippet,
+    format_hex_dump, format_preview_sql, minify_json, pretty_print_json,
 };
 
 /// Unique identifier for a configured data source (`UUID` v4 or stable slug).
@@ -32,17 +49,21 @@ impl DataSourceId {
     }
 }
 
+/// Unique identifier of a SQL query console tab (`KOVA-068`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct QueryConsoleId(pub u64);
+
 /// Supported SQL database engines selectable in the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DbEngine {
-    /// `PostgreSQL` (default port `5432`).
+    /// `PostgreSQL` (`$1, $2` placeholders, `"ident"` quotes, default port `5432`).
     #[default]
     PostgreSql,
-    /// `MySQL` 8+ (default port `3306`).
+    /// `MySQL` 8+ (`?` placeholders, `` `ident` `` quotes, default port `3306`).
     MySql,
-    /// `MariaDB` 10+ (default port `3306`).
+    /// `MariaDB` 10+ (`?` placeholders, `` `ident` `` quotes, default port `3306`).
     MariaDb,
-    /// Embedded `SQLite` database file or `:memory:`.
+    /// Embedded `SQLite` database file or `:memory:` (`?` placeholders, `"ident"` quotes).
     Sqlite,
 }
 
@@ -124,28 +145,65 @@ impl DbEngine {
 
     /// Converts from `kova_config::DatabaseDialect`.
     #[must_use]
-    pub const fn from_dialect(dialect: kova_config::DatabaseDialect) -> Self {
+    pub const fn from_dialect(dialect: DatabaseDialect) -> Self {
         match dialect {
-            kova_config::DatabaseDialect::Postgres => Self::PostgreSql,
-            kova_config::DatabaseDialect::MySql => Self::MySql,
-            kova_config::DatabaseDialect::MariaDb => Self::MariaDb,
-            kova_config::DatabaseDialect::Sqlite => Self::Sqlite,
+            DatabaseDialect::Postgres => Self::PostgreSql,
+            DatabaseDialect::MySql => Self::MySql,
+            DatabaseDialect::MariaDb => Self::MariaDb,
+            DatabaseDialect::Sqlite => Self::Sqlite,
         }
     }
 
     /// Converts to `kova_config::DatabaseDialect`.
     #[must_use]
-    pub const fn to_dialect(self) -> kova_config::DatabaseDialect {
+    pub const fn to_dialect(self) -> DatabaseDialect {
         match self {
-            Self::PostgreSql => kova_config::DatabaseDialect::Postgres,
-            Self::MySql => kova_config::DatabaseDialect::MySql,
-            Self::MariaDb => kova_config::DatabaseDialect::MariaDb,
-            Self::Sqlite => kova_config::DatabaseDialect::Sqlite,
+            Self::PostgreSql => DatabaseDialect::Postgres,
+            Self::MySql => DatabaseDialect::MySql,
+            Self::MariaDb => DatabaseDialect::MariaDb,
+            Self::Sqlite => DatabaseDialect::Sqlite,
+        }
+    }
+
+    /// Quotes an optional `schema` and `table` name according to the dialect.
+    #[must_use]
+    pub fn quote_qualified(self, schema: Option<&str>, table: &str) -> String {
+        self.format_qualified_name(schema, table)
+    }
+
+    /// Returns the 1-based bind parameter placeholder (`$1` for PostgreSQL, `?` otherwise).
+    #[must_use]
+    pub fn placeholder(self, one_based_index: usize) -> String {
+        match self {
+            Self::PostgreSql => format!("${one_based_index}"),
+            Self::MySql | Self::MariaDb | Self::Sqlite => "?".to_owned(),
         }
     }
 }
 
-/// Environment tag classifying a data source (`None`, `Dev`, `Staging`, `Prod`).
+impl From<DatabaseDialect> for DbEngine {
+    fn from(dialect: DatabaseDialect) -> Self {
+        match dialect {
+            DatabaseDialect::Postgres => Self::PostgreSql,
+            DatabaseDialect::MySql => Self::MySql,
+            DatabaseDialect::MariaDb => Self::MariaDb,
+            DatabaseDialect::Sqlite => Self::Sqlite,
+        }
+    }
+}
+
+impl From<DbEngine> for DatabaseDialect {
+    fn from(engine: DbEngine) -> Self {
+        match engine {
+            DbEngine::PostgreSql => Self::Postgres,
+            DbEngine::MySql => Self::MySql,
+            DbEngine::MariaDb => Self::MariaDb,
+            DbEngine::Sqlite => Self::Sqlite,
+        }
+    }
+}
+
+/// Environment safety tag classifying a data source (`None`, `Dev`, `Staging`, `Prod`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum EnvironmentTag {
     /// No environment classification.
@@ -155,7 +213,7 @@ pub enum EnvironmentTag {
     Dev,
     /// Staging / pre-production environment.
     Staging,
-    /// Production environment (shows safety cues in UI).
+    /// Production environment (shows safety cues and guards DML commits).
     Prod,
 }
 
@@ -177,6 +235,12 @@ impl EnvironmentTag {
     /// Short uppercase pill label shown beside a data source row.
     #[must_use]
     pub const fn short_badge(self) -> Option<&'static str> {
+        self.badge_label()
+    }
+
+    /// Returns the short uppercase badge label, or `None` when [`Self::None`].
+    #[must_use]
+    pub const fn badge_label(self) -> Option<&'static str> {
         match self {
             Self::None => None,
             Self::Dev => Some("DEV"),
@@ -464,6 +528,181 @@ impl DataSourceConfig {
     }
 }
 
+impl From<kova_tools::db::EnvironmentTag> for EnvironmentTag {
+    fn from(tag: kova_tools::db::EnvironmentTag) -> Self {
+        match tag {
+            kova_tools::db::EnvironmentTag::None => Self::None,
+            kova_tools::db::EnvironmentTag::Dev => Self::Dev,
+            kova_tools::db::EnvironmentTag::Staging => Self::Staging,
+            kova_tools::db::EnvironmentTag::Prod => Self::Prod,
+        }
+    }
+}
+
+/// Typed representation of a SQL result cell in the Data Grid.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DbValue {
+    /// SQL `NULL`.
+    Null,
+    /// Boolean value.
+    Bool(bool),
+    /// Signed 64-bit integer.
+    Int(i64),
+    /// 64-bit floating-point number.
+    Float(f64),
+    /// Exact decimal string (preserves arbitrary precision and large unsigned integers).
+    Decimal(String),
+    /// Plain text string.
+    Text(String),
+    /// JSON / JSONB payload.
+    Json(String),
+    /// Timestamp, date, or time string.
+    Timestamp(String),
+    /// UUID string.
+    Uuid(String),
+    /// Binary `BLOB` / `BYTEA` payload.
+    Bytes(Vec<u8>),
+}
+
+impl DbValue {
+    /// Returns `true` when this cell is SQL `NULL`.
+    #[must_use]
+    pub const fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    /// Returns `true` when this cell holds a numeric value (`Int`, `Float`, or `Decimal`).
+    #[must_use]
+    pub const fn is_numeric(&self) -> bool {
+        matches!(self, Self::Int(_) | Self::Float(_) | Self::Decimal(_))
+    }
+
+    /// Formats a compact single-line string for display inside a grid cell.
+    ///
+    /// Line breaks in text and JSON values are normalized to `↵`.
+    #[must_use]
+    pub fn display_compact(&self) -> String {
+        match self {
+            Self::Null => "NULL".to_owned(),
+            Self::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+            Self::Int(i) => i.to_string(),
+            Self::Float(f) => f.to_string(),
+            Self::Decimal(s) | Self::Timestamp(s) | Self::Uuid(s) => s.clone(),
+            Self::Text(s) | Self::Json(s) => {
+                if s.contains(['\n', '\r']) {
+                    s.replace("\r\n", "↵").replace(['\n', '\r'], "↵")
+                } else {
+                    s.clone()
+                }
+            }
+            Self::Bytes(bytes) => format!("[BLOB {}]", format_byte_size(bytes.len())),
+        }
+    }
+
+    /// Returns the unformatted raw text representation for clipboard copy or inline editing.
+    #[must_use]
+    pub fn to_raw_text(&self) -> String {
+        match self {
+            Self::Null => String::new(),
+            Self::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+            Self::Int(i) => i.to_string(),
+            Self::Float(f) => f.to_string(),
+            Self::Decimal(s)
+            | Self::Text(s)
+            | Self::Json(s)
+            | Self::Timestamp(s)
+            | Self::Uuid(s) => s.clone(),
+            Self::Bytes(bytes) => encode_hex_prefixed(bytes),
+        }
+    }
+
+    /// Deterministic total ordering across all [`DbValue`] variants.
+    ///
+    /// - `NULL` always compares `Greater` than any non-null value so `NULL` sorts last.
+    /// - Numbers compare numerically (`Int`, `Float` via `f64::total_cmp`, `Decimal`).
+    /// - Text/JSON/Timestamp/UUID compare lexicographically case-insensitively without allocation.
+    #[must_use]
+    pub fn cmp_sort(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Null, Self::Null) => Ordering::Equal,
+            (Self::Null, _) => Ordering::Greater,
+            (_, Self::Null) => Ordering::Less,
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+            (Self::Int(a), Self::Int(b)) => a.cmp(b),
+            (Self::Float(a), Self::Float(b)) => a.total_cmp(b),
+            (Self::Int(a), Self::Float(b)) => {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "cross-type Int vs Float grid sort falls back to f64 total_cmp"
+                )]
+                let af = *a as f64;
+                af.total_cmp(b)
+            }
+            (Self::Float(a), Self::Int(b)) => {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "cross-type Float vs Int grid sort falls back to f64 total_cmp"
+                )]
+                let bf = *b as f64;
+                a.total_cmp(&bf)
+            }
+            (Self::Decimal(a), Self::Decimal(b)) => compare_decimal_strings(a, b),
+            (Self::Decimal(a), Self::Int(b)) => compare_decimal_strings(a, &b.to_string()),
+            (Self::Int(a), Self::Decimal(b)) => compare_decimal_strings(&a.to_string(), b),
+            (Self::Decimal(a), Self::Float(b)) => match a.trim().parse::<f64>() {
+                Ok(af) => af.total_cmp(b),
+                Err(_) => cmp_ignore_ascii_then_exact(a, &b.to_string()),
+            },
+            (Self::Float(a), Self::Decimal(b)) => match b.trim().parse::<f64>() {
+                Ok(bf) => a.total_cmp(&bf),
+                Err(_) => cmp_ignore_ascii_then_exact(&a.to_string(), b),
+            },
+            (Self::Bytes(a), Self::Bytes(b)) => a.cmp(b),
+            (
+                Self::Text(a) | Self::Json(a) | Self::Timestamp(a) | Self::Uuid(a),
+                Self::Text(b) | Self::Json(b) | Self::Timestamp(b) | Self::Uuid(b),
+            ) => cmp_ignore_ascii_then_exact(a, b),
+            _ => {
+                let ra = self.sort_rank();
+                let rb = other.sort_rank();
+                ra.cmp(&rb).then_with(|| {
+                    cmp_ignore_ascii_then_exact(&self.to_raw_text(), &other.to_raw_text())
+                })
+            }
+        }
+    }
+
+    const fn sort_rank(&self) -> u8 {
+        match self {
+            Self::Bool(_) => 1,
+            Self::Int(_) | Self::Float(_) | Self::Decimal(_) => 2,
+            Self::Timestamp(_) => 3,
+            Self::Uuid(_) => 4,
+            Self::Text(_) => 5,
+            Self::Json(_) => 6,
+            Self::Bytes(_) => 7,
+            Self::Null => 8,
+        }
+    }
+
+    /// Converts this UI value into a [`kova_tools::db::CellValue`] bind parameter.
+    #[must_use]
+    pub fn to_cell_value(&self) -> CellValue {
+        match self {
+            Self::Null => CellValue::Null,
+            Self::Bool(b) => CellValue::Bool(*b),
+            Self::Int(i) => CellValue::I64(*i),
+            Self::Float(f) => CellValue::F64(*f),
+            Self::Decimal(s) => CellValue::Decimal(s.clone()),
+            Self::Text(s) => CellValue::Text(s.clone()),
+            Self::Json(s) => CellValue::Json(s.clone()),
+            Self::Timestamp(s) => CellValue::Timestamp(s.clone()),
+            Self::Uuid(s) => CellValue::Uuid(s.clone()),
+            Self::Bytes(b) => CellValue::Bytes(b.clone()),
+        }
+    }
+}
+
 /// Sensitive credentials separated from [`DataSourceConfig`] so secrets never enter `toml` or logs.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct DataSourceSecrets {
@@ -568,6 +807,466 @@ impl ForeignKeyRef {
         if let Some(action) = &self.on_update {
             out.push_str(" ON UPDATE ");
             out.push_str(action);
+        }
+        out
+    }
+}
+
+impl From<CellValue> for DbValue {
+    fn from(value: CellValue) -> Self {
+        match value {
+            CellValue::Null => Self::Null,
+            CellValue::Bool(b) => Self::Bool(b),
+            CellValue::I64(i) => Self::Int(i),
+            CellValue::U64(u) => {
+                i64::try_from(u).map_or_else(|_| Self::Decimal(u.to_string()), Self::Int)
+            }
+            CellValue::F64(f) => Self::Float(f),
+            CellValue::Decimal(s) => Self::Decimal(s),
+            CellValue::Text(s) => Self::Text(s),
+            CellValue::Bytes(b) => Self::Bytes(b),
+            CellValue::Json(s) => Self::Json(s),
+            CellValue::Date(s) | CellValue::Time(s) | CellValue::Timestamp(s) => Self::Timestamp(s),
+            CellValue::Uuid(s) => Self::Uuid(s),
+        }
+    }
+}
+
+impl fmt::Display for DbValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.display_compact())
+    }
+}
+
+/// Column metadata displayed in the sticky grid header and used by exporters/DML builders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent column schema capability flags (nullable, PK, FK, numeric)"
+)]
+pub struct GridColumnMeta {
+    /// Column name or alias.
+    pub name: String,
+    /// Database type label (for example `uuid`, `int8`, `jsonb`, `varchar(32)`).
+    pub data_type: String,
+    /// Whether `NULL` is allowed by the schema.
+    pub nullable: bool,
+    /// Whether the column belongs to the source table's primary key.
+    pub is_primary_key: bool,
+    /// Whether the column has an outgoing foreign key constraint.
+    pub is_foreign_key: bool,
+    /// Whether values in this column should be right-aligned and formatted numerically.
+    pub is_numeric: bool,
+}
+
+impl GridColumnMeta {
+    /// Infers whether a SQL type name is numeric.
+    #[must_use]
+    pub fn infer_is_numeric(data_type: &str) -> bool {
+        let lower = data_type.trim().to_ascii_lowercase();
+        lower.starts_with("int")
+            || lower.starts_with("smallint")
+            || lower.starts_with("bigint")
+            || lower.starts_with("tinyint")
+            || lower.starts_with("mediumint")
+            || lower.starts_with("numeric")
+            || lower.starts_with("decimal")
+            || lower.starts_with("float")
+            || lower.starts_with("double")
+            || lower.starts_with("real")
+            || lower.starts_with("serial")
+            || lower.starts_with("bigserial")
+            || lower == "number"
+            || lower == "integer"
+    }
+}
+
+/// Sort direction for a column in [`SortSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SortDirection {
+    /// Ascending (`A → Z`, `0 → 9`).
+    Asc,
+    /// Descending (`Z → A`, `9 → 0`).
+    Desc,
+}
+
+impl SortDirection {
+    /// Returns the indicator glyph (`▲` or `▼`).
+    #[must_use]
+    pub const fn glyph(self) -> &'static str {
+        match self {
+            Self::Asc => "▲",
+            Self::Desc => "▼",
+        }
+    }
+
+    /// Returns the SQL `ORDER BY` keyword.
+    #[must_use]
+    pub const fn sql_keyword(self) -> &'static str {
+        match self {
+            Self::Asc => "ASC",
+            Self::Desc => "DESC",
+        }
+    }
+}
+
+/// Single column sort criterion in a multi-column sort stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortSpec {
+    /// Zero-based column index in the result page.
+    pub column_index: usize,
+    /// Column name (used for server-side `ORDER BY` generation).
+    pub column_name: String,
+    /// Sort direction.
+    pub direction: SortDirection,
+}
+
+/// Target table metadata when a result set supports safe in-place DML editing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditableTableRef {
+    /// Optional owning schema name.
+    pub schema: Option<String>,
+    /// Target table name.
+    pub table: String,
+    /// Ordered primary-key column names (all must appear in the result projection).
+    pub pk_columns: Vec<String>,
+}
+
+/// Indicates whether a result set can be edited in-place or why it is read-only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Editability {
+    /// Result rows map cleanly to a single table with all primary-key columns projected.
+    Editable {
+        /// Target table and primary-key columns.
+        target_table: EditableTableRef,
+    },
+    /// Editing is disabled; `reason` is shown in the `READ-ONLY` badge tooltip/notice.
+    ReadOnly {
+        /// Human-readable explanation.
+        reason: String,
+    },
+}
+
+/// Single materialized page of query results delivered to [`DataGridState`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResultSetPage {
+    /// Column descriptors.
+    pub columns: Vec<GridColumnMeta>,
+    /// Row data (`rows[r].len() == columns.len()`).
+    pub rows: Vec<Vec<DbValue>>,
+    /// Total number of matching rows when known (exact or estimate).
+    pub total_rows: Option<u64>,
+    /// Whether `total_rows` is an optimizer estimate (rendered with `~`).
+    pub total_is_estimate: bool,
+    /// Whether additional rows exist past the current page.
+    pub has_more: bool,
+    /// 1-based page number.
+    pub page: usize,
+    /// Page size limit.
+    pub page_size: usize,
+    /// Server/driver query execution duration in milliseconds.
+    pub execution_ms: u64,
+    /// Result transfer/materialization duration in milliseconds.
+    pub fetch_ms: u64,
+    /// Whether in-place DML editing is permitted for this result set.
+    pub editability: Editability,
+    /// Original SQL query that produced this result set.
+    pub source_sql: String,
+}
+
+impl ResultSetPage {
+    /// Converts a [`QueryResultSet`] from `kova_tools::db` into a [`ResultSetPage`].
+    #[must_use]
+    pub fn from_query_result_set(
+        result: QueryResultSet,
+        page: usize,
+        page_size: usize,
+        fetch_ms: u64,
+        source_sql: String,
+        editability: Editability,
+    ) -> Self {
+        let columns: Vec<GridColumnMeta> = result
+            .columns
+            .into_iter()
+            .map(|c| {
+                let is_numeric = GridColumnMeta::infer_is_numeric(&c.type_name);
+                GridColumnMeta {
+                    name: c.name,
+                    data_type: c.type_name,
+                    nullable: c.nullable,
+                    is_primary_key: c.is_primary_key,
+                    is_foreign_key: false,
+                    is_numeric,
+                }
+            })
+            .collect();
+        let rows: Vec<Vec<DbValue>> = result
+            .rows
+            .into_iter()
+            .map(|r| r.into_iter().map(DbValue::from).collect())
+            .collect();
+        let has_more = result.truncated;
+        let total_rows = if !has_more && page <= 1 {
+            Some(rows.len() as u64)
+        } else {
+            None
+        };
+        Self {
+            columns,
+            rows,
+            total_rows,
+            total_is_estimate: false,
+            has_more,
+            page: page.max(1),
+            page_size: page_size.max(1),
+            execution_ms: result.execution_time_ms,
+            fetch_ms,
+            editability,
+            source_sql,
+        }
+    }
+}
+
+/// Kind of DML statement in a [`ParameterizedStatement`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DmlKind {
+    /// `UPDATE ... SET ... WHERE ...`
+    Update,
+    /// `INSERT INTO ... (...) VALUES (...)`
+    Insert,
+    /// `DELETE FROM ... WHERE ...`
+    Delete,
+}
+
+/// Strongly typed bind parameter passed alongside SQL placeholders (`$1` or `?`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqlParam {
+    /// SQL `NULL`.
+    Null,
+    /// Boolean value.
+    Bool(bool),
+    /// Signed 64-bit integer.
+    Int(i64),
+    /// 64-bit float.
+    Float(f64),
+    /// Exact decimal string.
+    Decimal(String),
+    /// Text string.
+    Text(String),
+    /// JSON payload.
+    Json(String),
+    /// Timestamp/date/time string.
+    Timestamp(String),
+    /// UUID string.
+    Uuid(String),
+    /// Binary bytes.
+    Bytes(Vec<u8>),
+}
+
+impl SqlParam {
+    /// Formats a safe preview representation of this bind parameter for `Preview SQL`.
+    #[must_use]
+    pub fn format_preview(&self) -> String {
+        match self {
+            Self::Null => "NULL".to_owned(),
+            Self::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+            Self::Int(i) => i.to_string(),
+            Self::Float(f) => f.to_string(),
+            Self::Decimal(s) => s.clone(),
+            Self::Text(s) | Self::Json(s) | Self::Timestamp(s) | Self::Uuid(s) => {
+                let truncated = if s.chars().count() > 64 {
+                    let prefix: String = s.chars().take(63).collect();
+                    format!("{prefix}…")
+                } else {
+                    s.clone()
+                };
+                format!("'{}'", truncated.replace('\'', "''"))
+            }
+            Self::Bytes(b) => format!("<{} bytes>", b.len()),
+        }
+    }
+
+    /// Converts this parameter to [`kova_tools::db::CellValue`].
+    #[must_use]
+    pub fn to_cell_value(&self) -> CellValue {
+        match self {
+            Self::Null => CellValue::Null,
+            Self::Bool(b) => CellValue::Bool(*b),
+            Self::Int(i) => CellValue::I64(*i),
+            Self::Float(f) => CellValue::F64(*f),
+            Self::Decimal(s) => CellValue::Decimal(s.clone()),
+            Self::Text(s) => CellValue::Text(s.clone()),
+            Self::Json(s) => CellValue::Json(s.clone()),
+            Self::Timestamp(s) => CellValue::Timestamp(s.clone()),
+            Self::Uuid(s) => CellValue::Uuid(s.clone()),
+            Self::Bytes(b) => CellValue::Bytes(b.clone()),
+        }
+    }
+}
+
+impl From<&DbValue> for SqlParam {
+    fn from(value: &DbValue) -> Self {
+        match value {
+            DbValue::Null => Self::Null,
+            DbValue::Bool(b) => Self::Bool(*b),
+            DbValue::Int(i) => Self::Int(*i),
+            DbValue::Float(f) => Self::Float(*f),
+            DbValue::Decimal(s) => Self::Decimal(s.clone()),
+            DbValue::Text(s) => Self::Text(s.clone()),
+            DbValue::Json(s) => Self::Json(s.clone()),
+            DbValue::Timestamp(s) => Self::Timestamp(s.clone()),
+            DbValue::Uuid(s) => Self::Uuid(s.clone()),
+            DbValue::Bytes(b) => Self::Bytes(b.clone()),
+        }
+    }
+}
+
+/// Parameterized DML statement with zero string interpolation of user values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParameterizedStatement {
+    /// DML operation kind.
+    pub kind: DmlKind,
+    /// SQL text containing only dialect placeholders (`$1, $2` or `?`).
+    pub sql: String,
+    /// Ordered bind parameters matching the placeholders in `sql`.
+    pub params: Vec<SqlParam>,
+}
+
+impl ParameterizedStatement {
+    /// Converts this statement into [`kova_tools::db::ParameterizedStatement`] for host execution.
+    #[must_use]
+    pub fn to_tool_statement(&self) -> kova_tools::db::ParameterizedStatement {
+        kova_tools::db::ParameterizedStatement {
+            sql: self.sql.clone(),
+            params: self.params.iter().map(SqlParam::to_cell_value).collect(),
+        }
+    }
+}
+
+/// Structured SQL execution error displayed in the error banner and snippet viewer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlErrorInfo {
+    /// Human-readable driver/server error message.
+    pub message: String,
+    /// Optional SQLSTATE or vendor error code (e.g. `42601` or `1064`).
+    pub sql_state: Option<String>,
+    /// 1-based line number in `source_sql`, when reported by the engine.
+    pub line: Option<usize>,
+    /// 1-based column number in `source_sql`, when reported by the engine.
+    pub column: Option<usize>,
+    /// 1-based character offset in `source_sql` (used to derive `(line, column)` when absent).
+    pub position_char: Option<usize>,
+    /// Optional server hint (e.g. PostgreSQL `HINT: Perhaps you meant "FROM"?`).
+    pub hint: Option<String>,
+    /// Optional extended server detail.
+    pub detail: Option<String>,
+    /// SQL text that failed.
+    pub source_sql: String,
+    /// Elapsed execution time in milliseconds prior to failure.
+    pub execution_ms: u64,
+}
+
+impl SqlErrorInfo {
+    /// Maps a [`DbError`] returned by `kova_tools::db` into [`SqlErrorInfo`].
+    ///
+    /// Automatically derives `(line, column)` from `position_char` when the driver
+    /// supplies only a 1-based character offset.
+    #[must_use]
+    pub fn from_db_error(err: &DbError, source_sql: String, execution_ms: u64) -> Self {
+        match err {
+            DbError::QueryFailed {
+                message,
+                sql_state,
+                line,
+                column,
+                position,
+                hint,
+                detail,
+            } => {
+                let mut line = line.map(|v| v as usize);
+                let mut column = column.map(|v| v as usize);
+                let position_char = position.map(|v| v as usize);
+                if (line.is_none() || column.is_none())
+                    && let Some(pos) = position_char
+                {
+                    let (derived_line, derived_col) = line_col_from_char_pos(&source_sql, pos);
+                    if line.is_none() {
+                        line = Some(derived_line);
+                    }
+                    if column.is_none() {
+                        column = Some(derived_col);
+                    }
+                }
+                Self {
+                    message: message.clone(),
+                    sql_state: sql_state.clone(),
+                    line,
+                    column,
+                    position_char,
+                    hint: hint.clone(),
+                    detail: detail.clone(),
+                    source_sql,
+                    execution_ms,
+                }
+            }
+            other => Self {
+                message: other.to_string(),
+                sql_state: None,
+                line: None,
+                column: None,
+                position_char: None,
+                hint: None,
+                detail: None,
+                source_sql,
+                execution_ms,
+            },
+        }
+    }
+
+    /// Resolves the effective 1-based `(line, column)` pair, deriving it from `position_char`
+    /// if `line` or `column` is missing.
+    #[must_use]
+    pub fn resolved_line_col(&self) -> (Option<usize>, Option<usize>) {
+        match (self.line, self.column, self.position_char) {
+            (Some(l), Some(c), _) => (Some(l), Some(c)),
+            (line, col, Some(pos)) if !self.source_sql.is_empty() => {
+                let (dl, dc) = line_col_from_char_pos(&self.source_sql, pos);
+                (Some(line.unwrap_or(dl)), Some(col.unwrap_or(dc)))
+            }
+            (line, col, _) => (line, col),
+        }
+    }
+
+    /// Formats a comprehensive diagnostic summary for `Copy Error`.
+    #[must_use]
+    pub fn format_copy_text(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        if let Some(code) = &self.sql_state {
+            let _ = write!(out, "[SQLSTATE {code}] ");
+        }
+        out.push_str(&self.message);
+        let (line, col) = self.resolved_line_col();
+        if let Some(l) = line {
+            match col {
+                Some(c) => {
+                    let _ = write!(out, "\nLocation: Ln {l}, Col {c}");
+                }
+                None => {
+                    let _ = write!(out, "\nLocation: Ln {l}");
+                }
+            }
+        }
+        if let Some(hint) = &self.hint {
+            let _ = write!(out, "\nHint: {hint}");
+        }
+        if let Some(detail) = &self.detail {
+            let _ = write!(out, "\nDetail: {detail}");
+        }
+        if !self.source_sql.trim().is_empty() {
+            out.push_str("\n\nSQL:\n");
+            out.push_str(&self.source_sql);
         }
         out
     }
@@ -745,8 +1444,19 @@ pub struct ConnectionTestError {
     pub detail: Option<String>,
 }
 
-/// Commands emitted by the UI layer (`kova_ui`) to the async database host (`kova_app`).
+/// Summary returned when a DML edit batch commits cleanly.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmlCommitSuccess {
+    /// Total number of rows modified/inserted/deleted.
+    pub affected_rows: u64,
+    /// Server execution time in milliseconds.
+    pub execution_ms: u64,
+    /// Confirmation message for the status banner/toast.
+    pub message: String,
+}
+
+/// Commands emitted by the UI layer (`kova_ui`) to the async database host (`kova_app`).
+#[derive(Debug, Clone, PartialEq)]
 pub enum DatabaseCommand {
     /// Persist a newly created or edited data source configuration and secrets.
     SaveDataSource {
@@ -784,7 +1494,7 @@ pub enum DatabaseCommand {
         /// Scope to refresh.
         scope: RefreshScope,
     },
-    /// Execute `SELECT * FROM <table> LIMIT <limit>` and show results (`KOVA-069`).
+    /// Execute `SELECT * FROM <table> LIMIT <limit>` and show results (`KOVA-067` → `KOVA-069`).
     JumpToData {
         /// Target data source.
         source_id: DataSourceId,
@@ -813,13 +1523,63 @@ pub enum DatabaseCommand {
         /// Optional default schema preselected for the console.
         default_schema: Option<String>,
     },
+    /// Requests a paginated, optionally sorted/filtered page of results for an active query.
+    FetchPage {
+        /// Query tab identifier.
+        query_id: u64,
+        /// Target data source ID.
+        source_id: DataSourceId,
+        /// Unwrapped base SQL query.
+        base_sql: String,
+        /// 1-based page number.
+        page: usize,
+        /// Maximum rows per page.
+        page_size: usize,
+        /// Server-side `ORDER BY` specification.
+        sort: Vec<SortSpec>,
+        /// Optional server-side `WHERE` predicate expression.
+        server_filter: Option<String>,
+    },
+    /// Requests cancellation of an in-flight query (`query_id`).
+    CancelQuery {
+        /// Identifier of the running query.
+        query_id: u64,
+    },
+    /// Submits a batch of parameterized DML statements (`UPDATE` / `INSERT` / `DELETE`).
+    SubmitChanges {
+        /// Unique DML batch identifier echoed by [`DatabaseEvent::DmlBatchFinished`].
+        batch_id: u64,
+        /// Owning result tab query ID.
+        query_id: u64,
+        /// Target data source ID.
+        source_id: DataSourceId,
+        /// Ordered parameterized statements to execute inside a transaction.
+        statements: Vec<ParameterizedStatement>,
+    },
+    /// Delegates streaming full-dataset export to a file on the host.
+    ExportToFile {
+        /// Owning result tab query ID.
+        query_id: u64,
+        /// Target data source ID.
+        source_id: DataSourceId,
+        /// Base SQL query.
+        base_sql: String,
+        /// Active sort order.
+        sort: Vec<SortSpec>,
+        /// Active server `WHERE` filter.
+        server_filter: Option<String>,
+        /// Target export format.
+        format: ExportFormat,
+        /// Destination file path chosen by the user.
+        path: PathBuf,
+    },
 }
 
 /// Callback delivering [`DatabaseCommand`]s from [`crate::WorkspaceShell`] off the UI thread.
 pub type DatabaseCommandSink = Arc<dyn Fn(DatabaseCommand) + Send + Sync>;
 
 /// Events delivered from the async database host back to [`crate::WorkspaceShell`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DatabaseEvent {
     /// Initial or updated list of saved data sources.
     DataSourcesLoaded(Vec<DataSourceSummary>),
@@ -871,6 +1631,221 @@ pub enum DatabaseEvent {
         /// Generated SQL DDL text.
         sql: String,
     },
+    /// A query started executing; creates or updates a result tab in `Loading` state.
+    QueryStarted {
+        /// Query execution / tab correlation ID.
+        query_id: u64,
+        /// Optional originating Query Console tab (`KOVA-068`).
+        console_id: Option<QueryConsoleId>,
+        /// Display title for the result tab (e.g. `public.orders` or `Query #1`).
+        tab_title: String,
+        /// Data source ID.
+        source_id: DataSourceId,
+        /// Human-readable data source name shown in the status badge.
+        source_name: String,
+        /// Database dialect for SQL quoting, DML placeholders, and export.
+        engine: DbEngine,
+        /// Environment safety tag (`PROD` guards commits).
+        environment: EnvironmentTag,
+        /// SQL query text.
+        sql: String,
+        /// Editable table metadata when the query targets a single table with PK.
+        editable_target: Option<EditableTableRef>,
+    },
+    /// Query returned a result set page.
+    QuerySucceeded {
+        /// Query correlation ID.
+        query_id: u64,
+        /// Materialized page of rows and metadata.
+        page: ResultSetPage,
+    },
+    /// Non-row-returning statement (`UPDATE`/`INSERT`/`DELETE`/`DDL`) completed.
+    StatementExecuted {
+        /// Query correlation ID.
+        query_id: u64,
+        /// Number of affected rows.
+        affected_rows: u64,
+        /// Execution duration in milliseconds.
+        execution_ms: u64,
+        /// Summary status message.
+        message: String,
+    },
+    /// Query execution failed with a structured SQL error.
+    QueryFailed {
+        /// Query correlation ID.
+        query_id: u64,
+        /// Optional originating Query Console tab (`KOVA-068`).
+        console_id: Option<QueryConsoleId>,
+        /// Structured error diagnostics and location.
+        error: SqlErrorInfo,
+    },
+    /// In-flight query was cancelled by the user.
+    QueryCancelled {
+        /// Query correlation ID.
+        query_id: u64,
+        /// Elapsed milliseconds before cancellation completed.
+        execution_ms: u64,
+    },
+    /// Result of submitting a [`DatabaseCommand::SubmitChanges`] DML batch.
+    DmlBatchFinished {
+        /// Batch ID from [`DatabaseCommand::SubmitChanges`].
+        batch_id: u64,
+        /// Owning result tab query ID.
+        query_id: u64,
+        /// Commit summary or SQL error (on failure, pending changes are preserved!).
+        outcome: Result<DmlCommitSuccess, SqlErrorInfo>,
+    },
+}
+
+/// Computes 1-based `(line, column)` from a 1-based character offset in `sql`.
+#[must_use]
+pub fn line_col_from_char_pos(sql: &str, pos_1based: usize) -> (usize, usize) {
+    let target = pos_1based.max(1);
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for (idx, ch) in (1usize..).zip(sql.chars()) {
+        if idx >= target {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+/// Formats millisecond durations cleanly (`"14 ms"` or `"1.42 s"`).
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "millisecond durations convert cleanly to f64 seconds for UI labels"
+)]
+pub fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.2} s", ms as f64 / 1_000.0)
+    }
+}
+
+/// Formats a byte count cleanly (`"128 B"`, `"4.2 KB"`, `"1.8 MB"`).
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "byte sizes convert cleanly to f64 for KB/MB display labels"
+)]
+pub fn format_byte_size(bytes: usize) -> String {
+    if bytes < 1_024 {
+        format!("{bytes} B")
+    } else if bytes < 1_024 * 1_024 {
+        format!("{:.1} KB", bytes as f64 / 1_024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1_024.0 * 1_024.0))
+    }
+}
+
+/// Formats an unsigned integer with thousands separators (e.g. `48,210`).
+#[must_use]
+pub fn format_count_with_commas(value: u64) -> String {
+    let s = value.to_string();
+    let len = s.len();
+    if len <= 3 {
+        return s;
+    }
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (len - idx) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Encodes bytes as lowercase `0x...` hex text.
+#[must_use]
+pub fn encode_hex_prefixed(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(2 + bytes.len() * 2);
+    out.push_str("0x");
+    for &b in bytes {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 0x0f)] as char);
+    }
+    out
+}
+
+fn cmp_ignore_ascii_then_exact(a: &str, b: &str) -> Ordering {
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        let la = ca.to_ascii_lowercase();
+        let lb = cb.to_ascii_lowercase();
+        match la.cmp(&lb) {
+            Ordering::Equal => {}
+            ord => return ord,
+        }
+    }
+    a.chars()
+        .count()
+        .cmp(&b.chars().count())
+        .then_with(|| a.cmp(b))
+}
+
+fn compare_decimal_strings(a: &str, b: &str) -> Ordering {
+    let ta = a.trim();
+    let tb = b.trim();
+    match (ta.parse::<f64>(), tb.parse::<f64>()) {
+        (Ok(fa), Ok(fb)) if fa.is_finite() && fb.is_finite() => {
+            let ord = fa.total_cmp(&fb);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            // Break ties for huge precision decimals where f64 loses low digits.
+            compare_exact_decimal_str(ta, tb)
+        }
+        _ => compare_exact_decimal_str(ta, tb),
+    }
+}
+
+fn compare_exact_decimal_str(a: &str, b: &str) -> Ordering {
+    let (neg_a, abs_a) = match a.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, a.strip_prefix('+').unwrap_or(a)),
+    };
+    let (neg_b, abs_b) = match b.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, b.strip_prefix('+').unwrap_or(b)),
+    };
+    let cmp_mag = |xa: &str, xb: &str| -> Ordering {
+        let (ia, fa) = xa.split_once('.').unwrap_or((xa, ""));
+        let (ib, fb) = xb.split_once('.').unwrap_or((xb, ""));
+        let ia = ia.trim_start_matches('0');
+        let ib = ib.trim_start_matches('0');
+        ia.len()
+            .cmp(&ib.len())
+            .then_with(|| ia.cmp(ib))
+            .then_with(|| fa.trim_end_matches('0').cmp(fb.trim_end_matches('0')))
+    };
+    match (neg_a, neg_b) {
+        (true, false) => {
+            if cmp_mag(abs_a, "0") == Ordering::Equal && cmp_mag(abs_b, "0") == Ordering::Equal {
+                Ordering::Equal
+            } else {
+                Ordering::Less
+            }
+        }
+        (false, true) => {
+            if cmp_mag(abs_a, "0") == Ordering::Equal && cmp_mag(abs_b, "0") == Ordering::Equal {
+                Ordering::Equal
+            } else {
+                Ordering::Greater
+            }
+        }
+        (false, false) => cmp_mag(abs_a, abs_b),
+        (true, true) => cmp_mag(abs_b, abs_a),
+    }
 }
 
 #[cfg(test)]
@@ -956,5 +1931,82 @@ mod tests {
         };
         assert_eq!(sqlite.preview_url(), "sqlite:///tmp/dev_orders.sqlite");
         assert_eq!(sqlite.effective_name(), "dev_orders.sqlite");
+    }
+
+    #[test]
+    fn db_value_cmp_sort_handles_numbers_nulls_nan_and_text_deterministically() {
+        assert_eq!(DbValue::Int(2).cmp_sort(&DbValue::Int(10)), Ordering::Less);
+        assert_eq!(
+            DbValue::Float(f64::NAN).cmp_sort(&DbValue::Float(1.0)),
+            Ordering::Greater
+        );
+        assert_eq!(DbValue::Null.cmp_sort(&DbValue::Int(1)), Ordering::Greater);
+        assert_eq!(DbValue::Int(1).cmp_sort(&DbValue::Null), Ordering::Less);
+        assert_eq!(DbValue::Null.cmp_sort(&DbValue::Null), Ordering::Equal);
+        assert_eq!(
+            DbValue::Text("alpha".to_owned()).cmp_sort(&DbValue::Text("Beta".to_owned())),
+            Ordering::Less
+        );
+        assert_eq!(
+            DbValue::Decimal("99999999999999999999.01".to_owned())
+                .cmp_sort(&DbValue::Decimal("99999999999999999999.02".to_owned())),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn lossless_cell_value_conversion_preserves_large_u64_and_temporal_values() {
+        let big = u64::MAX;
+        let converted = DbValue::from(CellValue::U64(big));
+        assert_eq!(converted, DbValue::Decimal(big.to_string()));
+
+        let small = DbValue::from(CellValue::U64(42));
+        assert_eq!(small, DbValue::Int(42));
+
+        assert_eq!(
+            DbValue::from(CellValue::Date("2026-12-01".to_owned())),
+            DbValue::Timestamp("2026-12-01".to_owned())
+        );
+        assert_eq!(
+            DbValue::from(CellValue::Time("20:05:00".to_owned())),
+            DbValue::Timestamp("20:05:00".to_owned())
+        );
+    }
+
+    #[test]
+    fn error_mapping_derives_line_and_column_from_position() {
+        let err = DbError::QueryFailed {
+            message: "syntax error at or near \"FORM\"".to_owned(),
+            sql_state: Some("42601".to_owned()),
+            line: None,
+            column: None,
+            position: Some(15),
+            hint: Some("Perhaps you meant \"FROM\"?".to_owned()),
+            detail: None,
+        };
+        let sql = "SELECT *\nFROM orders\nWHERE id = 1".to_owned();
+        let info = SqlErrorInfo::from_db_error(&err, sql, 12);
+        assert_eq!(info.line, Some(2));
+        assert_eq!(info.column, Some(6));
+        assert!(info.format_copy_text().contains("SQLSTATE 42601"));
+        assert!(info.format_copy_text().contains("Ln 2, Col 6"));
+    }
+
+    #[test]
+    fn metric_formatting_helpers_produce_expected_labels() {
+        assert_eq!(format_duration_ms(14), "14 ms");
+        assert_eq!(format_duration_ms(1420), "1.42 s");
+        assert_eq!(format_byte_size(512), "512 B");
+        assert_eq!(format_byte_size(4300), "4.2 KB");
+        assert_eq!(format_count_with_commas(48_210), "48,210");
+        assert_eq!(format_count_with_commas(999), "999");
+        assert_eq!(
+            DbEngine::PostgreSql.quote_qualified(Some("public"), "orders"),
+            "\"public\".\"orders\""
+        );
+        assert_eq!(
+            DbEngine::MySql.quote_qualified(Some("shop"), "orders"),
+            "`shop`.`orders`"
+        );
     }
 }

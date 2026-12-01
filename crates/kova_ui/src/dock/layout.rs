@@ -44,11 +44,13 @@ pub enum DockToolId {
     Tests,
     /// JVM Debugger tool window (`Alt+5`, `KOVA-041`).
     Debug,
+    /// SQL `Database Results` data grid tool window (`Alt+3`, `KOVA-069`).
+    DatabaseResults,
 }
 
 impl DockToolId {
     /// All dockable tool window identifiers in canonical order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Project,
         Self::Commit,
         Self::Run,
@@ -58,6 +60,7 @@ impl DockToolId {
         Self::Terminal,
         Self::Structure,
         Self::Database,
+        Self::DatabaseResults,
     ];
 
     /// Returns the human-readable title of this tool window.
@@ -73,6 +76,7 @@ impl DockToolId {
             Self::Terminal => "Terminal",
             Self::Tests => "Tests",
             Self::Debug => "Debug",
+            Self::DatabaseResults => "Database Results",
         }
     }
 
@@ -89,6 +93,7 @@ impl DockToolId {
             Self::Terminal => "TRM",
             Self::Tests => "TST",
             Self::Debug => "DBG",
+            Self::DatabaseResults => "SQL",
         }
     }
 
@@ -105,6 +110,7 @@ impl DockToolId {
             Self::Terminal => "Alt+F12",
             Self::Tests => "Alt+8",
             Self::Debug => "Alt+5",
+            Self::DatabaseResults => "Alt+3",
         }
     }
 
@@ -123,6 +129,7 @@ impl DockToolId {
                 Self::Terminal => "⌥F12",
                 Self::Structure => "⌘7",
                 Self::Database => "⌘2",
+                Self::DatabaseResults => "⌘3",
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -137,6 +144,7 @@ impl DockToolId {
                 Self::Terminal => "Alt+F12",
                 Self::Structure => "Alt+7",
                 Self::Database => "Alt+2",
+                Self::DatabaseResults => "Alt+3",
             }
         }
     }
@@ -154,9 +162,12 @@ impl DockToolId {
         match self {
             Self::Project | Self::Commit => DockSide::Left,
             Self::Structure | Self::Database => DockSide::Right,
-            Self::Run | Self::Problems | Self::Terminal | Self::Tests | Self::Debug => {
-                DockSide::Bottom
-            }
+            Self::Run
+            | Self::Problems
+            | Self::Terminal
+            | Self::Tests
+            | Self::Debug
+            | Self::DatabaseResults => DockSide::Bottom,
         }
     }
 }
@@ -180,7 +191,7 @@ pub const LEFT_STRIPE_BOTTOM_TOOLS: [DockToolId; 3] = [
 pub const RIGHT_STRIPE_TOP_TOOLS: [DockToolId; 2] = [DockToolId::Structure, DockToolId::Database];
 
 /// Bottom tool-window group rendered on the right stripe rail.
-pub const RIGHT_STRIPE_BOTTOM_TOOLS: [DockToolId; 0] = [];
+pub const RIGHT_STRIPE_BOTTOM_TOOLS: [DockToolId; 1] = [DockToolId::DatabaseResults];
 
 /// Dock slot a tool window is anchored to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -426,7 +437,7 @@ mod tests {
 
     #[test]
     fn display_shortcut_and_tooltip_label_cover_all_tools_on_current_platform() {
-        let expected: [(DockToolId, &str, &str); 9] = if cfg!(target_os = "macos") {
+        let expected: [(DockToolId, &str, &str); 10] = if cfg!(target_os = "macos") {
             [
                 (DockToolId::Project, "⌘1", "Project (⌘1)"),
                 (DockToolId::Commit, "⌘9", "Commit (⌘9)"),
@@ -437,6 +448,7 @@ mod tests {
                 (DockToolId::Terminal, "⌥F12", "Terminal (⌥F12)"),
                 (DockToolId::Structure, "⌘7", "Structure (⌘7)"),
                 (DockToolId::Database, "⌘2", "Database (⌘2)"),
+                (DockToolId::DatabaseResults, "⌘3", "Database Results (⌘3)"),
             ]
         } else {
             [
@@ -449,6 +461,11 @@ mod tests {
                 (DockToolId::Terminal, "Alt+F12", "Terminal (Alt+F12)"),
                 (DockToolId::Structure, "Alt+7", "Structure (Alt+7)"),
                 (DockToolId::Database, "Alt+2", "Database (Alt+2)"),
+                (
+                    DockToolId::DatabaseResults,
+                    "Alt+3",
+                    "Database Results (Alt+3)",
+                ),
             ]
         };
 
@@ -489,7 +506,7 @@ mod tests {
             RIGHT_STRIPE_TOP_TOOLS,
             [DockToolId::Structure, DockToolId::Database]
         );
-        assert_eq!(RIGHT_STRIPE_BOTTOM_TOOLS.as_slice(), []);
+        assert_eq!(RIGHT_STRIPE_BOTTOM_TOOLS, [DockToolId::DatabaseResults]);
     }
 
     #[test]

@@ -36,7 +36,7 @@ fn stripe_rails_include_debug_and_preserve_island_geometry() {
         RIGHT_STRIPE_TOP_TOOLS,
         [DockToolId::Structure, DockToolId::Database]
     );
-    assert_eq!(RIGHT_STRIPE_BOTTOM_TOOLS.as_slice(), []);
+    assert_eq!(RIGHT_STRIPE_BOTTOM_TOOLS, [DockToolId::DatabaseResults]);
 
     let mut layout = DockLayoutState::default();
     layout.toggle_tool(DockToolId::Debug, PaneId(1));

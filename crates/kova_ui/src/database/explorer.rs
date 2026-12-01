@@ -301,7 +301,7 @@ pub struct DataSourceEntry {
 }
 
 /// Outcome of feeding a keystroke to [`DatabaseExplorerModel::handle_key`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DbTreeKeyOutcome {
     /// Key was consumed internally (selection, expand/collapse, filter edit).
     Consumed,
@@ -551,7 +551,14 @@ impl DatabaseExplorerModel {
                     }
                 }
             }
-            DatabaseEvent::TestConnectionResult { .. } | DatabaseEvent::DdlGenerated { .. } => {
+            DatabaseEvent::TestConnectionResult { .. }
+            | DatabaseEvent::DdlGenerated { .. }
+            | DatabaseEvent::QueryStarted { .. }
+            | DatabaseEvent::QuerySucceeded { .. }
+            | DatabaseEvent::StatementExecuted { .. }
+            | DatabaseEvent::QueryFailed { .. }
+            | DatabaseEvent::QueryCancelled { .. }
+            | DatabaseEvent::DmlBatchFinished { .. } => {
                 return;
             }
         }

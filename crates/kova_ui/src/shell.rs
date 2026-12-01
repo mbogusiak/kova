@@ -47,6 +47,7 @@ use kova_theme::{RgbaColor, SyntaxLanguage};
 
 mod completion;
 mod context_menu;
+mod database;
 mod debug;
 mod git;
 mod hover_doc;
@@ -86,7 +87,7 @@ use crate::database::add_source_modal::AddDataSourceModal;
 use crate::database::explorer::DatabaseExplorerModel;
 use crate::database::{
     ConnectionStatus, DataSourceConfig, DataSourceId, DataSourceSecrets, DataSourceSummary,
-    DatabaseCommand, DatabaseCommandSink, DatabaseEvent, SecretRef,
+    DatabaseCommand, DatabaseCommandSink, DatabaseEvent, DatabaseResultsModel, SecretRef,
 };
 use crate::debugger::{DebugCommand, DebugCommandSink, DebuggerModel};
 use crate::dock::bottom_panel::BOTTOM_TAB_BAR_HEIGHT_PX;
@@ -496,6 +497,7 @@ enum DragTarget {
     LeftDock,
     RightDock,
     BottomPanel,
+    DbColumn { col_idx: usize },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -714,10 +716,16 @@ pub struct WorkspaceShell {
     pub(crate) db_scroll: UniformListScrollHandle,
     /// Active `+ Add Data Source` / `Data Source Properties` modal dialog (`KOVA-067`).
     pub(crate) add_source_modal: Option<AddDataSourceModal>,
-    /// Async host callback handling database commands (`KOVA-067`).
+    /// Async host callback handling database commands (`KOVA-067` & `KOVA-069`).
     db_sink: Option<DatabaseCommandSink>,
     /// Monotonic counter for `TestConnection` requests (`KOVA-067`).
     pub(crate) next_db_test_request_id: u64,
+    /// `Database Results` SQL data grid state (`KOVA-069`).
+    db_results: DatabaseResultsModel,
+    /// Virtualized scroll handle for the `Database Results` `uniform_list`.
+    db_grid_scroll: UniformListScrollHandle,
+    /// Whether the `Export ▾` popover inside `Database Results` is open.
+    db_export_menu_open: bool,
 }
 
 impl fmt::Debug for WorkspaceShell {
@@ -881,6 +889,9 @@ impl WorkspaceShell {
             add_source_modal: None,
             db_sink: None,
             next_db_test_request_id: 1,
+            db_results: DatabaseResultsModel::new(),
+            db_grid_scroll: UniformListScrollHandle::new(),
+            db_export_menu_open: false,
         }
     }
 
@@ -3322,7 +3333,7 @@ impl WorkspaceShell {
         &mut self.db_explorer
     }
 
-    /// Applies an asynchronous [`DatabaseEvent`] emitted by the host backend (`KOVA-067`).
+    /// Applies an asynchronous [`DatabaseEvent`] emitted by the host backend (`KOVA-067` & `KOVA-069`).
     pub fn apply_database_event(
         &mut self,
         event: DatabaseEvent,
@@ -3342,6 +3353,14 @@ impl WorkspaceShell {
             DatabaseEvent::DdlGenerated { title, sql } => {
                 self.open_generated_sql_tab(title, &sql, window, cx);
             }
+            DatabaseEvent::QueryStarted { .. }
+            | DatabaseEvent::QuerySucceeded { .. }
+            | DatabaseEvent::StatementExecuted { .. }
+            | DatabaseEvent::QueryFailed { .. }
+            | DatabaseEvent::QueryCancelled { .. }
+            | DatabaseEvent::DmlBatchFinished { .. } => {
+                self.apply_db_results_event(event, window, cx);
+            }
             other => {
                 self.db_explorer.apply_event(other);
                 cx.notify();
@@ -3349,12 +3368,24 @@ impl WorkspaceShell {
         }
     }
 
-    pub(crate) fn dispatch_database_command(
+    /// Dispatches a [`DatabaseCommand`] to the host sink, updating UI state for `JumpToData`.
+    pub fn dispatch_database_command(
         &mut self,
         cmd: DatabaseCommand,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if let DatabaseCommand::JumpToData {
+            ref source_id,
+            ref schema,
+            ref table,
+            ..
+        } = cmd
+        {
+            self.db_results
+                .begin_jump_to_data_loading(source_id.clone(), schema.as_deref(), table);
+            self.show_bottom_tab(BottomTab::DatabaseResults, window, cx);
+        }
         let missing_notice = match &cmd {
             DatabaseCommand::JumpToData { table, limit, .. } => Some(format!(
                 "Jump to Data queued: SELECT * FROM {table} LIMIT {limit}"
@@ -3369,6 +3400,7 @@ impl WorkspaceShell {
         } else if let Some(msg) = missing_notice {
             self.set_notice(StatusKind::Info, msg, cx);
         }
+        cx.notify();
     }
 
     pub(super) fn duplicate_data_source(
@@ -4944,6 +4976,7 @@ impl WorkspaceShell {
                 "1" => Some(DockToolId::Project),
                 "2" => Some(DockToolId::Database),
                 "0" => Some(DockToolId::Commit),
+                "3" => Some(DockToolId::DatabaseResults),
                 "4" => Some(DockToolId::Run),
                 "6" => Some(DockToolId::Problems),
                 "7" => Some(DockToolId::Structure),
@@ -4972,9 +5005,12 @@ impl WorkspaceShell {
         }
 
         if self.focus_handle.is_focused(window)
-            && self.dock_layout.focused == FocusedRegion::StructureDock
-            && self.dock_layout.right_open == Some(DockToolId::Database)
-            && self.handle_database_key(keystroke, window, cx)
+            && ((self.dock_layout.focused == FocusedRegion::StructureDock
+                && self.dock_layout.right_open == Some(DockToolId::Database)
+                && self.handle_database_key(keystroke, window, cx))
+                || (self.dock_layout.focused == FocusedRegion::BottomPanel
+                    && self.dock_layout.bottom_open == Some(DockToolId::DatabaseResults)
+                    && self.handle_db_grid_key(keystroke, window, cx)))
         {
             cx.stop_propagation();
             cx.notify();
@@ -5124,6 +5160,7 @@ impl WorkspaceShell {
             DragTarget::BottomPanel => {
                 (f32::from(event.position.y), self.dock_layout.bottom_height)
             }
+            DragTarget::DbColumn { .. } => (f32::from(event.position.x), 0.0),
         };
         self.drag = Some(DragState {
             target,
@@ -5154,6 +5191,11 @@ impl WorkspaceShell {
             DragTarget::BottomPanel => self
                 .dock_layout
                 .set_bottom_height(drag.start_value - (y - drag.start_mouse)),
+            DragTarget::DbColumn { col_idx } => {
+                if let Some(grid) = self.db_results.active_grid_mut() {
+                    grid.set_column_width(col_idx, drag.start_value + (x - drag.start_mouse));
+                }
+            }
         }
         cx.notify();
     }
@@ -5800,44 +5842,8 @@ impl WorkspaceShell {
                 el.text_color(p.text_muted)
             };
             el = el.child(tab.title());
-            if tab == BottomTab::Tests
-                && let Some(run) = self.test_runner.run()
-            {
-                let counts = run.counts();
-                let (color, text) = if counts.failed > 0 {
-                    (p.error, counts.failed.to_string())
-                } else if run.is_running() {
-                    (p.text_muted, "…".to_owned())
-                } else {
-                    (rgb_hex(0x0059_A869), "✓".to_owned())
-                };
-                el = el.child(
-                    div()
-                        .px(px(6.0))
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(color)
-                        .text_size(px(10.0))
-                        .text_color(color)
-                        .child(text),
-                );
-            }
-            if tab == BottomTab::Problems && errors + warnings > 0 {
-                let (variant_color, count) = if errors > 0 {
-                    (p.error, errors)
-                } else {
-                    (p.warning, warnings)
-                };
-                el = el.child(
-                    div()
-                        .px(px(6.0))
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(variant_color)
-                        .text_size(px(10.0))
-                        .text_color(variant_color)
-                        .child(count.to_string()),
-                );
+            if let Some(badge) = self.render_bottom_tab_badge(tab, errors, warnings, p) {
+                el = el.child(badge);
             }
             el
         });
@@ -5870,6 +5876,58 @@ impl WorkspaceShell {
         )
     }
 
+    fn render_bottom_tab_badge(
+        &self,
+        tab: BottomTab,
+        errors: usize,
+        warnings: usize,
+        p: Palette,
+    ) -> Option<Div> {
+        if tab == BottomTab::Tests
+            && let Some(run) = self.test_runner.run()
+        {
+            let counts = run.counts();
+            let (color, text) = if counts.failed > 0 {
+                (p.error, counts.failed.to_string())
+            } else if run.is_running() {
+                (p.text_muted, "…".to_owned())
+            } else {
+                (rgb_hex(0x0059_A869), "✓".to_owned())
+            };
+            return Some(
+                div()
+                    .px(px(6.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(color)
+                    .text_size(px(10.0))
+                    .text_color(color)
+                    .child(text),
+            );
+        }
+        if tab == BottomTab::Problems && errors + warnings > 0 {
+            let (variant_color, count) = if errors > 0 {
+                (p.error, errors)
+            } else {
+                (p.warning, warnings)
+            };
+            return Some(
+                div()
+                    .px(px(6.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(variant_color)
+                    .text_size(px(10.0))
+                    .text_color(variant_color)
+                    .child(count.to_string()),
+            );
+        }
+        if tab == BottomTab::DatabaseResults {
+            return self.render_db_results_badge(p);
+        }
+        None
+    }
+
     fn render_bottom_body(
         &self,
         active: BottomTab,
@@ -5900,6 +5958,7 @@ impl WorkspaceShell {
                     .into_any_element(),
                 None => placeholder("Starting terminal…", p).into_any_element(),
             },
+            BottomTab::DatabaseResults => self.render_db_results_body(cx),
         }
     }
 
