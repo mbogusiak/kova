@@ -1159,7 +1159,7 @@ fn classify_line_decl_kind(
             ("mod ", HoverSymbolKind::Object),
             ("type ", HoverSymbolKind::Class),
         ],
-        SourceLanguageKind::Unknown => &[],
+        SourceLanguageKind::Sql | SourceLanguageKind::Unknown => &[],
     };
     for &(kw, kind) in type_keywords {
         if find_keyword_decl_in_line(line, kw, ident).is_some() {
@@ -1171,7 +1171,7 @@ fn classify_line_decl_kind(
         SourceLanguageKind::Rust => find_keyword_decl_in_line(line, "fn ", ident).is_some(),
         SourceLanguageKind::Kotlin => find_keyword_decl_in_line(line, "fun ", ident).is_some(),
         SourceLanguageKind::Java => find_java_method_or_ctor_in_line(line, ident).is_some(),
-        SourceLanguageKind::Unknown => false,
+        SourceLanguageKind::Sql | SourceLanguageKind::Unknown => false,
     };
     if is_callable {
         let kind = if lang == SourceLanguageKind::Java
@@ -1230,7 +1230,7 @@ fn is_field_decl_in_line(line: &str, name: &str, lang: SourceLanguageKind) -> bo
                 after.starts_with('=') || after.starts_with(';')
             })
         }
-        SourceLanguageKind::Unknown => false,
+        SourceLanguageKind::Sql | SourceLanguageKind::Unknown => false,
     }
 }
 
@@ -1410,7 +1410,7 @@ fn extract_any_type_decl_name(trimmed: &str, lang: SourceLanguageKind) -> Option
             "value class ",
         ],
         SourceLanguageKind::Rust => &["struct ", "enum ", "trait ", "impl "],
-        SourceLanguageKind::Unknown => &[],
+        SourceLanguageKind::Sql | SourceLanguageKind::Unknown => &[],
     };
     for kw in keywords {
         if let Some(pos) = trimmed.find(kw) {

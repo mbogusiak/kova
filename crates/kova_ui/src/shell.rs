@@ -40,6 +40,10 @@ use kova_core::perf::{
     BudgetKind, budgets, check_duration_budget, check_rss_budget, current_process_rss_bytes,
 };
 use kova_core::project::{ActiveProject, BuildSystemKind, ProjectScanOptions, scan_project};
+use kova_core::sql_console::{
+    ConsoleDropdownKind, QueryConsoleId, QueryConsoleState, QueryHistoryStore, QueryOutcome,
+    SqlDialect, SqlExecutionTarget, resolve_execution_target, statement_at_cursor,
+};
 use kova_syntax::{
     Highlighter, LanguageRegistry, SyntaxEngine, SyntaxEngineConfig, detect_language,
 };
@@ -83,7 +87,13 @@ pub use update_modal::{
 };
 
 use crate::app_menu::{OpenSettings, SearchEverywhere};
+use crate::controls::ControlPalette;
 use crate::database::add_source_modal::AddDataSourceModal;
+use crate::database::console::{
+    ConsoleHeaderAction, HistoryKeyOutcome, HistoryModalAction, QueryHistoryOverlay,
+    console_tab_title, console_virtual_path, render_console_dropdown_overlay,
+    render_console_header, render_env_badge, render_query_history_modal,
+};
 use crate::database::explorer::DatabaseExplorerModel;
 use crate::database::{
     ConnectionStatus, DataSourceConfig, DataSourceId, DataSourceSecrets, DataSourceSummary,
@@ -716,7 +726,7 @@ pub struct WorkspaceShell {
     pub(crate) db_scroll: UniformListScrollHandle,
     /// Active `+ Add Data Source` / `Data Source Properties` modal dialog (`KOVA-067`).
     pub(crate) add_source_modal: Option<AddDataSourceModal>,
-    /// Async host callback handling database commands (`KOVA-067` & `KOVA-069`).
+    /// Async host callback handling database commands (`KOVA-067`, `KOVA-068` & `KOVA-069`).
     db_sink: Option<DatabaseCommandSink>,
     /// Monotonic counter for `TestConnection` requests (`KOVA-067`).
     pub(crate) next_db_test_request_id: u64,
@@ -726,6 +736,27 @@ pub struct WorkspaceShell {
     db_grid_scroll: UniformListScrollHandle,
     /// Whether the `Export ▾` popover inside `Database Results` is open.
     db_export_menu_open: bool,
+    /// Per-document Query Console state (keyed by virtual `kova-console://...` or `.sql` path) (`KOVA-068`).
+    query_consoles: HashMap<PathBuf, QueryConsoleState>,
+    next_query_console_id: u64,
+    next_sql_execution_id: u64,
+    /// In-flight SQL executions tracked for Query History recording on completion.
+    pending_sql_executions: HashMap<u64, PendingSqlExecution>,
+    /// LIFO history of executed SQL queries (`⌘⌥E` / `Ctrl+Alt+E`).
+    query_history: QueryHistoryStore,
+    /// Floating SQL Query History modal state.
+    query_history_overlay: QueryHistoryOverlay,
+    query_history_scroll: UniformListScrollHandle,
+}
+
+#[derive(Debug, Clone)]
+struct PendingSqlExecution {
+    console_path: PathBuf,
+    source_id: String,
+    source_name: String,
+    schema: Option<String>,
+    sql: String,
+    started_at_ms: u64,
 }
 
 impl fmt::Debug for WorkspaceShell {
@@ -892,6 +923,13 @@ impl WorkspaceShell {
             db_results: DatabaseResultsModel::new(),
             db_grid_scroll: UniformListScrollHandle::new(),
             db_export_menu_open: false,
+            query_consoles: HashMap::new(),
+            next_query_console_id: 1,
+            next_sql_execution_id: 1,
+            pending_sql_executions: HashMap::new(),
+            query_history: QueryHistoryStore::new(),
+            query_history_overlay: QueryHistoryOverlay::new(),
+            query_history_scroll: UniformListScrollHandle::new(),
         }
     }
 
@@ -1256,6 +1294,13 @@ impl WorkspaceShell {
                 if request.kind == EntryPointKind::HttpRequest {
                     let text = editor.read(cx).shared_buffer().snapshot().text();
                     self.run_http_request(&request, &text, cx);
+                } else if request.kind == EntryPointKind::SqlStatement {
+                    let text = editor.read(cx).shared_buffer().snapshot().text();
+                    if let Some(path) = request.file_path.as_ref()
+                        && let Some(sql) = text.get(entry.byte_range.clone())
+                    {
+                        self.execute_sql_in_console(path, sql.to_owned(), cx);
+                    }
                 } else {
                     self.handle_run_request(&request, cx);
                 }
@@ -2264,9 +2309,28 @@ impl WorkspaceShell {
                 editor.set_vim_enabled(vim_enabled, cx);
                 editor.set_font(&font_family, font_size, cx);
                 editor.set_language_hint(lang_hint);
+                editor.refresh_sql_entry_points();
                 editor.set_read_only(is_read_only, cx);
                 editor
             });
+            if lang_hint == SourceLanguageKind::Sql && !self.query_consoles.contains_key(rel_path) {
+                let console_id = QueryConsoleId(self.next_query_console_id);
+                self.next_query_console_id = self.next_query_console_id.saturating_add(1);
+                let first_src = self
+                    .db_explorer
+                    .sources()
+                    .first()
+                    .map(|e| &e.summary.config);
+                let mut state = QueryConsoleState::new(
+                    console_id,
+                    first_src.map(|s| s.id.0.clone()),
+                    first_src.map(|s| s.effective_name()),
+                    first_src.and_then(|s| s.engine.default_schema().map(str::to_owned)),
+                    first_src.map_or(SqlDialect::PostgreSql, |s| s.engine.to_sql_dialect()),
+                );
+                state.is_attached_file = !rel_path.to_string_lossy().starts_with("kova-console://");
+                self.query_consoles.insert(rel_path.to_path_buf(), state);
+            }
             let Some(pane) = self.panes.get_mut(&pane_id) else {
                 return;
             };
@@ -2419,6 +2483,8 @@ impl WorkspaceShell {
             .retain(|path, _| documents.contains_key(path));
         self.read_only_docs
             .retain(|path| documents.contains_key(path));
+        self.query_consoles
+            .retain(|path, _| documents.contains_key(path));
     }
 
     // ---------------------------------------------------------------------------------------
@@ -2462,6 +2528,9 @@ impl WorkspaceShell {
 
     /// Recomputes the tab dirty marker of `key` in every pane from its saved revision.
     fn sync_dirty_flag(&mut self, key: &Path) {
+        if key.to_string_lossy().starts_with("kova-console://") {
+            return;
+        }
         let dirty = match (self.doc_states.get(key), self.documents.get(key)) {
             (Some(doc), Some(buffer)) => doc.is_dirty(buffer.version().as_u64()),
             _ => true,
@@ -2866,12 +2935,19 @@ impl WorkspaceShell {
             },
         };
         let editor_read_only = editor.as_ref().is_some_and(|e| e.read(cx).is_read_only());
+        let sql_console_active = editor.as_ref().is_some_and(|e| {
+            e.read(cx).language_hint() == SourceLanguageKind::Sql
+                || self
+                    .active_document_key()
+                    .is_some_and(|path| self.query_consoles.contains_key(&path))
+        });
         (
             editor,
             DispatchContext {
                 leaf,
                 vim_enabled: self.vim_enabled,
                 editor_read_only,
+                sql_console_active,
             },
         )
     }
@@ -2893,7 +2969,8 @@ impl WorkspaceShell {
             || self.new_item_modal.is_open()
             || self.find_in_files.is_open()
             || self.ex_line.is_some()
-            || self.debugger.evaluate_modal().is_some();
+            || self.debugger.evaluate_modal().is_some()
+            || self.query_history_overlay.is_open();
         let held = if modal_open || self.search_everywhere.is_open() {
             false
         } else {
@@ -2920,6 +2997,7 @@ impl WorkspaceShell {
                 leaf: kova_core::FocusContext::SearchEverywhere,
                 vim_enabled: self.vim_enabled,
                 editor_read_only: false,
+                sql_console_active: false,
             }
         } else {
             self.active_editor_and_dispatch_context(window, cx).1
@@ -3052,6 +3130,33 @@ impl WorkspaceShell {
         }
         // *Evaluate Expression* (`Alt+F8`) owns every key while open (`KOVA-041`).
         if self.handle_evaluate_key(keystroke, cx) {
+            cx.stop_propagation();
+            return true;
+        }
+        if self.query_history_overlay.is_open() {
+            match self
+                .query_history_overlay
+                .handle_key(keystroke, &self.query_history)
+            {
+                HistoryKeyOutcome::Close => {
+                    self.focus_active_editor(window, cx);
+                }
+                HistoryKeyOutcome::PasteSelected(entry_id) => {
+                    self.apply_history_modal_action(
+                        HistoryModalAction::Paste(entry_id),
+                        window,
+                        cx,
+                    );
+                }
+                HistoryKeyOutcome::Consumed => {
+                    self.query_history_scroll.scroll_to_item(
+                        self.query_history_overlay.selected_index(),
+                        ScrollStrategy::Top,
+                    );
+                    cx.notify();
+                }
+                HistoryKeyOutcome::Ignored => {}
+            }
             cx.stop_propagation();
             return true;
         }
@@ -3260,8 +3365,554 @@ impl WorkspaceShell {
             }
             ShellAction::NavigateBack => self.navigate_back(window, cx),
             ShellAction::NavigateForward => self.navigate_forward(window, cx),
+            ShellAction::DatabaseExecuteQuery => {
+                self.execute_sql_at_caret_or_selection(cx);
+            }
+            ShellAction::DatabaseCancelQuery => {
+                self.cancel_active_console_query(cx);
+            }
+            ShellAction::DatabaseShowHistory => {
+                self.toggle_query_history_overlay(cx);
+            }
             ShellAction::Debug(action) => self.run_debug_action(action, window, cx),
         }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Database Query Console & History (`KOVA-068`)
+    // ---------------------------------------------------------------------------------------
+
+    /// Returns the executed SQL query history store (`KOVA-068`).
+    #[must_use]
+    pub const fn query_history(&self) -> &QueryHistoryStore {
+        &self.query_history
+    }
+
+    /// Returns the [`QueryConsoleState`] for the active tab, if it is a Query Console or SQL file.
+    #[must_use]
+    pub fn active_query_console(&self) -> Option<&QueryConsoleState> {
+        let path = self.active_document_key()?;
+        self.query_consoles.get(&path)
+    }
+
+    /// Opens a new independent Query Console tab bound to `source_id` and `default_schema`.
+    pub fn open_query_console(
+        &mut self,
+        source_id: DataSourceId,
+        default_schema: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<TabId> {
+        let console_seq = self.next_query_console_id;
+        self.next_query_console_id = self.next_query_console_id.saturating_add(1);
+        let source = self
+            .db_explorer
+            .source_entry(&source_id)
+            .map(|e| &e.summary.config);
+        let source_name = source.map_or_else(|| source_id.0.clone(), |s| s.effective_name());
+        let schema = default_schema
+            .or_else(|| source.and_then(|s| s.engine.default_schema().map(str::to_owned)))
+            .or_else(|| self.db_explorer.schema_names(&source_id).into_iter().next());
+        let dialect = source.map_or(SqlDialect::PostgreSql, |s| s.engine.to_sql_dialect());
+
+        let path = console_virtual_path(&source_id, console_seq);
+        let title = console_tab_title(&source_name, console_seq);
+        let state = QueryConsoleState::new(
+            QueryConsoleId(console_seq),
+            Some(source_id.0),
+            Some(source_name),
+            schema,
+            dialect,
+        );
+        self.query_consoles.insert(path.clone(), state);
+
+        let buffer = SharedBuffer::new(Buffer::from_text(""));
+        self.documents.insert(path.clone(), buffer.clone());
+        self.doc_states.insert(
+            path.clone(),
+            DocumentState::opened(None, buffer.version().as_u64(), true),
+        );
+        self.show_document(&path, buffer, None, window, cx);
+
+        let pane_id = self.active_pane;
+        let tab_id = self.panes.get_mut(&pane_id).and_then(|pane| {
+            let id = pane.tabs.find_by_path(&path).map(|t| t.id)?;
+            pane.tabs.set_title(id, title);
+            Some(id)
+        });
+        cx.notify();
+        tab_id
+    }
+
+    /// Binds an open SQL file tab (`path`) to `source_id` and optional `default_schema`.
+    pub fn attach_sql_tab_to_source(
+        &mut self,
+        path: &Path,
+        source_id: DataSourceId,
+        default_schema: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let source = self
+            .db_explorer
+            .source_entry(&source_id)
+            .map(|e| &e.summary.config);
+        let source_name = source.map_or_else(|| source_id.0.clone(), |s| s.effective_name());
+        let schema = default_schema
+            .or_else(|| source.and_then(|s| s.engine.default_schema().map(str::to_owned)))
+            .or_else(|| self.db_explorer.schema_names(&source_id).into_iter().next());
+        let dialect = source.map_or(SqlDialect::PostgreSql, |s| s.engine.to_sql_dialect());
+
+        if let Some(console) = self.query_consoles.get_mut(path) {
+            console.set_source(source_id.0, source_name, dialect, schema);
+        } else {
+            let console_id = QueryConsoleId(self.next_query_console_id);
+            self.next_query_console_id = self.next_query_console_id.saturating_add(1);
+            let mut state = QueryConsoleState::new(
+                console_id,
+                Some(source_id.0),
+                Some(source_name),
+                schema,
+                dialect,
+            );
+            state.is_attached_file = !path.to_string_lossy().starts_with("kova-console://");
+            self.query_consoles.insert(path.to_path_buf(), state);
+        }
+        cx.notify();
+    }
+
+    fn finish_sql_execution(
+        &mut self,
+        console_id: Option<QueryConsoleId>,
+        execution_id: u64,
+        duration_ms: u64,
+        outcome: QueryOutcome,
+    ) {
+        let pending = self.pending_sql_executions.remove(&execution_id);
+        let console = if let Some(cid) = console_id {
+            self.query_consoles
+                .values_mut()
+                .find(|c| c.console_id == cid)
+        } else if let Some(ref p) = pending {
+            self.query_consoles.get_mut(&p.console_path)
+        } else {
+            None
+        };
+
+        if let Some(console) = console {
+            match &outcome {
+                QueryOutcome::Succeeded { row_count } => {
+                    console.apply_finished(execution_id, duration_ms, *row_count);
+                }
+                QueryOutcome::Failed { message } => {
+                    console.apply_failed(execution_id, duration_ms, message.clone());
+                }
+                QueryOutcome::Cancelled => {
+                    console.apply_cancelled(execution_id);
+                }
+            }
+        }
+
+        if let Some(p) = pending {
+            self.query_history.record(
+                p.source_id,
+                p.source_name,
+                p.schema,
+                p.sql,
+                p.started_at_ms,
+                duration_ms,
+                outcome,
+            );
+        }
+    }
+
+    fn send_database_command(&self, cmd: DatabaseCommand) {
+        if let Some(sink) = &self.db_sink {
+            sink(cmd);
+        }
+    }
+
+    fn execute_sql_at_caret_or_selection(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(path) = self.active_document_key() else {
+            return;
+        };
+        let Some(editor) = self.active_editor().cloned() else {
+            return;
+        };
+        let (text, cursor_byte, selection) = {
+            let ed = editor.read(cx);
+            let sel = ed.selections().primary().range();
+            let sel_opt = (sel.start < sel.end).then_some(sel);
+            (
+                ed.shared_buffer().snapshot().text(),
+                ed.state().primary_head(),
+                sel_opt,
+            )
+        };
+
+        match resolve_execution_target(&text, cursor_byte, selection) {
+            Some(SqlExecutionTarget::Statement(stmt)) => {
+                if let Some(sql) = text.get(stmt.exec_range) {
+                    self.execute_sql_in_console(&path, sql.to_owned(), cx);
+                }
+            }
+            Some(SqlExecutionTarget::Selection { range, statements }) => {
+                let sql = if statements.len() == 1 {
+                    text.get(statements[0].exec_range.clone()).unwrap_or("")
+                } else {
+                    text.get(range).unwrap_or("")
+                };
+                if !sql.trim().is_empty() {
+                    self.execute_sql_in_console(&path, sql.to_owned(), cx);
+                }
+            }
+            None => {
+                self.set_notice(StatusKind::Info, "No SQL statement at caret".to_owned(), cx);
+            }
+        }
+    }
+
+    fn execute_sql_in_console(
+        &mut self,
+        console_path: &Path,
+        sql: String,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let execution_id = self.next_sql_execution_id;
+        let cmd = {
+            let Some(console) = self.query_consoles.get_mut(console_path) else {
+                return;
+            };
+            let Some(source_id) = console.source_id.clone() else {
+                self.set_notice(
+                    StatusKind::Info,
+                    "Select a Data Source in the console header first.".to_owned(),
+                    cx,
+                );
+                return;
+            };
+            if console.is_running() {
+                self.set_notice(
+                    StatusKind::Info,
+                    "A SQL query is already running in this console.".to_owned(),
+                    cx,
+                );
+                return;
+            }
+            self.next_sql_execution_id = self.next_sql_execution_id.saturating_add(1);
+            console.apply_started(execution_id);
+            let source_name = console
+                .source_name
+                .clone()
+                .unwrap_or_else(|| source_id.clone());
+            let schema = console.schema.clone();
+            let started_at_ms = u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis()),
+            )
+            .unwrap_or(u64::MAX);
+            self.pending_sql_executions.insert(
+                execution_id,
+                PendingSqlExecution {
+                    console_path: console_path.to_path_buf(),
+                    source_id: source_id.clone(),
+                    source_name,
+                    schema: schema.clone(),
+                    sql: sql.clone(),
+                    started_at_ms,
+                },
+            );
+            DatabaseCommand::ExecuteSql {
+                console_id: console.console_id,
+                execution_id,
+                source_id: DataSourceId(source_id),
+                schema,
+                sql,
+                transaction_mode: console.tx_mode,
+            }
+        };
+        self.send_database_command(cmd);
+        cx.notify();
+    }
+
+    fn cancel_active_console_query(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(path) = self.active_document_key() else {
+            return;
+        };
+        let Some(console) = self.query_consoles.get(&path) else {
+            return;
+        };
+        if let Some(execution_id) = console.running_execution_id() {
+            let cmd = DatabaseCommand::CancelQuery {
+                query_id: execution_id,
+            };
+            self.send_database_command(cmd);
+            cx.notify();
+        }
+    }
+
+    fn toggle_query_history_overlay(&mut self, cx: &mut Context<'_, Self>) {
+        if self.query_history_overlay.is_open() {
+            self.query_history_overlay.close();
+            cx.notify();
+            return;
+        }
+        let Some(tab_id) = self
+            .panes
+            .get(&self.active_pane)
+            .and_then(|p| p.tabs.active_tab_id())
+        else {
+            return;
+        };
+        let source_id = self
+            .active_document_key()
+            .and_then(|p| self.query_consoles.get(&p))
+            .and_then(|c| c.source_id.clone());
+        self.query_history_overlay.open_for(
+            self.active_pane,
+            tab_id,
+            source_id,
+            &self.query_history,
+        );
+        cx.notify();
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "handles every Query Console header dropdown, execution, transaction, and history action"
+    )]
+    fn handle_console_header_action(
+        &mut self,
+        path: &Path,
+        action: ConsoleHeaderAction,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match action {
+            ConsoleHeaderAction::ToggleSourceDropdown => {
+                if let Some(console) = self.query_consoles.get_mut(path) {
+                    console.active_dropdown =
+                        if console.active_dropdown == Some(ConsoleDropdownKind::DataSource) {
+                            None
+                        } else {
+                            Some(ConsoleDropdownKind::DataSource)
+                        };
+                }
+            }
+            ConsoleHeaderAction::ToggleSchemaDropdown => {
+                if let Some(console) = self.query_consoles.get_mut(path) {
+                    console.active_dropdown =
+                        if console.active_dropdown == Some(ConsoleDropdownKind::Schema) {
+                            None
+                        } else {
+                            Some(ConsoleDropdownKind::Schema)
+                        };
+                }
+            }
+            ConsoleHeaderAction::SelectSource(source_id) => {
+                let Some(src) = self
+                    .db_explorer
+                    .source_entry(&source_id)
+                    .map(|e| e.summary.config.clone())
+                else {
+                    return;
+                };
+                let default_schema = src
+                    .engine
+                    .default_schema()
+                    .map(str::to_owned)
+                    .or_else(|| self.db_explorer.schema_names(&source_id).into_iter().next());
+                let source_name = src.effective_name();
+                if let Some(console) = self.query_consoles.get_mut(path) {
+                    console.set_source(
+                        src.id.0,
+                        source_name.clone(),
+                        src.engine.to_sql_dialect(),
+                        default_schema,
+                    );
+                    if !console.is_attached_file {
+                        let new_title = console_tab_title(&source_name, console.console_id.0);
+                        for pane in self.panes.values_mut() {
+                            if let Some(tab_id) = pane.tabs.find_by_path(path).map(|t| t.id) {
+                                pane.tabs.set_title(tab_id, new_title.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            ConsoleHeaderAction::SelectSchema(schema) => {
+                if let Some(console) = self.query_consoles.get_mut(path) {
+                    console.set_schema(Some(schema));
+                }
+            }
+            ConsoleHeaderAction::Run => {
+                self.execute_sql_at_caret_or_selection(cx);
+                return;
+            }
+            ConsoleHeaderAction::Stop => {
+                self.cancel_active_console_query(cx);
+                return;
+            }
+            ConsoleHeaderAction::ToggleTxMode => {
+                let cmd = if let Some(console) = self.query_consoles.get_mut(path) {
+                    let mode = console.toggle_tx_mode();
+                    console
+                        .source_id
+                        .as_ref()
+                        .map(|sid| DatabaseCommand::SetTransactionMode {
+                            console_id: console.console_id,
+                            source_id: DataSourceId(sid.clone()),
+                            mode,
+                        })
+                } else {
+                    None
+                };
+                if let Some(cmd) = cmd {
+                    self.send_database_command(cmd);
+                }
+            }
+            ConsoleHeaderAction::Commit => {
+                let cmd = self.query_consoles.get(path).and_then(|console| {
+                    console
+                        .source_id
+                        .as_ref()
+                        .map(|sid| DatabaseCommand::CommitTransaction {
+                            console_id: console.console_id,
+                            source_id: DataSourceId(sid.clone()),
+                        })
+                });
+                if let Some(cmd) = cmd {
+                    self.send_database_command(cmd);
+                }
+            }
+            ConsoleHeaderAction::Rollback => {
+                let cmd = self.query_consoles.get(path).and_then(|console| {
+                    console
+                        .source_id
+                        .as_ref()
+                        .map(|sid| DatabaseCommand::RollbackTransaction {
+                            console_id: console.console_id,
+                            source_id: DataSourceId(sid.clone()),
+                        })
+                });
+                if let Some(cmd) = cmd {
+                    self.send_database_command(cmd);
+                }
+            }
+            ConsoleHeaderAction::ToggleHistory => {
+                self.toggle_query_history_overlay(cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_history_modal_action(
+        &mut self,
+        action: HistoryModalAction,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match action {
+            HistoryModalAction::Close => {
+                self.query_history_overlay.close();
+                self.focus_active_editor(window, cx);
+                return;
+            }
+            HistoryModalAction::ToggleScope => {
+                self.query_history_overlay.toggle_scope(&self.query_history);
+            }
+            HistoryModalAction::ClearUnpinned => {
+                self.query_history.clear_unpinned();
+                self.query_history_overlay
+                    .clamp_selection(&self.query_history);
+            }
+            HistoryModalAction::SelectIndex(idx) => {
+                self.query_history_overlay
+                    .select_index(idx, &self.query_history);
+            }
+            HistoryModalAction::Paste(id) => {
+                self.apply_history_sql_to_console(id, false, window, cx);
+                return;
+            }
+            HistoryModalAction::ReplaceAndRun(id) => {
+                self.apply_history_sql_to_console(id, true, window, cx);
+                return;
+            }
+            HistoryModalAction::Copy(id) => {
+                if let Some(entry) = self.query_history.get(id) {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(entry.sql.clone()));
+                }
+            }
+            HistoryModalAction::TogglePin(id) => {
+                self.query_history.toggle_pin(id);
+            }
+            HistoryModalAction::Delete(id) => {
+                self.query_history.remove(id);
+                self.query_history_overlay
+                    .clamp_selection(&self.query_history);
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_history_sql_to_console(
+        &mut self,
+        id: u64,
+        replace_and_run: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(sql) = self.query_history.get(id).map(|e| e.sql.clone()) else {
+            return;
+        };
+        let target = self.query_history_overlay.target_console();
+        self.query_history_overlay.close();
+        let target_pane = target.map_or(self.active_pane, |(p, _)| p);
+        if let Some((_, tab_id)) = target
+            && let Some(pane) = self.panes.get_mut(&target_pane)
+        {
+            pane.tabs.select_tab(tab_id);
+        }
+        let Some(pane) = self.panes.get(&target_pane) else {
+            cx.notify();
+            return;
+        };
+        let target_path = pane.tabs.active_tab().and_then(|t| t.path.clone());
+        if let Some(editor) = pane.active_editor().cloned() {
+            editor.update(cx, |ed, cx| {
+                if replace_and_run {
+                    let sel = ed.selections().primary().range();
+                    if sel.start < sel.end {
+                        ed.replace_byte_range(sel, &sql, window, cx);
+                        return;
+                    }
+                    let head = ed.state().primary_head();
+                    let text = ed.shared_buffer().snapshot().text();
+                    if let Some(stmt) = statement_at_cursor(&text, head) {
+                        let span = if sql.trim_end().ends_with(';') {
+                            stmt.full_range
+                        } else {
+                            stmt.exec_range
+                        };
+                        ed.replace_byte_range(span, &sql, window, cx);
+                        return;
+                    }
+                }
+                let head = ed.state().primary_head();
+                let snippet = if head > 0 {
+                    format!("\n{sql}")
+                } else {
+                    sql.clone()
+                };
+                ed.insert_text_at_caret(&snippet, window, cx);
+            });
+            window.focus(editor.read(cx).focus_handle());
+        }
+        if replace_and_run && let Some(path) = target_path {
+            self.execute_sql_in_console(&path, sql, cx);
+            return;
+        }
+        cx.notify();
     }
 
     fn run_editor_shell_action(
@@ -3333,7 +3984,7 @@ impl WorkspaceShell {
         &mut self.db_explorer
     }
 
-    /// Applies an asynchronous [`DatabaseEvent`] emitted by the host backend (`KOVA-067` & `KOVA-069`).
+    /// Applies an asynchronous [`DatabaseEvent`] emitted by the host backend (`KOVA-067`, `KOVA-068` & `KOVA-069`).
     pub fn apply_database_event(
         &mut self,
         event: DatabaseEvent,
@@ -3350,15 +4001,93 @@ impl WorkspaceShell {
                     cx.notify();
                 }
             }
+            DatabaseEvent::OpenQueryConsoleRequested {
+                source_id,
+                default_schema,
+            } => {
+                self.open_query_console(source_id, default_schema, window, cx);
+            }
+            DatabaseEvent::TransactionStateChanged {
+                console_id,
+                mode,
+                in_transaction,
+            } => {
+                if let Some(console) = self
+                    .query_consoles
+                    .values_mut()
+                    .find(|c| c.console_id == console_id)
+                {
+                    console.apply_transaction_state(mode, in_transaction);
+                    cx.notify();
+                }
+            }
             DatabaseEvent::DdlGenerated { title, sql } => {
                 self.open_generated_sql_tab(title, &sql, window, cx);
             }
-            DatabaseEvent::QueryStarted { .. }
-            | DatabaseEvent::QuerySucceeded { .. }
-            | DatabaseEvent::StatementExecuted { .. }
-            | DatabaseEvent::QueryFailed { .. }
-            | DatabaseEvent::QueryCancelled { .. }
-            | DatabaseEvent::DmlBatchFinished { .. } => {
+            DatabaseEvent::QueryStarted {
+                query_id,
+                console_id,
+                ..
+            } => {
+                if let Some(cid) = console_id
+                    && let Some(console) = self
+                        .query_consoles
+                        .values_mut()
+                        .find(|c| c.console_id == cid)
+                {
+                    console.apply_started(query_id);
+                }
+                self.apply_db_results_event(event, window, cx);
+            }
+            DatabaseEvent::QuerySucceeded { query_id, ref page } => {
+                let row_count = page.total_rows.or(Some(page.rows.len() as u64));
+                self.finish_sql_execution(
+                    None,
+                    query_id,
+                    page.execution_ms,
+                    QueryOutcome::Succeeded { row_count },
+                );
+                self.apply_db_results_event(event, window, cx);
+            }
+            DatabaseEvent::StatementExecuted {
+                query_id,
+                affected_rows,
+                execution_ms,
+                ..
+            } => {
+                self.finish_sql_execution(
+                    None,
+                    query_id,
+                    execution_ms,
+                    QueryOutcome::Succeeded {
+                        row_count: Some(affected_rows),
+                    },
+                );
+                self.apply_db_results_event(event, window, cx);
+            }
+            DatabaseEvent::QueryFailed {
+                query_id,
+                console_id,
+                ref error,
+            } => {
+                self.finish_sql_execution(
+                    console_id,
+                    query_id,
+                    error.execution_ms,
+                    QueryOutcome::Failed {
+                        message: error.message.clone(),
+                    },
+                );
+                self.apply_db_results_event(event, window, cx);
+            }
+            DatabaseEvent::QueryCancelled {
+                query_id,
+                execution_ms,
+            } => {
+                self.finish_sql_execution(None, query_id, execution_ms, QueryOutcome::Cancelled);
+                self.apply_db_results_event(event, window, cx);
+            }
+            DatabaseEvent::DmlBatchFinished { .. } => {
                 self.apply_db_results_event(event, window, cx);
             }
             other => {
@@ -3368,13 +4097,20 @@ impl WorkspaceShell {
         }
     }
 
-    /// Dispatches a [`DatabaseCommand`] to the host sink, updating UI state for `JumpToData`.
+    /// Dispatches a [`DatabaseCommand`] to the host sink, updating UI state for `JumpToData` and `OpenQueryConsole`.
     pub fn dispatch_database_command(
         &mut self,
         cmd: DatabaseCommand,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if let DatabaseCommand::OpenQueryConsole {
+            ref source_id,
+            ref default_schema,
+        } = cmd
+        {
+            self.open_query_console(source_id.clone(), default_schema.clone(), window, cx);
+        }
         if let DatabaseCommand::JumpToData {
             ref source_id,
             ref schema,
@@ -3390,9 +4126,6 @@ impl WorkspaceShell {
             DatabaseCommand::JumpToData { table, limit, .. } => Some(format!(
                 "Jump to Data queued: SELECT * FROM {table} LIMIT {limit}"
             )),
-            DatabaseCommand::OpenQueryConsole { .. } => {
-                Some("Query Console requires a connected database host".to_owned())
-            }
             _ => None,
         };
         if let Some(sink) = self.db_sink.clone() {
@@ -6444,6 +7177,10 @@ impl WorkspaceShell {
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "renders pane borders, tabs, optional Query Console header, and Markdown/editor views"
+    )]
     fn render_pane(&self, pane_id: PaneId, p: Palette, cx: &Context<'_, Self>) -> Div {
         let is_active = pane_id == self.active_pane;
         let editor_focused = self.dock_layout.focused == FocusedRegion::EditorPane(pane_id);
@@ -6468,7 +7205,14 @@ impl WorkspaceShell {
         let Some(pane) = self.panes.get(&pane_id) else {
             return base;
         };
-        let tab_bar = Self::render_tab_bar(pane_id, pane, p, cx);
+        let tab_bar = self.render_tab_bar(pane_id, pane, p, cx);
+        let active_tab = pane.tabs.active_tab();
+        let active_tab_id = pane.tabs.active_tab_id();
+        let active_console_pair = active_tab.and_then(|tab| {
+            let path = tab.path.as_ref()?;
+            let console = self.query_consoles.get(path)?;
+            Some((path.clone(), console))
+        });
 
         let content: AnyElement = match (
             pane.active_editor(),
@@ -6510,13 +7254,48 @@ impl WorkspaceShell {
                 .overflow_hidden()
                 .child(preview.clone())
                 .into_any_element(),
-            (Some(editor), _, _) => div()
-                .flex_1()
-                .w_full()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .child(editor.clone())
-                .into_any_element(),
+            (Some(editor), _, _) => {
+                if let (Some(tab_id), Some((console_path, console))) =
+                    (active_tab_id, active_console_pair)
+                {
+                    let header = render_console_header(
+                        pane_id,
+                        tab_id,
+                        console,
+                        &self.db_explorer,
+                        cx.global::<KovaTheme>(),
+                        move |action, shell, _window, cx| {
+                            shell.handle_console_header_action(&console_path, action, cx);
+                        },
+                        cx,
+                    );
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .child(header)
+                        .child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .min_h(px(0.0))
+                                .child(editor.clone()),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .child(editor.clone())
+                        .into_any_element()
+                }
+            }
             (None, _, _) => placeholder("No open files — pick one in the Project dock (Alt+1).", p)
                 .into_any_element(),
         };
@@ -6524,8 +7303,9 @@ impl WorkspaceShell {
         base.child(tab_bar).child(content)
     }
 
-    /// Renders one editor tab: language glyph, title and dirty `●` / close `×` badge.
+    /// Renders one editor tab: language glyph, title, optional env badge and dirty `●` / close `×` badge.
     fn render_tab(
+        &self,
         pane_id: PaneId,
         tab: &TabItem,
         is_tab_active: bool,
@@ -6605,8 +7385,19 @@ impl WorkspaceShell {
                 .child(tab_hint)
                 .into_any_element()
         };
+        let env_badge = tab
+            .path
+            .as_deref()
+            .and_then(|path| self.query_consoles.get(path))
+            .and_then(|console| console.source_id.as_deref())
+            .and_then(|id| self.db_explorer.source_entry(&DataSourceId(id.to_owned())))
+            .and_then(|entry| {
+                let cp = ControlPalette::from_theme(cx.global::<KovaTheme>());
+                render_env_badge(entry.summary.config.environment, &cp)
+            });
         el.child(tab_icon)
             .child(tab.display_title(compact))
+            .children(env_badge)
             .children(ro_badge)
             .child(badge)
     }
@@ -6670,6 +7461,7 @@ impl WorkspaceShell {
 
     /// Renders the 34 px tab strip of one split pane with breadcrumbs and split actions.
     fn render_tab_bar(
+        &self,
         pane_id: PaneId,
         pane: &PaneState,
         p: Palette,
@@ -6679,7 +7471,7 @@ impl WorkspaceShell {
         let active_tab = pane.tabs.active_tab_id();
         let tabs =
             pane.tabs.tabs().iter().map(|tab| {
-                Self::render_tab(pane_id, tab, active_tab == Some(tab.id), compact, p, cx)
+                self.render_tab(pane_id, tab, active_tab == Some(tab.id), compact, p, cx)
             });
 
         let breadcrumbs = pane
@@ -7231,6 +8023,55 @@ impl WorkspaceShell {
             None => root,
         };
         let root = match self.render_update_overlay(cx) {
+            Some(overlay) => root.child(overlay),
+            None => root,
+        };
+        let console_dropdown = self.active_document_key().and_then(|path| {
+            let console = self.query_consoles.get(&path)?;
+            let src_path = path.clone();
+            let sch_path = path.clone();
+            let dismiss_path = path;
+            render_console_dropdown_overlay(
+                console,
+                &self.db_explorer,
+                cx.global::<KovaTheme>(),
+                move |source_id, shell, _window, cx| {
+                    shell.handle_console_header_action(
+                        &src_path,
+                        ConsoleHeaderAction::SelectSource(source_id),
+                        cx,
+                    );
+                },
+                move |schema, shell, _window, cx| {
+                    shell.handle_console_header_action(
+                        &sch_path,
+                        ConsoleHeaderAction::SelectSchema(schema),
+                        cx,
+                    );
+                },
+                move |shell, _window, cx| {
+                    if let Some(c) = shell.query_consoles.get_mut(&dismiss_path) {
+                        c.active_dropdown = None;
+                    }
+                    cx.notify();
+                },
+                cx,
+            )
+        });
+        let root = match console_dropdown {
+            Some(overlay) => root.child(overlay),
+            None => root,
+        };
+        let root = match render_query_history_modal(
+            &self.query_history_overlay,
+            &self.query_history,
+            &self.query_history_scroll,
+            cx.global::<KovaTheme>(),
+            move |action, shell, window, cx| {
+                shell.apply_history_modal_action(action, window, cx);
+            },
+            cx,
+        ) {
             Some(overlay) => root.child(overlay),
             None => root,
         };

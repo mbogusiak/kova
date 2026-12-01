@@ -351,6 +351,36 @@ impl DatabaseExplorerModel {
             .map(|s| &s.summary.config)
     }
 
+    /// Looks up a configured data source entry (summary + schemas) by ID (`KOVA-068`).
+    #[must_use]
+    pub fn source_entry(&self, id: &DataSourceId) -> Option<&DataSourceEntry> {
+        self.sources.iter().find(|s| &s.summary.config.id == id)
+    }
+
+    /// Returns all loaded schemas for `id` (`KOVA-068`).
+    #[must_use]
+    pub fn schemas_for(&self, id: &DataSourceId) -> &[SchemaMeta] {
+        self.source_entry(id)
+            .and_then(|entry| match &entry.schemas {
+                LoadState::Loaded(schemas) => Some(schemas.as_slice()),
+                LoadState::NotLoaded | LoadState::Loading | LoadState::Error(_) => None,
+            })
+            .unwrap_or(&[])
+    }
+
+    /// Returns schema names available for `id`, falling back to `default_schema` (`KOVA-068`).
+    #[must_use]
+    pub fn schema_names(&self, id: &DataSourceId) -> Vec<String> {
+        let loaded = self.schemas_for(id);
+        if !loaded.is_empty() {
+            return loaded.iter().map(|s| s.name.clone()).collect();
+        }
+        self.source_config(id)
+            .and_then(|cfg| cfg.engine.default_schema().map(str::to_owned))
+            .into_iter()
+            .collect()
+    }
+
     /// Looks up a data source's live connection status by ID.
     #[must_use]
     pub fn source_status(&self, id: &DataSourceId) -> Option<&ConnectionStatus> {
@@ -552,6 +582,8 @@ impl DatabaseExplorerModel {
                 }
             }
             DatabaseEvent::TestConnectionResult { .. }
+            | DatabaseEvent::OpenQueryConsoleRequested { .. }
+            | DatabaseEvent::TransactionStateChanged { .. }
             | DatabaseEvent::DdlGenerated { .. }
             | DatabaseEvent::QueryStarted { .. }
             | DatabaseEvent::QuerySucceeded { .. }

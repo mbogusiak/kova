@@ -445,6 +445,7 @@ fn esc_dismisses_popup_and_ctrl_space_keymap_dispatches() {
                     leaf,
                     vim_enabled,
                     editor_read_only: false,
+                    sql_console_active: false,
                 },
                 now,
             );
@@ -456,6 +457,7 @@ fn esc_dismisses_popup_and_ctrl_space_keymap_dispatches() {
                 leaf: FocusContext::EditorText,
                 vim_enabled: false,
                 editor_read_only: true,
+                sql_console_active: false,
             },
             now,
         );

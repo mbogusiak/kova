@@ -36,6 +36,8 @@ pub const CHORD_TIMEOUT: std::time::Duration = DEFAULT_CHORD_TIMEOUT;
 
 /// Context flag set while modal Vim editing is enabled (used by `when = "vim_enabled"` rules).
 pub const VIM_ENABLED_FLAG: &str = "vim_enabled";
+/// Context flag set while an active SQL Query Console or attached SQL buffer has focus.
+pub const SQL_CONSOLE_ACTIVE_FLAG: &str = "sql_console_active";
 
 /// Maps a GPUI key name onto a headless [`KeyCode`].
 fn key_code(key: &str) -> Option<KeyCode> {
@@ -292,6 +294,12 @@ pub enum ShellAction {
     RunLast,
     /// Run all tests in the active project.
     RunAllTests,
+    /// Execute selected SQL or the statement at caret in the active Query Console (`KOVA-068`).
+    DatabaseExecuteQuery,
+    /// Cancel the running SQL query in the active Query Console (`KOVA-068`).
+    DatabaseCancelQuery,
+    /// Open or close the SQL Query History overlay (`KOVA-068`).
+    DatabaseShowHistory,
     /// JVM debugger command (`KOVA-041`).
     Debug(DebugShellAction),
 }
@@ -410,6 +418,9 @@ impl ShellAction {
                 Self::Debug(DebugShellAction::DebugContext)
             }
             ids::RUN_STOP => Self::Debug(DebugShellAction::Stop),
+            ids::DATABASE_EXECUTE_QUERY => Self::DatabaseExecuteQuery,
+            ids::DATABASE_CANCEL_QUERY => Self::DatabaseCancelQuery,
+            ids::DATABASE_SHOW_HISTORY => Self::DatabaseShowHistory,
             _ => return None,
         })
     }
@@ -417,6 +428,10 @@ impl ShellAction {
 
 /// Focus scope and flags of the key being dispatched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "three independent boolean keymap context flags"
+)]
 pub struct DispatchContext {
     /// Innermost focus context (e.g. [`FocusContext::EditorVimNormal`]).
     pub leaf: FocusContext,
@@ -424,6 +439,8 @@ pub struct DispatchContext {
     pub vim_enabled: bool,
     /// Whether the focused editor buffer is read-only (e.g. decompiled class).
     pub editor_read_only: bool,
+    /// Whether the active editor is a SQL Query Console (or attached SQL file).
+    pub sql_console_active: bool,
 }
 
 /// Outcome of feeding one key to the [`KeyDispatchLayer`].
@@ -456,10 +473,7 @@ pub struct KeyDispatchLayer {
     epoch: u64,
     cached_leaf: FocusContext,
     cached_stack: FocusStack,
-    state_vim_on: ContextState,
-    state_vim_off: ContextState,
-    state_vim_on_ro: ContextState,
-    state_vim_off_ro: ContextState,
+    cached_states: [ContextState; 8],
     prev_shift: bool,
     prev_capslock: bool,
 }
@@ -477,21 +491,38 @@ impl KeyDispatchLayer {
     /// Creates a dispatcher over an already composed resolver (preset + user `keymap.toml`).
     #[must_use]
     pub fn with_resolver(resolver: KeymapResolver) -> Self {
+        let build_state = |vim: bool, ro: bool, sql: bool| {
+            ContextState::new()
+                .with_flag(VIM_ENABLED_FLAG, vim)
+                .with_flag("editor_read_only", ro)
+                .with_flag(SQL_CONSOLE_ACTIVE_FLAG, sql)
+        };
+        let cached_states = [
+            build_state(false, false, false),
+            build_state(false, false, true),
+            build_state(false, true, false),
+            build_state(false, true, true),
+            build_state(true, false, false),
+            build_state(true, false, true),
+            build_state(true, true, false),
+            build_state(true, true, true),
+        ];
         Self {
             resolver,
             session: KeymapSession::new().with_chord_timeout(CHORD_TIMEOUT),
             epoch: 0,
             cached_leaf: FocusContext::Workspace,
             cached_stack: FocusStack::from_leaf(FocusContext::Workspace),
-            state_vim_on: ContextState::new().with_flag(VIM_ENABLED_FLAG, true),
-            state_vim_off: ContextState::new(),
-            state_vim_on_ro: ContextState::new()
-                .with_flag(VIM_ENABLED_FLAG, true)
-                .with_flag("editor_read_only", true),
-            state_vim_off_ro: ContextState::new().with_flag("editor_read_only", true),
+            cached_states,
             prev_shift: false,
             prev_capslock: false,
         }
+    }
+
+    const fn state_index(ctx: DispatchContext) -> usize {
+        ((ctx.vim_enabled as usize) << 2)
+            | ((ctx.editor_read_only as usize) << 1)
+            | (ctx.sql_console_active as usize)
     }
 
     /// Target platform of the underlying resolver.
@@ -556,18 +587,17 @@ impl KeyDispatchLayer {
     ) -> DispatchOutcome {
         self.update_cached_context(ctx.leaf);
         let had_pending = self.has_pending();
-        let state = match (ctx.vim_enabled, ctx.editor_read_only) {
-            (true, false) => &self.state_vim_on,
-            (false, false) => &self.state_vim_off,
-            (true, true) => &self.state_vim_on_ro,
-            (false, true) => &self.state_vim_off_ro,
-        };
-        let result =
-            self.session
-                .on_key_down(&self.resolver, stroke, &self.cached_stack, state, now);
+        let state_idx = Self::state_index(ctx);
+        let result = self.session.on_key_down(
+            &self.resolver,
+            stroke,
+            &self.cached_stack,
+            &self.cached_states[state_idx],
+            now,
+        );
         self.epoch = self.epoch.wrapping_add(1);
         let cancelled_escape = had_pending && stroke == KeyStroke::unmodified(KeyCode::Escape);
-        self.map_dispatch_result(result, cancelled_escape, state)
+        self.map_dispatch_result(result, cancelled_escape, &self.cached_states[state_idx])
     }
 
     /// Feeds a [`gpui::ModifiersChangedEvent`] (macOS `NSFlagsChanged` / X11 modifier edge)
@@ -603,24 +633,19 @@ impl KeyDispatchLayer {
         self.prev_shift = modifiers.shift;
 
         self.update_cached_context(ctx.leaf);
-        let state = match (ctx.vim_enabled, ctx.editor_read_only) {
-            (true, false) => &self.state_vim_on,
-            (false, false) => &self.state_vim_off,
-            (true, true) => &self.state_vim_on_ro,
-            (false, true) => &self.state_vim_off_ro,
-        };
+        let state_idx = Self::state_index(ctx);
         let result = self.session.on_modifier_edge(
             &self.resolver,
             ModifierTap::Shift,
             modifiers.shift,
             &self.cached_stack,
-            state,
+            &self.cached_states[state_idx],
             now,
         );
         if !matches!(result, KeyDispatch::NotMatched) {
             self.epoch = self.epoch.wrapping_add(1);
         }
-        self.map_dispatch_result(result, false, state)
+        self.map_dispatch_result(result, false, &self.cached_states[state_idx])
     }
 
     fn update_cached_context(&mut self, leaf: FocusContext) {
@@ -740,6 +765,7 @@ mod tests {
             leaf,
             vim_enabled,
             editor_read_only: false,
+            sql_console_active: false,
         }
     }
 
@@ -1377,6 +1403,7 @@ mod tests {
             leaf: FocusContext::EditorText,
             vim_enabled: false,
             editor_read_only: true,
+            sql_console_active: false,
         };
         assert_eq!(
             mac.dispatch(shortcut_stroke(&ks("cmd-b")).unwrap(), ro_ctx, now),
@@ -1513,6 +1540,7 @@ mod tests {
             leaf: FocusContext::EditorText,
             vim_enabled: false,
             editor_read_only: true,
+            sql_console_active: false,
         };
         for shortcut in [
             "alt-up",
@@ -1591,5 +1619,53 @@ mod tests {
             press(&mut linux, "ctrl-q", FocusContext::EditorText, false, now),
             DispatchOutcome::Action(ShellAction::QuickDocumentation)
         );
+    }
+
+    #[test]
+    fn sql_console_execute_and_history_shortcuts() {
+        let now = Instant::now();
+        let cases = [
+            (Platform::MacOs, "cmd-enter", "cmd-alt-e"),
+            (Platform::Linux, "ctrl-enter", "ctrl-alt-e"),
+        ];
+        for (platform, exec_shortcut, history_shortcut) in cases {
+            let mut layer = KeyDispatchLayer::new(platform);
+            let sql_ctx = DispatchContext {
+                leaf: FocusContext::EditorText,
+                vim_enabled: false,
+                editor_read_only: false,
+                sql_console_active: true,
+            };
+            let non_sql_ctx = DispatchContext {
+                leaf: FocusContext::EditorText,
+                vim_enabled: false,
+                editor_read_only: false,
+                sql_console_active: false,
+            };
+
+            assert_eq!(
+                layer.dispatch(shortcut_stroke(&ks(exec_shortcut)).unwrap(), sql_ctx, now),
+                DispatchOutcome::Action(ShellAction::DatabaseExecuteQuery),
+                "{platform:?} SQL console execute"
+            );
+            assert_eq!(
+                layer.dispatch(
+                    shortcut_stroke(&ks(exec_shortcut)).unwrap(),
+                    non_sql_ctx,
+                    now
+                ),
+                DispatchOutcome::Unhandled,
+                "{platform:?} non-SQL editor must not trigger database.execute_query"
+            );
+            assert_eq!(
+                layer.dispatch(
+                    shortcut_stroke(&ks(history_shortcut)).unwrap(),
+                    sql_ctx,
+                    now
+                ),
+                DispatchOutcome::Action(ShellAction::DatabaseShowHistory),
+                "{platform:?} SQL console history modal"
+            );
+        }
     }
 }

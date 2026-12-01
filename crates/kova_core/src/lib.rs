@@ -13,6 +13,7 @@ pub mod markdown;
 pub mod navigation;
 pub mod perf;
 pub mod project;
+pub mod sql_console;
 pub mod vim;
 
 pub use action::{
@@ -62,6 +63,15 @@ pub use project::{
     save_recent_workspaces, save_workspace_session, scan_project,
 };
 
+pub use sql_console::{
+    ConsoleDropdownKind, DEFAULT_MAX_HISTORY, ExecutionState, QueryConsoleId, QueryConsoleState,
+    QueryHistoryEntry, QueryHistoryFilter, QueryHistoryScope, QueryHistoryStore, QueryOutcome,
+    SqlAliasBinding, SqlClauseContext, SqlColumnMeta, SqlCompletionAnalysis, SqlCompletionResult,
+    SqlDialect, SqlExecutionTarget, SqlFunctionMeta, SqlSchemaCatalog, SqlStatementSpan,
+    SqlTableKind, SqlTableMeta, TransactionMode, analyze_sql_completion_context,
+    is_inside_sql_comment_or_string, parse_sql_statements, resolve_execution_target,
+    resolve_sql_completion, statement_at_cursor,
+};
 pub use vim::{
     KeyConflictPolicy, Register, VimCursorShape, VimEngine, VimKey, VimMode, VimOutcome, VimStatus,
 };

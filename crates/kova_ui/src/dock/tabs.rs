@@ -208,6 +208,13 @@ impl TabGroupModel {
         }
     }
 
+    /// Updates the display title of `id`.
+    pub fn set_title(&mut self, id: TabId, title: impl Into<String>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.title = title.into();
+        }
+    }
+
     /// Returns the currently active [`TabItem`], if any.
     #[must_use]
     pub fn active_tab(&self) -> Option<&TabItem> {

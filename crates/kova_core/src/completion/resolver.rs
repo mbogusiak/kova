@@ -594,7 +594,7 @@ fn contains_type_decl(text: &str, type_name: &str, lang: SourceLanguageKind) -> 
             "sealed class ",
         ],
         SourceLanguageKind::Rust => &["struct ", "enum ", "trait ", "impl "],
-        SourceLanguageKind::Unknown => &[],
+        SourceLanguageKind::Sql | SourceLanguageKind::Unknown => &[],
     };
     text.lines().any(|line| {
         let trimmed = line.trim_start();
@@ -658,7 +658,7 @@ fn infer_class_field_type(
                     return Some(ty);
                 }
             }
-            SourceLanguageKind::Unknown => {}
+            SourceLanguageKind::Sql | SourceLanguageKind::Unknown => {}
         }
     }
     None
@@ -956,7 +956,7 @@ fn prioritized_type_paths(
                 }
             }
         }
-        SourceLanguageKind::Unknown => {}
+        SourceLanguageKind::Sql | SourceLanguageKind::Unknown => {}
     }
 
     let snake = to_snake_case(type_name);
@@ -1049,7 +1049,7 @@ fn find_enclosing_type_name(
                         .find_map(|kw| extract_name_after_keyword(trimmed, kw))
                 }
             }
-            SourceLanguageKind::Unknown => None,
+            SourceLanguageKind::Sql | SourceLanguageKind::Unknown => None,
         };
         if let Some(name) = found {
             last_type = Some(name);
@@ -1143,7 +1143,7 @@ fn extract_members_from_type_text(
                         .any(|kw| find_keyword_decl_in_line(line, kw, type_name).is_some())
                         || is_rust_impl_for_type(trimmed, type_name)
                 }
-                SourceLanguageKind::Unknown => false,
+                SourceLanguageKind::Sql | SourceLanguageKind::Unknown => false,
             };
             if header_matched {
                 if lang == SourceLanguageKind::Kotlin && !line.contains('{') {
@@ -1181,7 +1181,7 @@ fn extract_members_from_type_text(
                 }
                 SourceLanguageKind::Kotlin => parse_kotlin_member_line(trimmed, mctx, seen, out),
                 SourceLanguageKind::Rust => parse_rust_member_line(trimmed, mctx, seen, out),
-                SourceLanguageKind::Unknown => {}
+                SourceLanguageKind::Sql | SourceLanguageKind::Unknown => {}
             }
         } else {
             next_is_deprecated = false;
@@ -2012,7 +2012,7 @@ fn collect_keywords_and_identifiers(
         SourceLanguageKind::Java => JAVA_KEYWORDS,
         SourceLanguageKind::Kotlin => KOTLIN_KEYWORDS,
         SourceLanguageKind::Rust => RUST_KEYWORDS,
-        SourceLanguageKind::Unknown => &[],
+        SourceLanguageKind::Sql | SourceLanguageKind::Unknown => &[],
     };
     for &kw in keywords {
         if seen_labels.insert((kw.to_owned(), None)) {
@@ -2155,7 +2155,7 @@ fn extract_local_var_from_line(
                 }
             }
         }
-        SourceLanguageKind::Unknown => {}
+        SourceLanguageKind::Sql | SourceLanguageKind::Unknown => {}
     }
 }
 
@@ -2206,7 +2206,7 @@ fn extract_params_from_line(
                     }
                 }
             }
-            SourceLanguageKind::Unknown => {}
+            SourceLanguageKind::Sql | SourceLanguageKind::Unknown => {}
         }
     }
 }
@@ -2233,7 +2233,7 @@ fn collect_file_identifiers(
                 SourceLanguageKind::Java => JAVA_KEYWORDS.contains(&word),
                 SourceLanguageKind::Kotlin => KOTLIN_KEYWORDS.contains(&word),
                 SourceLanguageKind::Rust => RUST_KEYWORDS.contains(&word),
-                SourceLanguageKind::Unknown => false,
+                SourceLanguageKind::Sql | SourceLanguageKind::Unknown => false,
             };
             if start != skip_start && word.len() >= 2 && !is_kw && seen.insert(word.to_owned()) {
                 out.push(word.to_owned());

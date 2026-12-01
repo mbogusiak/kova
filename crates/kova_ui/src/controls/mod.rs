@@ -329,17 +329,29 @@ pub struct SelectInput {
 }
 
 impl SelectInput {
-    /// Builds the selector element.
+    /// Builds the selector element with the default `200 px` width.
     #[must_use]
     pub fn render(self, id: impl Into<ElementId>, p: &ControlPalette) -> Stateful<Div> {
+        self.render_with_width(id, 200.0, p)
+    }
+
+    /// Builds the selector element with a custom width in logical pixels.
+    #[must_use]
+    pub fn render_with_width(
+        self,
+        id: impl Into<ElementId>,
+        width_px: f32,
+        p: &ControlPalette,
+    ) -> Stateful<Div> {
         div()
             .id(id)
-            .w(px(200.0))
+            .w(px(width_px))
             .h(px(CONTROL_HEIGHT_PX))
             .flex_none()
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(6.0))
             .px(px(8.0))
             .rounded(px(CONTROL_RADIUS_PX))
             .bg(p.input)
@@ -349,9 +361,18 @@ impl SelectInput {
             .text_color(p.text)
             .cursor_pointer()
             .hover(|s| s.bg(p.hover))
-            .child(SharedString::from(self.label))
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(SharedString::from(self.label)),
+            )
+            .child(
+                div()
+                    .flex_none()
                     .text_color(p.text_muted)
                     .child(if self.open { "▴" } else { "▾" }),
             )
