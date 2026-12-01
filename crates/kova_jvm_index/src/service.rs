@@ -348,6 +348,8 @@ impl JvmIndexService {
                 .is_ok_and(|file| file.is_file());
 
         self.commit_or_cancel(job, spec.cancel, None, |state| {
+            // Free the previous workspace index before allocating the next one.
+            state.workspace_index = None;
             state.phase = IndexPhase::LoadingCache;
         })?;
 
@@ -397,12 +399,21 @@ impl JvmIndexService {
             spec.cancel,
         )?;
         let warm_cache = revalidated.cache_hit;
-        let snap = Arc::new(JvmIndexSnapshot::from_workspace_index_reusing(
-            &revalidated.index,
-            &self.snapshot(),
-        ));
+        let snap = {
+            let previous = self.snapshot();
+            Arc::new(JvmIndexSnapshot::from_workspace_index_reusing(
+                &revalidated.index,
+                &previous,
+            ))
+        };
         let type_count = snap.type_count();
         let member_count = snap.member_count();
+        let workspace_index = revalidated.index;
+        // Publish the new snapshot (dropping the previous Arc) before measuring RSS.
+        self.commit_or_cancel(job, spec.cancel, Some(snap), |state| {
+            state.workspace_index = Some(workspace_index);
+        })?;
+
         let elapsed = start.elapsed();
         let metrics = build_metrics(elapsed, warm_cache, type_count, member_count);
         let phase = IndexPhase::Ready {
@@ -413,8 +424,7 @@ impl JvmIndexService {
         };
         let notify_phase = phase.clone();
         let stored_metrics = metrics.clone();
-        self.commit_or_cancel(job, spec.cancel, Some(snap), |state| {
-            state.workspace_index = Some(revalidated.index);
+        self.commit_or_cancel(job, spec.cancel, None, |state| {
             state.last_metrics = Some(stored_metrics);
             state.phase = phase;
         })?;

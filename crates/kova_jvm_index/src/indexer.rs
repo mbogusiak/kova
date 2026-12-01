@@ -85,9 +85,8 @@ pub struct IndexStats {
 #[derive(Debug, Clone, Default)]
 pub struct JvmWorkspaceIndex {
     source_units_by_file: HashMap<PathBuf, Vec<ParsedClassUnit>>,
-    classpath_units: Vec<ParsedClassUnit>,
+    shadowed_classpath: HashMap<String, ParsedClassUnit>,
     merged_units: Vec<ParsedClassUnit>,
-    fqcn_index: HashMap<String, usize>,
     stats: IndexStats,
 }
 
@@ -98,34 +97,54 @@ impl JvmWorkspaceIndex {
         source_files_scanned: usize,
         archives_scanned: usize,
     ) -> Self {
+        let mut by_fqcn: HashMap<String, ParsedClassUnit> =
+            HashMap::with_capacity(classpath_units.len());
+        for unit in classpath_units {
+            by_fqcn.entry(unit.ty.fqcn.clone()).or_insert(unit);
+        }
+
         let mut index = Self {
             source_units_by_file,
-            classpath_units,
+            shadowed_classpath: HashMap::new(),
             merged_units: Vec::new(),
-            fqcn_index: HashMap::new(),
             stats: IndexStats {
                 source_files_scanned,
                 archives_scanned,
                 total_types: 0,
             },
         };
-        index.rebuild_merged();
+        index.merge_with_sources(by_fqcn);
         index
     }
 
     fn rebuild_merged(&mut self) {
-        let mut by_fqcn: HashMap<String, ParsedClassUnit> = HashMap::new();
+        let mut by_fqcn: HashMap<String, ParsedClassUnit> =
+            HashMap::with_capacity(self.merged_units.len() + self.shadowed_classpath.len());
 
-        for unit in &self.classpath_units {
-            by_fqcn
-                .entry(unit.ty.fqcn.clone())
-                .or_insert_with(|| unit.clone());
+        for unit in std::mem::take(&mut self.merged_units) {
+            if !matches!(unit.ty.origin, JvmSourceOrigin::ProjectSource { .. }) {
+                by_fqcn.entry(unit.ty.fqcn.clone()).or_insert(unit);
+            }
+        }
+        for (fqcn, unit) in self.shadowed_classpath.drain() {
+            by_fqcn.entry(fqcn).or_insert(unit);
         }
 
-        // ProjectSource always takes precedence over JarEntry/ClassFile.
+        self.merge_with_sources(by_fqcn);
+    }
+
+    fn merge_with_sources(&mut self, mut by_fqcn: HashMap<String, ParsedClassUnit>) {
+        self.shadowed_classpath.clear();
+
+        // ProjectSource always takes precedence over JarEntry/ClassFile; preserve any
+        // overwritten classpath unit so incremental edits/deletes can restore it.
         for units in self.source_units_by_file.values() {
             for unit in units {
-                by_fqcn.insert(unit.ty.fqcn.clone(), unit.clone());
+                if let Some(prev) = by_fqcn.insert(unit.ty.fqcn.clone(), unit.clone())
+                    && !matches!(prev.ty.origin, JvmSourceOrigin::ProjectSource { .. })
+                {
+                    self.shadowed_classpath.insert(prev.ty.fqcn.clone(), prev);
+                }
             }
         }
 
@@ -136,14 +155,8 @@ impl JvmWorkspaceIndex {
                 .then_with(|| origin_rank(&a.ty.origin).cmp(&origin_rank(&b.ty.origin)))
         });
 
-        let mut fqcn_index = HashMap::with_capacity(merged.len());
-        for (idx, unit) in merged.iter().enumerate() {
-            fqcn_index.insert(unit.ty.fqcn.clone(), idx);
-        }
-
         self.stats.total_types = merged.len();
         self.merged_units = merged;
-        self.fqcn_index = fqcn_index;
     }
 
     /// Returns all indexed types in deterministic FQCN order.
@@ -161,9 +174,10 @@ impl JvmWorkspaceIndex {
     /// Looks up an indexed type by its fully qualified class name.
     #[must_use]
     pub fn find_by_fqcn(&self, fqcn: &str) -> Option<&ParsedClassUnit> {
-        self.fqcn_index
-            .get(fqcn)
-            .and_then(|&idx| self.merged_units.get(idx))
+        self.merged_units
+            .binary_search_by(|u| u.ty.fqcn.as_str().cmp(fqcn))
+            .ok()
+            .and_then(|idx| self.merged_units.get(idx))
     }
 
     /// Incrementally re-parses a single project source file and updates the index.
@@ -316,5 +330,126 @@ impl WorkspaceIndexer {
             source_files_scanned,
             archives_scanned,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{JvmModifiers, JvmSymbolKind, JvmTypeEntry, split_package_and_simple};
+
+    fn make_unit(fqcn: &str, origin: JvmSourceOrigin) -> ParsedClassUnit {
+        let (package_name, simple_name) = split_package_and_simple(fqcn);
+        ParsedClassUnit {
+            ty: JvmTypeEntry {
+                fqcn: fqcn.to_owned(),
+                binary_name: fqcn.to_owned(),
+                simple_name,
+                package_name,
+                kind: JvmSymbolKind::Class,
+                modifiers: JvmModifiers::default(),
+                super_fqcn: None,
+                interfaces: Vec::new(),
+                origin,
+            },
+            members: Vec::new(),
+        }
+    }
+
+    fn jar_origin(entry: &str) -> JvmSourceOrigin {
+        JvmSourceOrigin::JarEntry {
+            jar_path: PathBuf::from("libs/dep.jar"),
+            entry_name: entry.to_owned(),
+        }
+    }
+
+    fn src_origin(rel: &str) -> JvmSourceOrigin {
+        JvmSourceOrigin::ProjectSource {
+            rel_path: PathBuf::from(rel),
+            line: 0,
+            column: 0,
+        }
+    }
+
+    #[test]
+    fn binary_search_lookup_and_shadow_restoration() {
+        let mut sources = HashMap::new();
+        sources.insert(
+            PathBuf::from("src/a/Alpha.java"),
+            vec![make_unit("a.Alpha", src_origin("src/a/Alpha.java"))],
+        );
+        sources.insert(
+            PathBuf::from("src/a/Dup.java"),
+            vec![make_unit("a.Alpha", src_origin("src/a/Dup.java"))],
+        );
+
+        let classpath = vec![
+            make_unit("a.Alpha", jar_origin("a/Alpha.class")),
+            make_unit("b.Beta", jar_origin("b/Beta.class")),
+            make_unit("a.Alpha", jar_origin("a/AlphaDuplicate.class")),
+        ];
+
+        let mut index = JvmWorkspaceIndex::from_parts(sources, classpath, 2, 1);
+        assert_eq!(index.stats().total_types, 2);
+        assert!(index.find_by_fqcn("0.Before").is_none());
+        assert!(index.find_by_fqcn("z.After").is_none());
+        assert!(index.find_by_fqcn("b.Beta").is_some());
+
+        let Some(alpha) = index.find_by_fqcn("a.Alpha") else {
+            panic!("a.Alpha must exist");
+        };
+        assert!(matches!(
+            alpha.ty.origin,
+            JvmSourceOrigin::ProjectSource { .. }
+        ));
+
+        // Removing one colliding source keeps the remaining ProjectSource and shadowed JAR.
+        index.remove_source_file(Path::new("src/a/Dup.java"));
+        let Some(still_src) = index.find_by_fqcn("a.Alpha") else {
+            panic!("a.Alpha must remain");
+        };
+        assert!(matches!(
+            still_src.ty.origin,
+            JvmSourceOrigin::ProjectSource { .. }
+        ));
+
+        // Reindexing the remaining file to another class restores the shadowed JAR class.
+        assert!(
+            index
+                .reindex_source_file(
+                    Path::new("src/a/Alpha.java"),
+                    "package a;\npublic class Gamma {}\n",
+                    &SourceScanOptions::default(),
+                )
+                .is_ok()
+        );
+        assert!(index.find_by_fqcn("a.Gamma").is_some());
+        let Some(restored) = index.find_by_fqcn("a.Alpha") else {
+            panic!("a.Alpha JAR entry must be restored");
+        };
+        assert!(matches!(
+            restored.ty.origin,
+            JvmSourceOrigin::JarEntry { .. }
+        ));
+
+        // Re-shadowing a.Alpha and then removing the file restores a.Alpha again.
+        assert!(
+            index
+                .reindex_source_file(
+                    Path::new("src/a/Alpha.java"),
+                    "package a;\npublic class Alpha {}\n",
+                    &SourceScanOptions::default(),
+                )
+                .is_ok()
+        );
+        assert!(index.find_by_fqcn("a.Gamma").is_none());
+        index.remove_source_file(Path::new("src/a/Alpha.java"));
+        let Some(restored_again) = index.find_by_fqcn("a.Alpha") else {
+            panic!("a.Alpha JAR entry must be restored after remove");
+        };
+        assert!(matches!(
+            restored_again.ty.origin,
+            JvmSourceOrigin::JarEntry { .. }
+        ));
     }
 }
