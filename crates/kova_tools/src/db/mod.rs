@@ -1,0 +1,432 @@
+//! Headless database connection engine, pooling, secret storage, SSH tunneling,
+//! schema introspection, and DDL generation (`KOVA-066`).
+//!
+//! Serves as the backend engine for Epic E12 (`KOVA-067` Database Explorer,
+//! `KOVA-068` Query Console, and `KOVA-069` Data Grid & Export).
+
+pub mod ddl;
+pub mod error;
+pub mod introspect;
+pub mod model;
+pub mod pool;
+pub mod secrets;
+pub mod ssh;
+
+mod driver;
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub use ddl::{generate_ddl, generate_ddl_from_catalog};
+pub use error::DbError;
+pub use kova_config::{
+    ConnectionProfile, DatabaseDialect, DatabasesDocument, EnvironmentTag, KovaPaths,
+    PasswordStorage, PoolConfig, SshAuthMethod, SshTunnelConfig, SslConfig, SslMode,
+};
+pub use model::{
+    CellValue, ColumnInfo, ConnectionTestSuccess, DbObjectKind, ForeignKeyInfo, ForeignKeyRef,
+    FunctionInfo, FunctionKind, IndexInfo, IntrospectionScope, ParameterizedStatement,
+    QueryCancelHandle, QueryResultSet, ResultColumn, SchemaCatalog, SchemaInfo, SequenceInfo,
+    TableInfo, TransactionMode, ViewInfo,
+};
+pub use pool::{DatabaseSession, PoolManager, PooledConnection, test_connection};
+#[cfg(target_os = "linux")]
+pub use secrets::LinuxSecretServiceStore;
+#[cfg(target_os = "macos")]
+pub use secrets::MacOsKeychainStore;
+pub use secrets::{
+    ConnectionSecrets, InMemorySecretStore, KEYCHAIN_SERVICE_NAME, SecretFuture, SecretKind,
+    SecretStore, default_secret_store, delete_profile_secrets, load_profile_secrets,
+    resolve_profile_secrets, save_profile_secrets,
+};
+pub use ssh::SshTunnelGuard;
+use tokio::sync::RwLock;
+
+/// High-level facade coordinating persistent `databases.toml` profiles, OS/session
+/// secret storage, connection pools, pinned query console sessions, introspection,
+/// and DDL generation.
+pub struct DatabaseEngine {
+    databases_path: Option<PathBuf>,
+    document: RwLock<DatabasesDocument>,
+    keychain_store: Arc<dyn SecretStore>,
+    session_store: Arc<InMemorySecretStore>,
+    pool: Arc<PoolManager>,
+}
+
+impl fmt::Debug for DatabaseEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatabaseEngine")
+            .field("databases_path", &self.databases_path)
+            .field("pool", &self.pool)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DatabaseEngine {
+    /// Initializes [`DatabaseEngine`] from [`KovaPaths::databases_file`] and the
+    /// platform-default OS keychain store.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`DbError`] if an existing `databases.toml` is unreadable or invalid.
+    pub fn from_paths(paths: &KovaPaths) -> Result<Self, DbError> {
+        Self::new(paths.databases_file())
+    }
+
+    /// Initializes [`DatabaseEngine`] backed by `databases_path` and the platform
+    /// OS keychain store.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`DbError`] if an existing `databases.toml` is unreadable or invalid.
+    pub fn new(databases_path: PathBuf) -> Result<Self, DbError> {
+        Self::with_secret_store(databases_path, default_secret_store())
+    }
+
+    /// Initializes [`DatabaseEngine`] with an injected [`SecretStore`] (for example
+    /// [`InMemorySecretStore`] in headless tests).
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`DbError`] if an existing `databases.toml` is unreadable or invalid.
+    pub fn with_secret_store(
+        databases_path: PathBuf,
+        keychain_store: Arc<dyn SecretStore>,
+    ) -> Result<Self, DbError> {
+        let doc = DatabasesDocument::load_or_default(&databases_path)?;
+        Ok(Self {
+            databases_path: Some(databases_path),
+            document: RwLock::new(doc),
+            keychain_store,
+            session_store: Arc::new(InMemorySecretStore::new()),
+            pool: Arc::new(PoolManager::new()),
+        })
+    }
+
+    /// Creates an ephemeral in-memory [`DatabaseEngine`] with no disk persistence
+    /// and an [`InMemorySecretStore`].
+    ///
+    /// # Panics
+    ///
+    /// Never panics unless the built-in empty TOML template fails to parse.
+    #[must_use]
+    pub fn in_memory() -> Self {
+        let doc = DatabasesDocument::default_template()
+            .unwrap_or_else(|_| unreachable_template_fallback());
+        Self {
+            databases_path: None,
+            document: RwLock::new(doc),
+            keychain_store: Arc::new(InMemorySecretStore::new()),
+            session_store: Arc::new(InMemorySecretStore::new()),
+            pool: Arc::new(PoolManager::new()),
+        }
+    }
+
+    /// Returns a snapshot of all configured connection profiles.
+    pub async fn profiles(&self) -> Vec<ConnectionProfile> {
+        self.document.read().await.profiles().to_vec()
+    }
+
+    /// Looks up a configured profile by `profile_id`.
+    pub async fn profile(&self, profile_id: &str) -> Option<ConnectionProfile> {
+        self.document.read().await.profile(profile_id).cloned()
+    }
+
+    /// Inserts or updates `profile`, persists `databases.toml` (when file-backed),
+    /// routes optional `secrets` according to `profile.password_storage`, and
+    /// invalidates any cached pool for `profile.id`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`DbError`] on validation, disk persistence, or secret store errors.
+    pub async fn upsert_profile(
+        &self,
+        profile: &ConnectionProfile,
+        secrets: Option<&ConnectionSecrets>,
+    ) -> Result<(), DbError> {
+        profile.validate()?;
+        {
+            let mut doc = self.document.write().await;
+            doc.upsert_profile(profile)?;
+            if let Some(path) = self.databases_path.as_deref() {
+                doc.save_to_file(path)?;
+            }
+        }
+
+        if let Some(sec) = secrets {
+            match profile.password_storage {
+                PasswordStorage::Keychain => {
+                    save_profile_secrets(self.keychain_store.as_ref(), &profile.id, sec).await?;
+                    delete_profile_secrets(self.session_store.as_ref(), &profile.id).await?;
+                }
+                PasswordStorage::SessionOnly => {
+                    save_profile_secrets(self.session_store.as_ref(), &profile.id, sec).await?;
+                    drop(delete_profile_secrets(self.keychain_store.as_ref(), &profile.id).await);
+                }
+                PasswordStorage::Prompt => {
+                    delete_profile_secrets(self.session_store.as_ref(), &profile.id).await?;
+                    drop(delete_profile_secrets(self.keychain_store.as_ref(), &profile.id).await);
+                }
+            }
+        }
+
+        self.pool.invalidate_profile(&profile.id).await;
+        Ok(())
+    }
+
+    /// Removes a connection profile by `profile_id`, invalidates its pool, and clears
+    /// stored secrets. Returns `true` if the profile existed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`DbError`] on disk persistence or secret store errors.
+    pub async fn remove_profile(&self, profile_id: &str) -> Result<bool, DbError> {
+        self.pool.invalidate_profile(profile_id).await;
+
+        let removed = {
+            let mut doc = self.document.write().await;
+            let changed = doc.remove_profile(profile_id)?;
+            if changed && let Some(path) = self.databases_path.as_deref() {
+                doc.save_to_file(path)?;
+            }
+            changed
+        };
+
+        delete_profile_secrets(self.session_store.as_ref(), profile_id).await?;
+        drop(delete_profile_secrets(self.keychain_store.as_ref(), profile_id).await);
+        Ok(removed)
+    }
+
+    /// Tests connectivity to `profile` using an ephemeral connection without
+    /// modifying the connection pool.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`DbError`] on validation, secret resolution, tunnel, or connection errors.
+    pub async fn test_connection_for_profile(
+        &self,
+        profile: &ConnectionProfile,
+        secrets_override: Option<&ConnectionSecrets>,
+        cancel: &QueryCancelHandle,
+    ) -> Result<ConnectionTestSuccess, DbError> {
+        let secrets = resolve_profile_secrets(
+            profile,
+            secrets_override,
+            self.session_store.as_ref(),
+            self.keychain_store.as_ref(),
+        )
+        .await?;
+        test_connection(profile, &secrets, cancel).await
+    }
+
+    /// Executes a SQL statement or script against `profile_id` using a pooled connection.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`DbError`] if the profile is missing, connection fails, or SQL fails.
+    pub async fn execute(
+        &self,
+        profile_id: &str,
+        sql: &str,
+        max_rows: usize,
+        schema: Option<&str>,
+        secrets_override: Option<&ConnectionSecrets>,
+        cancel: &QueryCancelHandle,
+    ) -> Result<QueryResultSet, DbError> {
+        let (profile, secrets) = self
+            .load_profile_and_secrets(profile_id, secrets_override)
+            .await?;
+        let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
+        lease.conn()?.execute(sql, max_rows, schema, cancel).await
+    }
+
+    /// Executes a parameterized SQL statement against `profile_id` using a pooled connection.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`DbError`] if the profile is missing, connection fails, or SQL fails.
+    pub async fn execute_params(
+        &self,
+        profile_id: &str,
+        stmt: &ParameterizedStatement,
+        max_rows: usize,
+        schema: Option<&str>,
+        secrets_override: Option<&ConnectionSecrets>,
+        cancel: &QueryCancelHandle,
+    ) -> Result<QueryResultSet, DbError> {
+        let (profile, secrets) = self
+            .load_profile_and_secrets(profile_id, secrets_override)
+            .await?;
+        let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
+        lease
+            .conn()?
+            .execute_params(&stmt.sql, &stmt.params, max_rows, schema, cancel)
+            .await
+    }
+
+    /// Opens a pinned [`DatabaseSession`] for an interactive query console tab (`KOVA-068`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`DbError`] if the profile is missing or acquiring a connection fails.
+    pub async fn open_session(
+        &self,
+        profile_id: &str,
+        tx_mode: TransactionMode,
+        active_schema: Option<String>,
+        secrets_override: Option<&ConnectionSecrets>,
+        cancel: &QueryCancelHandle,
+    ) -> Result<DatabaseSession, DbError> {
+        let (profile, secrets) = self
+            .load_profile_and_secrets(profile_id, secrets_override)
+            .await?;
+        let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
+        Ok(DatabaseSession::new(
+            lease,
+            profile.read_only,
+            tx_mode,
+            active_schema,
+        ))
+    }
+
+    /// Lists visible schemas / databases for `profile_id`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`DbError`] if the profile is missing or introspection fails.
+    pub async fn list_schemas(
+        &self,
+        profile_id: &str,
+        secrets_override: Option<&ConnectionSecrets>,
+        cancel: &QueryCancelHandle,
+    ) -> Result<Vec<String>, DbError> {
+        let (profile, secrets) = self
+            .load_profile_and_secrets(profile_id, secrets_override)
+            .await?;
+        let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
+        introspect::list_schemas(lease.conn()?, cancel).await
+    }
+
+    /// Introspects a single schema of `profile_id`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`DbError`] if the profile is missing or introspection fails.
+    pub async fn introspect_schema(
+        &self,
+        profile_id: &str,
+        schema: &str,
+        secrets_override: Option<&ConnectionSecrets>,
+        cancel: &QueryCancelHandle,
+    ) -> Result<SchemaInfo, DbError> {
+        let (profile, secrets) = self
+            .load_profile_and_secrets(profile_id, secrets_override)
+            .await?;
+        let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
+        introspect::introspect_schema(lease.conn()?, schema, cancel).await
+    }
+
+    /// Introspects columns, primary key, and foreign keys of a single table.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`DbError`] if the profile is missing or introspection fails.
+    pub async fn introspect_table_columns(
+        &self,
+        profile_id: &str,
+        schema: &str,
+        table: &str,
+        secrets_override: Option<&ConnectionSecrets>,
+        cancel: &QueryCancelHandle,
+    ) -> Result<(Vec<ColumnInfo>, Vec<String>, Vec<ForeignKeyInfo>), DbError> {
+        let (profile, secrets) = self
+            .load_profile_and_secrets(profile_id, secrets_override)
+            .await?;
+        let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
+        introspect::introspect_table_columns(lease.conn()?, schema, table, cancel).await
+    }
+
+    /// Introspects the entire schema catalog of `profile_id`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`DbError`] if the profile is missing or introspection fails.
+    pub async fn introspect_catalog(
+        &self,
+        profile_id: &str,
+        secrets_override: Option<&ConnectionSecrets>,
+        cancel: &QueryCancelHandle,
+    ) -> Result<SchemaCatalog, DbError> {
+        let (profile, secrets) = self
+            .load_profile_and_secrets(profile_id, secrets_override)
+            .await?;
+        let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
+        introspect::introspect_catalog(lease.conn()?, cancel).await
+    }
+
+    /// Introspects `schema` and generates dialect-appropriate DDL for `object_name`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`DbError`] if the profile, schema, or object is missing, or introspection fails.
+    pub async fn generate_object_ddl(
+        &self,
+        profile_id: &str,
+        schema: &str,
+        kind: DbObjectKind,
+        object_name: &str,
+        secrets_override: Option<&ConnectionSecrets>,
+        cancel: &QueryCancelHandle,
+    ) -> Result<String, DbError> {
+        let (profile, secrets) = self
+            .load_profile_and_secrets(profile_id, secrets_override)
+            .await?;
+        let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
+        let schema_info = introspect::introspect_schema(lease.conn()?, schema, cancel).await?;
+        generate_ddl(profile.dialect, &schema_info, kind, object_name)
+    }
+
+    /// Evicts idle or unhealthy connections across all pools.
+    pub async fn evict_idle(&self) {
+        self.pool.evict_idle().await;
+    }
+
+    /// Invalidates any active pool and SSH tunnel for `profile_id`.
+    pub async fn invalidate_profile(&self, profile_id: &str) {
+        self.pool.invalidate_profile(profile_id).await;
+    }
+
+    /// Shuts down all connection pools and SSH tunnels.
+    pub async fn shutdown(&self) {
+        self.pool.shutdown().await;
+    }
+
+    /// Returns a reference to the underlying [`PoolManager`].
+    #[must_use]
+    pub fn pool_manager(&self) -> &PoolManager {
+        &self.pool
+    }
+
+    async fn load_profile_and_secrets(
+        &self,
+        profile_id: &str,
+        secrets_override: Option<&ConnectionSecrets>,
+    ) -> Result<(ConnectionProfile, ConnectionSecrets), DbError> {
+        let profile = self.profile(profile_id).await.ok_or_else(|| {
+            DbError::Validation(format!("unknown database profile `{profile_id}`"))
+        })?;
+        let secrets = resolve_profile_secrets(
+            &profile,
+            secrets_override,
+            self.session_store.as_ref(),
+            self.keychain_store.as_ref(),
+        )
+        .await?;
+        Ok((profile, secrets))
+    }
+}
+
+fn unreachable_template_fallback() -> DatabasesDocument {
+    unreachable!("built-in empty databases.toml template must always be valid")
+}

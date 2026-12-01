@@ -324,6 +324,14 @@ fn remove_key_from_doc(
 }
 
 pub(crate) fn save_atomic(path: &Path, contents: &str) -> Result<(), ConfigError> {
+    save_atomic_with_mode(path, contents, None)
+}
+
+pub(crate) fn save_atomic_with_mode(
+    path: &Path,
+    contents: &str,
+    unix_mode: Option<u32>,
+) -> Result<(), ConfigError> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -340,6 +348,18 @@ pub(crate) fn save_atomic(path: &Path, contents: &str) -> Result<(), ConfigError
         path: path.to_string_lossy().into_owned(),
         message: err.to_string(),
     })?;
+    #[cfg(unix)]
+    if let Some(mode) = unix_mode {
+        use std::os::unix::fs::PermissionsExt as _;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|err| ConfigError::Io {
+                path: path.to_string_lossy().into_owned(),
+                message: err.to_string(),
+            })?;
+    }
+    #[cfg(not(unix))]
+    let _ = unix_mode;
     tmp.write_all(contents.as_bytes())
         .map_err(|err| ConfigError::Io {
             path: path.to_string_lossy().into_owned(),

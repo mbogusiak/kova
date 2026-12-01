@@ -4,6 +4,7 @@
 //! This crate belongs to the **Headless Core**: it must compile and pass its
 //! tests without any windowing or GPU dependency (enforced by KOVA-003).
 
+pub mod databases;
 pub mod document;
 pub mod model;
 pub mod paths;
@@ -11,6 +12,10 @@ pub mod project;
 pub mod run_config;
 pub mod watcher;
 
+pub use databases::{
+    ConnectionProfile, DatabaseDialect, DatabasesDocument, EnvironmentTag, PasswordStorage,
+    PoolConfig, SshAuthMethod, SshTunnelConfig, SslConfig, SslMode,
+};
 pub use document::SettingsDocument;
 pub use model::{
     ConfigError, EditorSettings, JvmSettings, KeymapPreset, KovaSettings, SettingUpdate,

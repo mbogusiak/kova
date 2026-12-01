@@ -159,6 +159,12 @@ impl KovaPaths {
         self.config.join("keymap.toml")
     }
 
+    /// Returns `~/.config/kova/databases.toml`.
+    #[must_use]
+    pub fn databases_file(&self) -> PathBuf {
+        self.config.join("databases.toml")
+    }
+
     /// Returns `~/.config/kova/themes`.
     #[must_use]
     pub fn themes_dir(&self) -> PathBuf {
@@ -431,6 +437,10 @@ mod tests {
         assert_eq!(
             paths.keymap_file(),
             PathBuf::from("/Users/tester/.config/kova/keymap.toml")
+        );
+        assert_eq!(
+            paths.databases_file(),
+            PathBuf::from("/Users/tester/.config/kova/databases.toml")
         );
         assert_eq!(
             paths.themes_dir(),
