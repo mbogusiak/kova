@@ -51,6 +51,7 @@ pub fn render_tool_icon(tool: DockToolId, color: Hsla) -> AnyElement {
         DockToolId::Terminal => paint_terminal_icon(ox, oy, window, color),
         DockToolId::Structure => paint_structure_tree_icon(ox, oy, window, color),
         DockToolId::Database => paint_database_cylinder_icon(ox, oy, window, color),
+        DockToolId::DatabaseResults => paint_database_results_icon(ox, oy, window, color),
     })
 }
 
@@ -216,6 +217,34 @@ fn paint_structure_tree_icon(ox: f32, oy: f32, window: &mut Window, color: Hsla)
             &[(4.4, 6.4), (4.4, 12.2)],
             &[(4.4, 7.8), (8.2, 7.8)],
             &[(4.4, 12.2), (8.2, 12.2)],
+        ],
+        ox,
+        oy,
+    );
+}
+
+fn paint_database_results_icon(ox: f32, oy: f32, window: &mut Window, color: Hsla) {
+    // Outer 3x3 table frame (`(2.4, 3.0, 11.2, 10.0)`, `rx = 1.8`).
+    paint_outlined_rounded_rect(window, (ox, oy), (2.4, 3.0, 11.2, 10.0), 1.8, 1.35, color);
+    // Emphasized header band and 3x3 inner grid lines.
+    paint_rounded_rect(
+        window,
+        (ox, oy),
+        (2.8, 3.4, 10.4, 2.4),
+        0.8,
+        color.opacity(0.28),
+    );
+    stroke_segments(
+        window,
+        1.25,
+        color,
+        &[
+            // Header bottom line + middle row divider.
+            &[(2.5, 6.1), (13.5, 6.1)],
+            &[(2.5, 9.5), (13.5, 9.5)],
+            // Two vertical column dividers across data & header rows.
+            &[(6.1, 3.2), (6.1, 12.8)],
+            &[(9.9, 3.2), (9.9, 12.8)],
         ],
         ox,
         oy,

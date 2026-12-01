@@ -411,6 +411,11 @@ action = "tool_window.database"
 
 [[bindings]]
 context = "Workspace"
+key = "cmd+3"
+action = "tool_window.database_results"
+
+[[bindings]]
+context = "Workspace"
 key = "cmd+4"
 action = "tool_window.run"
 

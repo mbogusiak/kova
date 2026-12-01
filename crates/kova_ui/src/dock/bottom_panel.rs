@@ -22,16 +22,19 @@ pub enum BottomTab {
     Tests,
     /// JVM Debugger (`Alt+5`, `KOVA-041`), sharing the dock layout with the Test Runner.
     Debug,
+    /// SQL `Database Results` data grid (`Alt+3`, `KOVA-069`).
+    DatabaseResults,
 }
 
 impl BottomTab {
     /// All bottom panel tabs in display order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Problems,
         Self::Run,
         Self::Tests,
         Self::Debug,
         Self::Terminal,
+        Self::DatabaseResults,
     ];
 
     /// Returns the display title of this bottom panel tab.
@@ -43,6 +46,7 @@ impl BottomTab {
             Self::Terminal => "Terminal",
             Self::Tests => "Tests",
             Self::Debug => "Debug",
+            Self::DatabaseResults => "Database Results",
         }
     }
 
@@ -55,6 +59,7 @@ impl BottomTab {
             Self::Terminal => DockToolId::Terminal,
             Self::Tests => DockToolId::Tests,
             Self::Debug => DockToolId::Debug,
+            Self::DatabaseResults => DockToolId::DatabaseResults,
         }
     }
 
@@ -67,6 +72,7 @@ impl BottomTab {
             DockToolId::Terminal => Some(Self::Terminal),
             DockToolId::Tests => Some(Self::Tests),
             DockToolId::Debug => Some(Self::Debug),
+            DockToolId::DatabaseResults => Some(Self::DatabaseResults),
             DockToolId::Project
             | DockToolId::Commit
             | DockToolId::Structure

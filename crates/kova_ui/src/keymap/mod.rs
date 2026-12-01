@@ -332,6 +332,7 @@ impl ShellAction {
             ids::TOOL_WINDOW_PROBLEMS => Self::ToggleTool(DockToolId::Problems),
             ids::TOOL_WINDOW_GIT => Self::ToggleTool(DockToolId::Commit),
             ids::TOOL_WINDOW_TERMINAL => Self::ToggleTool(DockToolId::Terminal),
+            ids::TOOL_WINDOW_DATABASE_RESULTS => Self::ToggleTool(DockToolId::DatabaseResults),
             ids::TOOL_WINDOW_DEBUG => Self::ToggleTool(DockToolId::Debug),
             ids::TOOL_WINDOW_HIDE_ALL => Self::ToggleFocusMode(FocusModeVariant::HideDocks),
             ids::VIEW_TOGGLE_FOCUS_MODE => Self::ToggleFocusMode(FocusModeVariant::Zen),

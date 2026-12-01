@@ -199,6 +199,8 @@ pub mod ids {
     pub const TOOL_WINDOW_GIT: &str = "tool_window.git";
     /// Toggle or focus the *Terminal* tool window.
     pub const TOOL_WINDOW_TERMINAL: &str = "tool_window.terminal";
+    /// Toggle or focus the *Database Results* tool window.
+    pub const TOOL_WINDOW_DATABASE_RESULTS: &str = "tool_window.database_results";
     /// Hide all tool window docks.
     pub const TOOL_WINDOW_HIDE_ALL: &str = "tool_window.hide_all";
     /// Toggle Omarchy distraction-free Focus/Tiling mode.
@@ -910,6 +912,13 @@ const BUILTIN_SPECS: &[BuiltinActionSpec] = &[
         "Terminal",
         ActionCategory::ToolWindow,
         "Toggle or focus the integrated PTY Terminal tool window",
+        WhenScope::Workspace,
+    ),
+    spec(
+        ids::TOOL_WINDOW_DATABASE_RESULTS,
+        "Database Results",
+        ActionCategory::ToolWindow,
+        "Toggle or focus the Database Results SQL data grid tool window",
         WhenScope::Workspace,
     ),
     spec(

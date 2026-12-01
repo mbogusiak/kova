@@ -21,6 +21,7 @@ use kova_syntax::{
 
 use super::{NewEntryKind, Palette, WorkspaceShell, line_comment_prefix};
 use crate::database::explorer::{DB_JUMP_TO_DATA_LIMIT, DbNodeKey};
+use crate::database::export::ExportFormat;
 use crate::database::{ConnectionStatus, DataSourceId, DatabaseCommand, DbObjectKind};
 use crate::dock::project_tree::{
     fallback_fqcn_for_test_file, is_test_file_path, test_package_for_dir,
@@ -131,6 +132,59 @@ pub(super) enum ContextMenuAction {
     DbDuplicateSource(DataSourceId),
     /// Remove a configured data source (`KOVA-067`).
     DbRemoveSource(DataSourceId),
+    /// Open the Value Inspector drawer for `(vis_row, col_idx)` (`KOVA-069`).
+    DbGridInspect {
+        /// Visual row index.
+        vis_row: usize,
+        /// Column index.
+        col_idx: usize,
+    },
+    /// Start inline cell editing at `(vis_row, col_idx)`.
+    DbGridEditCell {
+        /// Visual row index.
+        vis_row: usize,
+        /// Column index.
+        col_idx: usize,
+    },
+    /// Set cell `(vis_row, col_idx)` to SQL `NULL`.
+    DbGridSetNull {
+        /// Visual row index.
+        vis_row: usize,
+        /// Column index.
+        col_idx: usize,
+    },
+    /// Revert uncommitted edit on cell `(vis_row, col_idx)`.
+    DbGridRevertCell {
+        /// Visual row index.
+        vis_row: usize,
+        /// Column index.
+        col_idx: usize,
+    },
+    /// Copy single cell value `(vis_row, col_idx)` to clipboard.
+    DbGridCopyCell {
+        /// Visual row index.
+        vis_row: usize,
+        /// Column index.
+        col_idx: usize,
+    },
+    /// Copy selected/clicked rows in TSV, CSV, JSON, SQL INSERT, or Markdown.
+    DbGridCopyFormat {
+        /// Export format (`None` means TSV).
+        format: Option<ExportFormat>,
+    },
+    /// Copy column name `col_name` to clipboard.
+    DbGridCopyColumnName(String),
+    /// Set local filter to `col:value` for the clicked cell.
+    DbGridFilterByValue {
+        /// Column name.
+        column_name: String,
+        /// Cell compact display text.
+        value_text: String,
+    },
+    /// Append a new `INSERT` draft row.
+    DbGridAddRow,
+    /// Mark selected rows for deletion (or remove inserted draft rows).
+    DbGridDeleteRows,
 }
 
 /// Single entry inside a [`ContextMenuModel`].
@@ -720,6 +774,195 @@ pub(super) fn build_database_context_menu(
     items
 }
 
+/// Input parameters for building a SQL `Database Results` data grid right-click menu (`KOVA-069`).
+#[derive(Debug, Clone)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent enabled-state flags captured once when the grid context menu opens"
+)]
+pub(super) struct GridContextMenuInput {
+    /// Clicked visual row index.
+    pub(super) vis_row: usize,
+    /// Clicked column index.
+    pub(super) col_idx: usize,
+    /// Name of the clicked column.
+    pub(super) column_name: String,
+    /// Compact text value of the clicked cell (used for `Filter by Value`).
+    pub(super) cell_display: String,
+    /// Whether the result set is editable.
+    pub(super) editable: bool,
+    /// Whether the clicked column allows `NULL`.
+    pub(super) nullable: bool,
+    /// Whether the clicked cell is a binary `BLOB`.
+    pub(super) is_blob: bool,
+    /// Whether the clicked cell currently has an uncommitted edit.
+    pub(super) is_dirty: bool,
+    /// Whether the platform uses macOS shortcut glyphs (`⌘`, `⌫`).
+    pub(super) macos: bool,
+}
+
+/// Builds the deterministic item list for a SQL data grid cell right-click menu (`FR-6`).
+#[must_use]
+#[allow(
+    clippy::too_many_lines,
+    reason = "flat declarative menu layout matching FR-6 items 1..14"
+)]
+pub(super) fn build_grid_context_menu(input: GridContextMenuInput) -> Vec<ContextMenuItem> {
+    let (sc_copy, sc_null) = if input.macos {
+        ("⌘C", "⌘⌫")
+    } else {
+        ("Ctrl+C", "Del")
+    };
+    let mut items = vec![
+        ContextMenuItem::Action {
+            id: "db-grid-inspect",
+            icon: ContextMenuIcon::None,
+            label: "Inspect Value".to_owned(),
+            shortcut: Some("Space"),
+            enabled: true,
+            action: ContextMenuAction::DbGridInspect {
+                vis_row: input.vis_row,
+                col_idx: input.col_idx,
+            },
+        },
+        ContextMenuItem::Action {
+            id: "db-grid-edit",
+            icon: ContextMenuIcon::None,
+            label: "Edit Cell".to_owned(),
+            shortcut: Some("F2"),
+            enabled: input.editable && !input.is_blob,
+            action: ContextMenuAction::DbGridEditCell {
+                vis_row: input.vis_row,
+                col_idx: input.col_idx,
+            },
+        },
+        ContextMenuItem::Action {
+            id: "db-grid-set-null",
+            icon: ContextMenuIcon::None,
+            label: "Set NULL".to_owned(),
+            shortcut: Some(sc_null),
+            enabled: input.editable && input.nullable,
+            action: ContextMenuAction::DbGridSetNull {
+                vis_row: input.vis_row,
+                col_idx: input.col_idx,
+            },
+        },
+        ContextMenuItem::Separator,
+        ContextMenuItem::Action {
+            id: "db-grid-copy-cell",
+            icon: ContextMenuIcon::None,
+            label: "Copy Cell".to_owned(),
+            shortcut: Some(sc_copy),
+            enabled: true,
+            action: ContextMenuAction::DbGridCopyCell {
+                vis_row: input.vis_row,
+                col_idx: input.col_idx,
+            },
+        },
+        ContextMenuItem::Action {
+            id: "db-grid-copy-tsv",
+            icon: ContextMenuIcon::None,
+            label: "Copy Row(s) as TSV".to_owned(),
+            shortcut: None,
+            enabled: true,
+            action: ContextMenuAction::DbGridCopyFormat { format: None },
+        },
+        ContextMenuItem::Action {
+            id: "db-grid-copy-csv",
+            icon: ContextMenuIcon::None,
+            label: "Copy Row(s) as CSV".to_owned(),
+            shortcut: None,
+            enabled: true,
+            action: ContextMenuAction::DbGridCopyFormat {
+                format: Some(ExportFormat::Csv),
+            },
+        },
+        ContextMenuItem::Action {
+            id: "db-grid-copy-json",
+            icon: ContextMenuIcon::None,
+            label: "Copy Row(s) as JSON".to_owned(),
+            shortcut: None,
+            enabled: true,
+            action: ContextMenuAction::DbGridCopyFormat {
+                format: Some(ExportFormat::Json),
+            },
+        },
+        ContextMenuItem::Action {
+            id: "db-grid-copy-sql",
+            icon: ContextMenuIcon::None,
+            label: "Copy Row(s) as SQL INSERT".to_owned(),
+            shortcut: None,
+            enabled: true,
+            action: ContextMenuAction::DbGridCopyFormat {
+                format: Some(ExportFormat::SqlInsert),
+            },
+        },
+        ContextMenuItem::Action {
+            id: "db-grid-copy-md",
+            icon: ContextMenuIcon::None,
+            label: "Copy Row(s) as Markdown".to_owned(),
+            shortcut: None,
+            enabled: true,
+            action: ContextMenuAction::DbGridCopyFormat {
+                format: Some(ExportFormat::Markdown),
+            },
+        },
+        ContextMenuItem::Action {
+            id: "db-grid-copy-col",
+            icon: ContextMenuIcon::None,
+            label: format!(
+                "Copy Column Name ({})",
+                truncate_menu_label(&input.column_name, 20)
+            ),
+            shortcut: None,
+            enabled: true,
+            action: ContextMenuAction::DbGridCopyColumnName(input.column_name.clone()),
+        },
+        ContextMenuItem::Separator,
+        ContextMenuItem::Action {
+            id: "db-grid-filter-val",
+            icon: ContextMenuIcon::None,
+            label: "Filter by Value".to_owned(),
+            shortcut: None,
+            enabled: true,
+            action: ContextMenuAction::DbGridFilterByValue {
+                column_name: input.column_name,
+                value_text: input.cell_display,
+            },
+        },
+        ContextMenuItem::Action {
+            id: "db-grid-add-row",
+            icon: ContextMenuIcon::None,
+            label: "Add Row".to_owned(),
+            shortcut: None,
+            enabled: input.editable,
+            action: ContextMenuAction::DbGridAddRow,
+        },
+        ContextMenuItem::Action {
+            id: "db-grid-del-rows",
+            icon: ContextMenuIcon::None,
+            label: "Delete Selected Row(s)".to_owned(),
+            shortcut: None,
+            enabled: input.editable,
+            action: ContextMenuAction::DbGridDeleteRows,
+        },
+    ];
+    if input.is_dirty {
+        items.push(ContextMenuItem::Action {
+            id: "db-grid-revert-cell",
+            icon: ContextMenuIcon::None,
+            label: "Revert Cell Change".to_owned(),
+            shortcut: None,
+            enabled: true,
+            action: ContextMenuAction::DbGridRevertCell {
+                vis_row: input.vis_row,
+                col_idx: input.col_idx,
+            },
+        });
+    }
+    items
+}
+
 /// Outcome of feeding a keystroke into [`ContextMenuModel::handle_key`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ContextMenuKeyOutcome {
@@ -988,6 +1231,52 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    /// Opens the SQL `Database Results` grid cell context menu at `position`.
+    pub(super) fn open_db_grid_context_menu(
+        &mut self,
+        vis_row: usize,
+        col_idx: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.close_completion_popup(cx);
+        self.close_project_options(cx);
+        self.db_export_menu_open = false;
+        self.dock_layout.focus(FocusedRegion::BottomPanel);
+        window.focus(&self.focus_handle);
+
+        let Some(grid) = self.db_results.active_grid_mut() else {
+            return;
+        };
+        if !grid.selection.is_selected(vis_row, col_idx) {
+            grid.selection.select_cell(vis_row, col_idx, false);
+        }
+        let Some(&row_ref) = grid.visible_rows.get(vis_row) else {
+            return;
+        };
+        let Some(col) = grid.page.columns.get(col_idx) else {
+            return;
+        };
+        let val = grid.cell_value(row_ref, col_idx);
+        let items = build_grid_context_menu(GridContextMenuInput {
+            vis_row,
+            col_idx,
+            column_name: col.name.clone(),
+            cell_display: val.display_compact(),
+            editable: grid.is_editable() && !grid.pending.is_row_deleted(row_ref),
+            nullable: col.nullable,
+            is_blob: matches!(val, crate::database::DbValue::Bytes(_)),
+            is_dirty: grid.pending.is_cell_dirty(row_ref, col_idx),
+            macos: cfg!(target_os = "macos"),
+        });
+        self.context_menu = Some(ContextMenuState::new(ContextMenuModel::new(
+            (f32::from(position.x), f32::from(position.y)),
+            items,
+        )));
+        cx.notify();
+    }
+
     /// Closes the floating context menu if open.
     pub(crate) fn close_context_menu(&mut self, cx: &mut Context<'_, Self>) {
         if self.context_menu.take().is_some() {
@@ -1127,6 +1416,18 @@ impl WorkspaceShell {
             ContextMenuAction::ProjectRevealInFinder(rel_path) => {
                 self.reveal_project_node_in_file_manager(&rel_path, cx);
             }
+            ContextMenuAction::DbGridInspect { .. }
+            | ContextMenuAction::DbGridEditCell { .. }
+            | ContextMenuAction::DbGridSetNull { .. }
+            | ContextMenuAction::DbGridRevertCell { .. }
+            | ContextMenuAction::DbGridCopyCell { .. }
+            | ContextMenuAction::DbGridCopyFormat { .. }
+            | ContextMenuAction::DbGridCopyColumnName(_)
+            | ContextMenuAction::DbGridFilterByValue { .. }
+            | ContextMenuAction::DbGridAddRow
+            | ContextMenuAction::DbGridDeleteRows => {
+                self.execute_db_grid_context_action(action, cx);
+            }
             db_action => {
                 self.execute_db_context_menu_action(db_action, window, cx);
             }
@@ -1211,6 +1512,71 @@ impl WorkspaceShell {
             ContextMenuAction::DbRemoveSource(id) => {
                 self.db_explorer.remove_source(&id);
                 self.dispatch_database_command(DatabaseCommand::RemoveDataSource(id), window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn execute_db_grid_context_action(
+        &mut self,
+        action: ContextMenuAction,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match action {
+            ContextMenuAction::DbGridInspect { vis_row, col_idx } => {
+                if let Some(grid) = self.db_results.active_grid_mut() {
+                    grid.inspect_cell(vis_row, col_idx);
+                }
+            }
+            ContextMenuAction::DbGridEditCell { vis_row, col_idx } => {
+                if let Some(grid) = self.db_results.active_grid_mut() {
+                    drop(grid.start_inline_edit(vis_row, col_idx));
+                }
+            }
+            ContextMenuAction::DbGridSetNull { vis_row, col_idx } => {
+                if let Some(grid) = self.db_results.active_grid_mut() {
+                    drop(grid.set_cell_null(vis_row, col_idx));
+                }
+            }
+            ContextMenuAction::DbGridRevertCell { vis_row, col_idx } => {
+                if let Some(grid) = self.db_results.active_grid_mut() {
+                    grid.revert_cell(vis_row, col_idx);
+                }
+            }
+            ContextMenuAction::DbGridCopyCell { vis_row, col_idx } => {
+                if let Some(grid) = self.db_results.active_grid()
+                    && let Some(&row_ref) = grid.visible_rows.get(vis_row)
+                {
+                    let text = grid.cell_value(row_ref, col_idx).to_raw_text();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.set_notice(StatusKind::Info, "Copied cell value".to_owned(), cx);
+                }
+            }
+            ContextMenuAction::DbGridCopyFormat { format } => {
+                self.copy_db_grid_selection_as(format, cx);
+            }
+            ContextMenuAction::DbGridCopyColumnName(name) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+                self.set_notice(StatusKind::Info, format!("Copied column: {name}"), cx);
+            }
+            ContextMenuAction::DbGridFilterByValue {
+                column_name,
+                value_text,
+            } => {
+                if let Some(grid) = self.db_results.active_grid_mut() {
+                    grid.filter.mode = crate::database::FilterMode::Local;
+                    grid.set_local_filter(&format!("{column_name}:{value_text}"));
+                }
+            }
+            ContextMenuAction::DbGridAddRow => {
+                if let Some(grid) = self.db_results.active_grid_mut() {
+                    drop(grid.add_inserted_row());
+                }
+            }
+            ContextMenuAction::DbGridDeleteRows => {
+                if let Some(grid) = self.db_results.active_grid_mut() {
+                    drop(grid.delete_selected_rows());
+                }
             }
             _ => {}
         }
@@ -1916,6 +2282,89 @@ mod tests {
                     object_kind: DbObjectKind::Index,
                     ..
                 },
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn db_grid_menu_respects_editable_nullable_and_dirty_flags() {
+        let ro_items = build_grid_context_menu(GridContextMenuInput {
+            vis_row: 0,
+            col_idx: 1,
+            column_name: "status".to_owned(),
+            cell_display: "paid".to_owned(),
+            editable: false,
+            nullable: false,
+            is_blob: false,
+            is_dirty: false,
+            macos: true,
+        });
+        assert!(ro_items.iter().any(|item| matches!(
+            item,
+            ContextMenuItem::Action {
+                id: "db-grid-inspect",
+                enabled: true,
+                ..
+            }
+        )));
+        assert!(ro_items.iter().any(|item| matches!(
+            item,
+            ContextMenuItem::Action {
+                id: "db-grid-edit",
+                enabled: false,
+                ..
+            }
+        )));
+        assert!(ro_items.iter().any(|item| matches!(
+            item,
+            ContextMenuItem::Action {
+                id: "db-grid-set-null",
+                enabled: false,
+                ..
+            }
+        )));
+        assert!(!ro_items.iter().any(|item| matches!(
+            item,
+            ContextMenuItem::Action {
+                id: "db-grid-revert-cell",
+                ..
+            }
+        )));
+
+        let dirty_items = build_grid_context_menu(GridContextMenuInput {
+            vis_row: 0,
+            col_idx: 1,
+            column_name: "notes".to_owned(),
+            cell_display: "hello".to_owned(),
+            editable: true,
+            nullable: true,
+            is_blob: false,
+            is_dirty: true,
+            macos: false,
+        });
+        assert!(dirty_items.iter().any(|item| matches!(
+            item,
+            ContextMenuItem::Action {
+                id: "db-grid-edit",
+                enabled: true,
+                ..
+            }
+        )));
+        assert!(dirty_items.iter().any(|item| matches!(
+            item,
+            ContextMenuItem::Action {
+                id: "db-grid-set-null",
+                enabled: true,
+                shortcut: Some("Del"),
+                ..
+            }
+        )));
+        assert!(dirty_items.iter().any(|item| matches!(
+            item,
+            ContextMenuItem::Action {
+                id: "db-grid-revert-cell",
+                enabled: true,
                 ..
             }
         )));
