@@ -6,6 +6,8 @@
 //! The [`junit`] module (KOVA-040) holds the headless `JUnit` *Test Runner* model fed by BSP
 //! notifications or `TEST-*.xml` reports.
 
+pub mod db;
+
 pub mod junit;
 
 pub mod terminal;
