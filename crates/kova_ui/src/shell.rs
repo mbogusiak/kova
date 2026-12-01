@@ -2324,7 +2324,7 @@ impl WorkspaceShell {
                 let mut state = QueryConsoleState::new(
                     console_id,
                     first_src.map(|s| s.id.0.clone()),
-                    first_src.map(|s| s.effective_name()),
+                    first_src.map(DataSourceConfig::effective_name),
                     first_src.and_then(|s| s.engine.default_schema().map(str::to_owned)),
                     first_src.map_or(SqlDialect::PostgreSql, |s| s.engine.to_sql_dialect()),
                 );
@@ -3409,7 +3409,8 @@ impl WorkspaceShell {
             .db_explorer
             .source_entry(&source_id)
             .map(|e| &e.summary.config);
-        let source_name = source.map_or_else(|| source_id.0.clone(), |s| s.effective_name());
+        let source_name =
+            source.map_or_else(|| source_id.0.clone(), DataSourceConfig::effective_name);
         let schema = default_schema
             .or_else(|| source.and_then(|s| s.engine.default_schema().map(str::to_owned)))
             .or_else(|| self.db_explorer.schema_names(&source_id).into_iter().next());
@@ -3456,7 +3457,8 @@ impl WorkspaceShell {
             .db_explorer
             .source_entry(&source_id)
             .map(|e| &e.summary.config);
-        let source_name = source.map_or_else(|| source_id.0.clone(), |s| s.effective_name());
+        let source_name =
+            source.map_or_else(|| source_id.0.clone(), DataSourceConfig::effective_name);
         let schema = default_schema
             .or_else(|| source.and_then(|s| s.engine.default_schema().map(str::to_owned)))
             .or_else(|| self.db_explorer.schema_names(&source_id).into_iter().next());
@@ -4024,30 +4026,46 @@ impl WorkspaceShell {
             DatabaseEvent::DdlGenerated { title, sql } => {
                 self.open_generated_sql_tab(title, &sql, window, cx);
             }
+            DatabaseEvent::QueryStarted { .. }
+            | DatabaseEvent::QuerySucceeded { .. }
+            | DatabaseEvent::StatementExecuted { .. }
+            | DatabaseEvent::QueryFailed { .. }
+            | DatabaseEvent::QueryCancelled { .. }
+            | DatabaseEvent::DmlBatchFinished { .. } => {
+                self.record_query_event_for_console(&event);
+                self.apply_db_results_event(event, window, cx);
+            }
+            other => {
+                self.db_explorer.apply_event(other);
+                cx.notify();
+            }
+        }
+    }
+
+    fn record_query_event_for_console(&mut self, event: &DatabaseEvent) {
+        match event {
             DatabaseEvent::QueryStarted {
                 query_id,
                 console_id,
                 ..
             } => {
-                if let Some(cid) = console_id
+                if let Some(cid) = *console_id
                     && let Some(console) = self
                         .query_consoles
                         .values_mut()
                         .find(|c| c.console_id == cid)
                 {
-                    console.apply_started(query_id);
+                    console.apply_started(*query_id);
                 }
-                self.apply_db_results_event(event, window, cx);
             }
-            DatabaseEvent::QuerySucceeded { query_id, ref page } => {
+            DatabaseEvent::QuerySucceeded { query_id, page } => {
                 let row_count = page.total_rows.or(Some(page.rows.len() as u64));
                 self.finish_sql_execution(
                     None,
-                    query_id,
+                    *query_id,
                     page.execution_ms,
                     QueryOutcome::Succeeded { row_count },
                 );
-                self.apply_db_results_event(event, window, cx);
             }
             DatabaseEvent::StatementExecuted {
                 query_id,
@@ -4057,43 +4075,34 @@ impl WorkspaceShell {
             } => {
                 self.finish_sql_execution(
                     None,
-                    query_id,
-                    execution_ms,
+                    *query_id,
+                    *execution_ms,
                     QueryOutcome::Succeeded {
-                        row_count: Some(affected_rows),
+                        row_count: Some(*affected_rows),
                     },
                 );
-                self.apply_db_results_event(event, window, cx);
             }
             DatabaseEvent::QueryFailed {
                 query_id,
                 console_id,
-                ref error,
+                error,
             } => {
                 self.finish_sql_execution(
-                    console_id,
-                    query_id,
+                    *console_id,
+                    *query_id,
                     error.execution_ms,
                     QueryOutcome::Failed {
                         message: error.message.clone(),
                     },
                 );
-                self.apply_db_results_event(event, window, cx);
             }
             DatabaseEvent::QueryCancelled {
                 query_id,
                 execution_ms,
             } => {
-                self.finish_sql_execution(None, query_id, execution_ms, QueryOutcome::Cancelled);
-                self.apply_db_results_event(event, window, cx);
+                self.finish_sql_execution(None, *query_id, *execution_ms, QueryOutcome::Cancelled);
             }
-            DatabaseEvent::DmlBatchFinished { .. } => {
-                self.apply_db_results_event(event, window, cx);
-            }
-            other => {
-                self.db_explorer.apply_event(other);
-                cx.notify();
-            }
+            _ => {}
         }
     }
 
@@ -8026,39 +8035,7 @@ impl WorkspaceShell {
             Some(overlay) => root.child(overlay),
             None => root,
         };
-        let console_dropdown = self.active_document_key().and_then(|path| {
-            let console = self.query_consoles.get(&path)?;
-            let src_path = path.clone();
-            let sch_path = path.clone();
-            let dismiss_path = path;
-            render_console_dropdown_overlay(
-                console,
-                &self.db_explorer,
-                cx.global::<KovaTheme>(),
-                move |source_id, shell, _window, cx| {
-                    shell.handle_console_header_action(
-                        &src_path,
-                        ConsoleHeaderAction::SelectSource(source_id),
-                        cx,
-                    );
-                },
-                move |schema, shell, _window, cx| {
-                    shell.handle_console_header_action(
-                        &sch_path,
-                        ConsoleHeaderAction::SelectSchema(schema),
-                        cx,
-                    );
-                },
-                move |shell, _window, cx| {
-                    if let Some(c) = shell.query_consoles.get_mut(&dismiss_path) {
-                        c.active_dropdown = None;
-                    }
-                    cx.notify();
-                },
-                cx,
-            )
-        });
-        let root = match console_dropdown {
+        let root = match self.render_console_dropdown_for_active_doc(cx) {
             Some(overlay) => root.child(overlay),
             None => root,
         };
@@ -8079,6 +8056,43 @@ impl WorkspaceShell {
             Some(overlay) => root.child(overlay),
             None => root,
         }
+    }
+
+    fn render_console_dropdown_for_active_doc(
+        &self,
+        cx: &Context<'_, Self>,
+    ) -> Option<Stateful<Div>> {
+        let path = self.active_document_key()?;
+        let console = self.query_consoles.get(&path)?;
+        let src_path = path.clone();
+        let sch_path = path.clone();
+        let dismiss_path = path;
+        render_console_dropdown_overlay(
+            console,
+            &self.db_explorer,
+            cx.global::<KovaTheme>(),
+            move |source_id, shell, _window, cx| {
+                shell.handle_console_header_action(
+                    &src_path,
+                    ConsoleHeaderAction::SelectSource(source_id),
+                    cx,
+                );
+            },
+            move |schema, shell, _window, cx| {
+                shell.handle_console_header_action(
+                    &sch_path,
+                    ConsoleHeaderAction::SelectSchema(schema),
+                    cx,
+                );
+            },
+            move |shell, _window, cx| {
+                if let Some(c) = shell.query_consoles.get_mut(&dismiss_path) {
+                    c.active_dropdown = None;
+                }
+                cx.notify();
+            },
+            cx,
+        )
     }
 }
 
