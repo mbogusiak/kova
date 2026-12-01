@@ -21,8 +21,8 @@ pub mod source;
 
 pub use bytecode::{
     ArchiveScanResult, ArchiveScanStats, BytecodeScanOptions, DEFAULT_MAX_CLASS_BYTES,
-    DEFAULT_TARGET_JAVA_VERSION, JvmTypeSummary, parse_class_bytes, scan_jar_archive,
-    summarize_class_bytes, type_parameter_names,
+    DEFAULT_TARGET_JAVA_VERSION, JvmTypeSummary, decode_class_header_signature, parse_class_bytes,
+    scan_jar_archive, summarize_class_bytes, type_parameter_names,
 };
 pub use classpath::{
     ClasspathDiscoveryConfig, ClasspathEntry, ClasspathOrigin, DEFAULT_MAX_JAR_COUNT,

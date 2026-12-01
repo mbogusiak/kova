@@ -12,6 +12,7 @@ pub mod cli;
 pub mod completion;
 pub mod debug_sessions;
 pub mod definition;
+pub mod hover_doc;
 pub mod io;
 pub mod menus;
 pub mod test_runs;
@@ -202,6 +203,13 @@ pub enum AppEvent {
         request_id: u64,
         /// Resolution outcome.
         outcome: kova_ui::CompletionOutcome,
+    },
+    /// Quick Documentation payload arrived from Level 1/1.5 or Level 2 (`jdt.ls`) (`KOVA-075`).
+    HoverDocResolved {
+        /// Request identifier for stale-reply filtering.
+        request_id: u64,
+        /// Resolution outcome.
+        outcome: Box<kova_ui::HoverDocOutcome>,
     },
 }
 
@@ -557,6 +565,10 @@ pub fn handle_app_event(
             request_id,
             outcome,
         } => shell.apply_completion_result(request_id, outcome, cx),
+        AppEvent::HoverDocResolved {
+            request_id,
+            outcome,
+        } => shell.apply_hover_doc_result(request_id, *outcome, cx),
     }
 }
 
@@ -1041,6 +1053,7 @@ fn install_shell_sinks(
     ));
     shell.set_definition_sink(definition::definition_sink(runtime.clone(), events.clone()));
     shell.set_completion_sink(completion::completion_sink(runtime.clone(), events.clone()));
+    shell.set_hover_doc_sink(hover_doc::hover_doc_sink(runtime.clone(), events.clone()));
     shell.set_project_host_sink(project_host_sink);
     shell.set_update_host_sink(update_host_sink);
 }

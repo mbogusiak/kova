@@ -29,6 +29,7 @@ use gpui::{
 use kova_buffer::{Buffer, BufferSnapshot};
 use kova_core::builtin_actions::builtin_action_registry_ref;
 use kova_core::completion::CompletionTriggerKind;
+use kova_core::hover::HoverDocTrigger;
 use kova_core::jetbrains_keymap_layer_ref;
 use kova_core::markdown::{MarkdownViewMode, is_markdown_path};
 use kova_core::navigation::{
@@ -48,6 +49,7 @@ mod completion;
 mod context_menu;
 mod debug;
 mod git;
+mod hover_doc;
 mod open_project_modal;
 mod project;
 mod project_dropdown;
@@ -100,10 +102,12 @@ use crate::dock::{
 };
 use crate::document::{
     CompletionSink, DefinitionOutcome, DefinitionRequest, DefinitionSink, DefinitionTargetKind,
-    DocumentState, SAVE_PATH_REQUIRED_MESSAGE, SaveAction, SaveSink, SaveTicket, StatusKind,
+    DocumentState, HoverDocSink, SAVE_PATH_REQUIRED_MESSAGE, SaveAction, SaveSink, SaveTicket,
+    StatusKind,
 };
 use crate::editor::actions::{Save, WORKSPACE_KEY_CONTEXT};
 use crate::editor::completion::CompletionPopupState;
+use crate::editor::hover_doc::HoverPopupState;
 use crate::editor::syntax::{EditorSyntax, RunEntryPointRequested};
 use crate::editor::vim::VimKeyResult;
 use crate::editor::{EditorEvent, EditorView, SharedBuffer, is_go_to_def_modifiers};
@@ -670,6 +674,18 @@ pub struct WorkspaceShell {
     pending_completion_request_id: Option<u64>,
     pending_completion_trigger: Option<CompletionTriggerKind>,
     completion_origin: Option<(PaneId, TabId)>,
+    /// Floating Quick Documentation card state (`KOVA-075`).
+    hover_doc_sink: Option<HoverDocSink>,
+    hover_doc_popup: HoverPopupState,
+    next_hover_doc_request_id: u64,
+    pending_hover_doc_request_id: Option<u64>,
+    pending_hover_doc_trigger: Option<HoverDocTrigger>,
+    pending_hover_doc_anchor_byte: Option<usize>,
+    hover_doc_scroll: ScrollHandle,
+    hover_doc_card_hovered: bool,
+    hover_doc_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    hover_doc_dismiss_epoch: u64,
+    hover_doc_origin: Option<(PaneId, TabId)>,
     /// Whether the cursor is currently hovering the left `Project` island (`KOVA-055`).
     project_dock_hovered: bool,
     /// Tool-window stripe rail button currently under the pointer (`KOVA-059`).
@@ -824,6 +840,17 @@ impl WorkspaceShell {
             pending_completion_request_id: None,
             pending_completion_trigger: None,
             completion_origin: None,
+            hover_doc_sink: None,
+            hover_doc_popup: HoverPopupState::new(),
+            next_hover_doc_request_id: 1,
+            pending_hover_doc_request_id: None,
+            pending_hover_doc_trigger: None,
+            pending_hover_doc_anchor_byte: None,
+            hover_doc_scroll: ScrollHandle::new(),
+            hover_doc_card_hovered: false,
+            hover_doc_bounds: Rc::new(Cell::new(None)),
+            hover_doc_dismiss_epoch: 0,
+            hover_doc_origin: None,
             project_dock_hovered: false,
             hovered_stripe_tool: None,
             new_item_modal: NewProjectItemModal::default(),
@@ -1120,6 +1147,10 @@ impl WorkspaceShell {
         })
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "flat match dispatching EditorEvent variants to shell controllers"
+    )]
     fn on_editor_event(
         &mut self,
         pane: PaneId,
@@ -1133,6 +1164,9 @@ impl WorkspaceShell {
                 if self.completion_origin != Some((pane, tab)) {
                     self.close_completion_popup(cx);
                 }
+                if self.hover_doc_origin != Some((pane, tab)) {
+                    self.close_hover_doc(cx);
+                }
                 if let Some(state) = self.panes.get_mut(&pane) {
                     state.tabs.select_tab(tab);
                 }
@@ -1141,6 +1175,7 @@ impl WorkspaceShell {
                 cx.notify();
             }
             EditorEvent::Edited => {
+                self.close_hover_doc(cx);
                 if self.completion_popup.is_open() {
                     if self.completion_origin == Some((pane, tab)) {
                         self.sync_completion_popup_after_edit(editor, cx);
@@ -1205,12 +1240,14 @@ impl WorkspaceShell {
                 }
             }
             EditorEvent::GoToDefinition { row: _, byte } => {
+                self.close_hover_doc(cx);
                 if !self.dispatch_definition_to_sink(Some(*byte), cx) {
                     self.queued_go_to_definition_byte = Some(*byte);
                     cx.notify();
                 }
             }
             EditorEvent::CompletionAutoTrigger { ch, cursor_byte } => {
+                self.close_hover_doc(cx);
                 self.on_completion_auto_trigger(editor, *ch, *cursor_byte, cx);
             }
             EditorEvent::ContextMenuRequested {
@@ -1218,7 +1255,19 @@ impl WorkspaceShell {
                 row,
                 byte,
                 ..
-            } => self.on_editor_context_menu(pane, tab, *position, *row, *byte, cx),
+            } => {
+                self.close_hover_doc(cx);
+                self.on_editor_context_menu(pane, tab, *position, *row, *byte, cx);
+            }
+            EditorEvent::HoverDocRequested { byte, ident_range } => {
+                self.trigger_hover_doc_at(pane, tab, *byte, ident_range, cx);
+            }
+            EditorEvent::HoverPointerLeft => {
+                self.on_hover_doc_pointer_left(cx);
+            }
+            EditorEvent::HoverDismissRequested => {
+                self.close_hover_doc(cx);
+            }
         }
     }
 
@@ -1873,6 +1922,7 @@ impl WorkspaceShell {
         }
         if changed {
             self.close_completion_popup(cx);
+            self.close_hover_doc(cx);
             self.refresh_analysis(Duration::ZERO, cx);
         }
     }
@@ -2159,6 +2209,7 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) {
         self.close_completion_popup(cx);
+        self.close_hover_doc(cx);
         self.close_context_menu(cx);
         let pane_id = self.active_pane;
         let existing = self
@@ -2278,6 +2329,7 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) {
         self.close_completion_popup(cx);
+        self.close_hover_doc(cx);
         self.close_context_menu(cx);
         let path = if let Some(state) = self.panes.get_mut(&pane) {
             state.tabs.select_tab(tab);
@@ -2808,6 +2860,9 @@ impl WorkspaceShell {
         } else {
             is_go_to_def_modifiers(event.modifiers, cfg!(target_os = "macos"))
         };
+        if HoverPopupState::should_dismiss_for_modifiers(held) {
+            self.close_hover_doc(cx);
+        }
         for pane in self.panes.values() {
             if let Some(editor) = pane.active_editor() {
                 editor.update(cx, |editor, cx| {
@@ -2987,6 +3042,9 @@ impl WorkspaceShell {
                 return true;
             }
         }
+        if self.handle_hover_doc_key_capture(keystroke, cx) {
+            return true;
+        }
         self.completion_popup.is_open() && self.handle_completion_key_capture(keystroke, window, cx)
     }
 
@@ -3153,6 +3211,9 @@ impl WorkspaceShell {
             ShellAction::GoToDefinition => self.go_to_definition_at(None, window, cx),
             ShellAction::CompleteBasic => {
                 self.trigger_completion(CompletionTriggerKind::Invoked, cx);
+            }
+            ShellAction::QuickDocumentation => {
+                self.trigger_quick_doc_at_caret(cx);
             }
             ShellAction::NavigateBack => self.navigate_back(window, cx),
             ShellAction::NavigateForward => self.navigate_forward(window, cx),
@@ -3557,6 +3618,7 @@ impl WorkspaceShell {
         }
         let return_focus = window.focused(cx);
         self.close_completion_popup(cx);
+        self.close_hover_doc(cx);
         self.ex_line = None;
         self.keymap.reset();
         self.chord_hint = None;
@@ -3583,6 +3645,7 @@ impl WorkspaceShell {
         }
         let return_focus = window.focused(cx);
         self.close_completion_popup(cx);
+        self.close_hover_doc(cx);
         self.ex_line = None;
         self.keymap.reset();
         self.chord_hint = None;
@@ -3597,6 +3660,7 @@ impl WorkspaceShell {
     pub fn open_recent_files(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let return_focus = window.focused(cx);
         self.close_completion_popup(cx);
+        self.close_hover_doc(cx);
         self.ex_line = None;
         self.keymap.reset();
         self.chord_hint = None;
@@ -3678,6 +3742,7 @@ impl WorkspaceShell {
     pub fn open_find_in_files(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let return_focus = window.focused(cx);
         self.close_completion_popup(cx);
+        self.close_hover_doc(cx);
         self.ex_line = None;
         self.keymap.reset();
         self.chord_hint = None;
@@ -4133,6 +4198,7 @@ impl WorkspaceShell {
         }
         self.settings_open = true;
         self.close_completion_popup(cx);
+        self.close_hover_doc(cx);
         self.ex_line = None;
         self.keymap.reset();
         self.chord_hint = None;
@@ -6852,6 +6918,7 @@ impl Render for WorkspaceShell {
                 this.handle_context_menu_outside_click(event, cx);
                 this.handle_project_dropdown_outside_click(event, cx);
                 this.handle_completion_outside_click(event, window, cx);
+                this.handle_hover_doc_outside_click(event, cx);
                 this.handle_project_overlay_outside_click(event, window, cx);
             }))
             .child(self.render_titlebar(p, cx))
@@ -6869,6 +6936,10 @@ impl WorkspaceShell {
         cx: &Context<'_, Self>,
     ) -> Div {
         let root = match self.render_completion_overlay(cx) {
+            Some(overlay) => root.child(overlay),
+            None => root,
+        };
+        let root = match self.render_hover_doc_overlay(cx) {
             Some(overlay) => root.child(overlay),
             None => root,
         };

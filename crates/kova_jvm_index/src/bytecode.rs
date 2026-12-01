@@ -19,9 +19,9 @@ use crate::model::{
     split_package_and_simple,
 };
 use crate::signature::{
-    TypeDisplayMode, decode_constructor_descriptor, decode_constructor_signature,
-    decode_field_descriptor, decode_field_signature, decode_method_descriptor,
-    decode_method_signature, parse_class_signature,
+    DecodedClassSignature, TypeDisplayMode, decode_constructor_descriptor,
+    decode_constructor_signature, decode_field_descriptor, decode_field_signature,
+    decode_method_descriptor, decode_method_signature, parse_class_signature,
 };
 
 /// Default per-classfile decompression safety limit (`16 MiB`) to guard against zip bombs.
@@ -242,6 +242,16 @@ pub fn summarize_class_bytes(bytes: &[u8]) -> Option<JvmTypeSummary> {
         is_deprecated: modifiers.is_deprecated,
         type_params,
     })
+}
+
+/// Decodes the JVMS §4.7.9 generic `Signature` attribute of a `.class` file, if present.
+#[must_use]
+pub fn decode_class_header_signature(bytes: &[u8]) -> Option<DecodedClassSignature> {
+    let mut parse_opts = ParseOptions::default();
+    parse_opts.parse_bytecode(false);
+    let class_file = cafebabe::parse_class_with_options(bytes, &parse_opts).ok()?;
+    find_signature_attribute(&class_file.attributes)
+        .and_then(|raw| parse_class_signature(raw, TypeDisplayMode::Short).ok())
 }
 
 /// `"<T extends Comparable<T>, U>"` → `"<T, U>"`.

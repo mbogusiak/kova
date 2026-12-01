@@ -606,6 +606,7 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) {
         self.close_completion_popup(cx);
+        self.close_hover_doc(cx);
         self.close_project_options(cx);
 
         let Some(editor) = self.active_editor().cloned() else {
@@ -646,6 +647,7 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) {
         self.close_completion_popup(cx);
+        self.close_hover_doc(cx);
         self.close_project_options(cx);
         self.project_tree.select_index(row);
         self.dock_layout.focus(FocusedRegion::ProjectDock);

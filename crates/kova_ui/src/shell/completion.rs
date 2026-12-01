@@ -112,6 +112,7 @@ impl WorkspaceShell {
         trigger_kind: CompletionTriggerKind,
         cx: &mut Context<'_, Self>,
     ) {
+        self.close_hover_doc(cx);
         let Some(source_path) = self.active_document_key() else {
             return;
         };

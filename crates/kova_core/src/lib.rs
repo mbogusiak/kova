@@ -7,6 +7,7 @@ pub mod action;
 pub mod builtin_actions;
 pub mod completion;
 pub mod context;
+pub mod hover;
 pub mod keymap;
 pub mod markdown;
 pub mod navigation;
@@ -29,6 +30,12 @@ pub use completion::{
     should_auto_trigger_completion,
 };
 pub use context::{ContextExpr, ContextExprError, ContextState, FocusContext, FocusStack};
+pub use hover::{
+    HoverDocOrigin, HoverDocTrigger, HoverJavadoc, HoverJumpTarget, HoverQuickDoc,
+    HoverSignatureSpan, HoverSignatureTokenKind, HoverSymbolKind, LocalHoverDocResult,
+    clean_inline_javadoc, parse_doc_comment, parse_lsp_hover_markdown, resolve_local_hover_doc,
+    resolve_workspace_module_name, tokenize_signature,
+};
 pub use keymap::{
     BindingRule, BindingTarget, KeyChord, KeyCode, KeyDispatch, KeyStep, KeyStroke,
     KeymapDiagnostic, KeymapDiagnosticKind, KeymapLayer, KeymapLayerKind, KeymapParseError,
