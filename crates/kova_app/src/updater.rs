@@ -32,14 +32,14 @@ pub const DOWNLOAD_PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(50);
 pub enum UpdateWorkerEvent {
     /// Completed `Updater::check_for_updates` for `op_id`.
     CheckFinished {
-        /// Operation token matching [`UpdateController::active_op_id`].
+        /// Operation token matching `UpdateController::active_op_id`.
         op_id: u64,
         /// Check outcome.
         result: Result<UpdateCheckResult, UpdateError>,
     },
     /// Throttled progress step emitted during `Updater::download_and_install`.
     Progress {
-        /// Operation token matching [`UpdateController::active_op_id`].
+        /// Operation token matching `UpdateController::active_op_id`.
         op_id: u64,
         /// Target release version string.
         version: String,
@@ -48,7 +48,7 @@ pub enum UpdateWorkerEvent {
     },
     /// Completed `Updater::download_and_install` for `op_id`.
     InstallFinished {
-        /// Operation token matching [`UpdateController::active_op_id`].
+        /// Operation token matching `UpdateController::active_op_id`.
         op_id: u64,
         /// Target release version string.
         version: String,
@@ -72,7 +72,7 @@ pub enum CheckDispatchPlan {
     },
 }
 
-/// Process-wide self-update state machine owned by [`AppHostState`].
+/// Process-wide self-update state machine owned by `AppHostState`.
 #[derive(Debug, Default)]
 pub struct UpdateController {
     ui_state: UpdateUiState,
