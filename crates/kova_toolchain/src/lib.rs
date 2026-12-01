@@ -10,6 +10,7 @@ pub mod java_debug;
 pub mod jdk;
 pub mod jdtls;
 pub mod omakase;
+pub mod updater;
 pub mod vineflower;
 
 pub use download::{
@@ -33,6 +34,11 @@ pub use jdtls::{JdtlsLaunchOptions, JdtlsLaunchSpec, build_jdtls_launch_spec};
 pub use omakase::{
     InstalledJdtlsPaths, InstalledOmakaseState, InstalledToolRecord, OmakaseManager,
     OmakaseManifest, OmakasePackageFormat, OmakaseTool, OmakaseToolkit, PinnedArtifactSpec,
+};
+pub use updater::{
+    AvailableUpdate, DEFAULT_UPDATE_MANIFEST_URL, InstallTarget, RelaunchSpec, ReleaseArtifact,
+    ReleaseManifest, SemVer, UpdateCheckResult, UpdateError, UpdateProgress, UpdateTarget, Updater,
+    UpdaterConfig, build_relaunch_command, spawn_relaunch,
 };
 pub use vineflower::{
     DecompileResult, DecompileTarget, VineflowerDecompiler, decompile_with_javap_fallback,

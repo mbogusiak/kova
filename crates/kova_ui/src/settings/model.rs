@@ -1,7 +1,7 @@
 //! Headless model behind the Settings view (`Cmd+,`, `KOVA-029`).
 //!
 //! [`SettingsFormModel`] wraps a lossless [`SettingsDocument`] and owns everything the
-//! view needs that does not touch the GPU: the 26 [`SettingDescriptor`]s, the search
+//! view needs that does not touch the GPU: the 27 [`SettingDescriptor`]s, the search
 //! filter, draft text of numeric / text fields, per-field validation errors, the
 //! translation of control input into [`SettingUpdate`]s, and the SHA-256 echo
 //! suppression that stops the config watcher from reloading the form with its own writes.
@@ -35,16 +35,19 @@ pub enum SettingsCategory {
     JvmOmakase,
     /// `[terminal]` built-in terminal options.
     Terminal,
+    /// `[updates]` automatic release check options.
+    Updates,
 }
 
 impl SettingsCategory {
     /// All categories in navigation order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Editor,
         Self::Appearance,
         Self::KeymapAndVim,
         Self::JvmOmakase,
         Self::Terminal,
+        Self::Updates,
     ];
 
     /// Navigation label.
@@ -56,6 +59,7 @@ impl SettingsCategory {
             Self::KeymapAndVim => "Keymap & Vim",
             Self::JvmOmakase => "JVM & Omakase",
             Self::Terminal => "Terminal",
+            Self::Updates => "Updates",
         }
     }
 
@@ -67,6 +71,7 @@ impl SettingsCategory {
             Self::Appearance => "[ui]",
             Self::JvmOmakase => "[jvm]",
             Self::Terminal => "[terminal]",
+            Self::Updates => "[updates]",
         }
     }
 
@@ -222,10 +227,10 @@ const fn select(
     }
 }
 
-use SettingsCategory::{Appearance, Editor, JvmOmakase, KeymapAndVim, Terminal};
+use SettingsCategory::{Appearance, Editor, JvmOmakase, KeymapAndVim, Terminal, Updates};
 
 /// Every `KovaSettings` field (`KOVA-006`) exposed in the Settings view, in display order.
-pub static SETTING_DESCRIPTORS: [SettingDescriptor; 26] = [
+pub static SETTING_DESCRIPTORS: [SettingDescriptor; 27] = [
     text(
         "editor.font_family",
         Editor,
@@ -422,6 +427,12 @@ pub static SETTING_DESCRIPTORS: [SettingDescriptor; 26] = [
         1_000_000.0,
         1000.0,
         true,
+    ),
+    toggle(
+        "updates.auto_check_updates",
+        Updates,
+        "Check for updates on startup",
+        "Automatically check for new Kova releases on startup.",
     ),
 ];
 
@@ -1012,6 +1023,7 @@ pub fn value_of(settings: &KovaSettings, dotted_key: &str) -> Option<SettingValu
     let u = &settings.ui;
     let j = &settings.jvm;
     let t = &settings.terminal;
+    let up = &settings.updates;
     Some(match dotted_key {
         "editor.font_family" => Text(Some(e.font_family.clone())),
         "editor.font_size" => Number(e.font_size),
@@ -1041,6 +1053,7 @@ pub fn value_of(settings: &KovaSettings, dotted_key: &str) -> Option<SettingValu
         "terminal.scrollback_lines" => {
             Number(i64::try_from(t.scrollback_lines).map_or(f64::MAX, whole_to_f64))
         }
+        "updates.auto_check_updates" => Bool(up.auto_check_updates),
         _ => return None,
     })
 }
@@ -1075,6 +1088,7 @@ pub const fn update_key(update: &SettingUpdate) -> &'static str {
         SettingUpdate::TerminalFontSize(_) => "terminal.font_size",
         SettingUpdate::TerminalInjectJavaHome(_) => "terminal.inject_java_home",
         SettingUpdate::TerminalScrollbackLines(_) => "terminal.scrollback_lines",
+        SettingUpdate::UpdatesAutoCheckUpdates(_) => "updates.auto_check_updates",
     }
 }
 
@@ -1147,6 +1161,7 @@ pub fn update_for(
         ("terminal.scrollback_lines", Number(v)) => {
             SettingUpdate::TerminalScrollbackLines(int_of(key, v)?)
         }
+        ("updates.auto_check_updates", Bool(v)) => SettingUpdate::UpdatesAutoCheckUpdates(v),
         _ => return Err(mismatch()),
     })
 }
@@ -1191,13 +1206,13 @@ jdtls_max_ram_mb = 2048 # RAM budget
     }
 
     #[test]
-    fn descriptors_cover_all_26_settings_exactly_once() {
-        assert_eq!(SETTING_DESCRIPTORS.len(), 26);
+    fn descriptors_cover_all_27_settings_exactly_once() {
+        assert_eq!(SETTING_DESCRIPTORS.len(), 27);
         let defaults = KovaSettings::default();
         let mut keys: Vec<_> = SETTING_DESCRIPTORS.iter().map(|d| d.dotted_key).collect();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!(keys.len(), 26);
+        assert_eq!(keys.len(), 27);
         for desc in &SETTING_DESCRIPTORS {
             let value = value_of(&defaults, desc.dotted_key)
                 .unwrap_or_else(|| panic!("no value for {}", desc.dotted_key));
@@ -1357,7 +1372,7 @@ jdtls_max_ram_mb = 2048 # RAM budget
         assert_eq!(keys, ["editor.font_family", "editor.font_size"]);
 
         m.set_filter_query("");
-        assert_eq!(m.search_results().len(), 26);
+        assert_eq!(m.search_results().len(), 27);
     }
 
     #[test]
@@ -1450,7 +1465,7 @@ jdtls_max_ram_mb = 2048 # RAM budget
 
     #[test]
     fn category_cycle_wraps() {
-        assert_eq!(Terminal.cycle(true), Editor);
-        assert_eq!(Editor.cycle(false), Terminal);
+        assert_eq!(Updates.cycle(true), Editor);
+        assert_eq!(Editor.cycle(false), Updates);
     }
 }

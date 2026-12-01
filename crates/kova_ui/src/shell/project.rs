@@ -20,8 +20,8 @@ use super::open_project_modal::{
 };
 use super::{PaneState, WorkspaceShell};
 use crate::app_menu::{
-    BuildProject, CloseTab, OpenSettings, RunAllTests, RunContext, RunLast, SearchEverywhere,
-    StopRun, ToggleFocusMode, ToggleGit, ToggleProjectTree, ToggleTerminal,
+    BuildProject, CheckForUpdates, CloseTab, OpenSettings, RunAllTests, RunContext, RunLast,
+    SearchEverywhere, StopRun, ToggleFocusMode, ToggleGit, ToggleProjectTree, ToggleTerminal,
 };
 use crate::dock::{
     BottomPanelModel, DockToolId, FocusModeVariant, FocusedRegion, ProjectTreeModel, SplitTree,
@@ -544,7 +544,7 @@ impl WorkspaceShell {
     }
 
     /// Keys of open documents with unsaved changes, sorted.
-    fn dirty_document_keys(&self) -> Vec<PathBuf> {
+    pub(super) fn dirty_document_keys(&self) -> Vec<PathBuf> {
         dirty_keys_from(&self.doc_states, &self.documents)
     }
 
@@ -898,6 +898,7 @@ impl WorkspaceShell {
             || self.commit_panel_open
             || self.branches_popup_open
             || self.open_project_modal.is_some()
+            || self.update_modal.is_modal_open()
             || self.new_item_modal.is_open()
             || self.search_everywhere.is_open()
             || self.find_in_files.is_open()
@@ -943,6 +944,15 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) {
         self.run_menu_action(ShellAction::OpenSettings, window, cx);
+    }
+
+    pub(super) fn check_for_updates_action(
+        &mut self,
+        _: &CheckForUpdates,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.run_menu_action(ShellAction::CheckForUpdates, window, cx);
     }
 
     pub(super) fn search_everywhere_action(

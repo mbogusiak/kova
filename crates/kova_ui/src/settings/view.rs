@@ -1105,6 +1105,8 @@ mod tests {
         assert_eq!(v.settings().ui.theme, "kova-light");
         v.handle_key(key("up"));
         v.handle_key(key("up"));
+        assert_eq!(v.category(), SettingsCategory::Updates);
+        v.handle_key(key("up"));
         assert_eq!(v.category(), SettingsCategory::Terminal);
     }
 

@@ -73,6 +73,8 @@ pub struct KovaSettings {
     pub jvm: JvmSettings,
     /// Built-in PTY terminal settings (`[terminal]`).
     pub terminal: TerminalSettings,
+    /// Automatic release update settings (`[updates]`).
+    pub updates: UpdatesSettings,
 }
 
 impl KovaSettings {
@@ -87,6 +89,7 @@ impl KovaSettings {
         self.ui.validate()?;
         self.jvm.validate()?;
         self.terminal.validate()?;
+        self.updates.validate()?;
         Ok(())
     }
 }
@@ -314,6 +317,33 @@ impl TerminalSettings {
     }
 }
 
+/// Automatic release update preferences under `[updates]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdatesSettings {
+    /// Whether Kova checks for new releases automatically on startup.
+    pub auto_check_updates: bool,
+}
+
+impl Default for UpdatesSettings {
+    fn default() -> Self {
+        Self {
+            auto_check_updates: true,
+        }
+    }
+}
+
+impl UpdatesSettings {
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "uniform validate() contract across all settings sections"
+    )]
+    fn validate(&self) -> Result<(), ConfigError> {
+        let _ = self;
+        Ok(())
+    }
+}
+
 /// Strongly typed single-setting update emitted by the Settings UI (`Cmd+,`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum SettingUpdate {
@@ -369,6 +399,8 @@ pub enum SettingUpdate {
     TerminalInjectJavaHome(bool),
     /// Update `terminal.scrollback_lines`.
     TerminalScrollbackLines(usize),
+    /// Update `updates.auto_check_updates`.
+    UpdatesAutoCheckUpdates(bool),
 }
 
 impl SettingUpdate {
@@ -440,6 +472,10 @@ impl SettingUpdate {
                 })?;
                 ("terminal.scrollback_lines", Some(toml_edit::Value::from(n)))
             }
+            Self::UpdatesAutoCheckUpdates(v) => (
+                "updates.auto_check_updates",
+                Some(toml_edit::Value::from(v)),
+            ),
         };
         Ok(patch)
     }

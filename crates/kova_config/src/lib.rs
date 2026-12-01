@@ -14,7 +14,7 @@ pub mod watcher;
 pub use document::SettingsDocument;
 pub use model::{
     ConfigError, EditorSettings, JvmSettings, KeymapPreset, KovaSettings, SettingUpdate,
-    TerminalSettings, UiSettings,
+    TerminalSettings, UiSettings, UpdatesSettings,
 };
 pub use paths::{KovaPaths, PathsError};
 pub use project::{

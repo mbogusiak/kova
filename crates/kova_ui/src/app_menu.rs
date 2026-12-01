@@ -39,6 +39,8 @@ gpui::actions!(
         CloseTab,
         /// Opens the Settings overlay.
         OpenSettings,
+        /// Checks for a newer Kova release.
+        CheckForUpdates,
         /// Opens *Search Everywhere* (double `Shift`).
         SearchEverywhere,
         /// Shows or hides the *Project* tool window.
@@ -80,6 +82,7 @@ pub fn app_menus(recent: &[RecentProject]) -> Vec<Menu> {
             name: APP_MENU_NAME.into(),
             items: vec![
                 MenuItem::action("Settings…", OpenSettings),
+                MenuItem::action("Check for Updates…", CheckForUpdates),
                 MenuItem::separator(),
                 MenuItem::action("Quit Kova", Quit),
             ],
@@ -307,7 +310,10 @@ mod tests {
             names,
             [APP_MENU_NAME, "File", "Edit", "View", "Build", "Run"]
         );
-        assert_eq!(labels(&menus[0].items), ["Settings…", "-", "Quit Kova"]);
+        assert_eq!(
+            labels(&menus[0].items),
+            ["Settings…", "Check for Updates…", "-", "Quit Kova"]
+        );
         assert_eq!(
             labels(&menus[1].items),
             [

@@ -203,6 +203,8 @@ pub mod ids {
     pub const VIEW_TOGGLE_FOCUS_MODE: &str = "view.toggle_focus_mode";
     /// Open Settings / Preferences view.
     pub const VIEW_OPEN_SETTINGS: &str = "view.open_settings";
+    /// Check for Kova IDE updates and install available releases.
+    pub const APP_CHECK_FOR_UPDATES: &str = "app.check_for_updates";
     /// Close active editor tab.
     pub const VIEW_CLOSE_TAB: &str = "view.close_tab";
     /// Open Git commit tool/dialog.
@@ -920,6 +922,13 @@ const BUILTIN_SPECS: &[BuiltinActionSpec] = &[
         "Settings...",
         ActionCategory::View,
         "Open IDE Settings synchronized with settings.toml",
+        WhenScope::Global,
+    ),
+    spec(
+        ids::APP_CHECK_FOR_UPDATES,
+        "Check for Updates...",
+        ActionCategory::View,
+        "Check for a newer version of Kova and install updates",
         WhenScope::Global,
     ),
     spec(
