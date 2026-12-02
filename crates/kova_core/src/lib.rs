@@ -16,6 +16,7 @@ pub mod parameter_info;
 pub mod perf;
 pub mod project;
 pub mod quick_fix;
+pub mod refactor;
 pub mod sql_console;
 pub mod vim;
 
@@ -81,6 +82,10 @@ pub use quick_fix::{
     QuickFixResolver, compose_quick_fix_edits, extract_quick_fix_context,
 };
 
+pub use refactor::{
+    RefactorError, RefactorKind, RefactorMenuItem, RefactorPlan, RefactorRequest, plan_refactor,
+    refactor_menu,
+};
 pub use sql_console::{
     ConsoleDropdownKind, DEFAULT_MAX_HISTORY, ExecutionState, QueryConsoleId, QueryConsoleState,
     QueryHistoryEntry, QueryHistoryFilter, QueryHistoryScope, QueryHistoryStore, QueryOutcome,

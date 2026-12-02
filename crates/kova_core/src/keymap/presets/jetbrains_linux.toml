@@ -303,6 +303,11 @@ action = "refactor.rename"
 
 [[bindings]]
 context = "EditorText"
+key = "ctrl+alt+shift+t"
+action = "refactor.refactor_this"
+
+[[bindings]]
+context = "EditorText"
 key = "ctrl+alt+v"
 action = "refactor.extract_variable"
 

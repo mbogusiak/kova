@@ -139,6 +139,8 @@ pub mod ids {
 
     /// Rename symbol under caret across workspace.
     pub const REFACTOR_RENAME: &str = "refactor.rename";
+    /// Open the *Refactor This...* popup at the caret (`KOVA-084`).
+    pub const REFACTOR_REFACTOR_THIS: &str = "refactor.refactor_this";
     /// Extract expression into a local variable.
     pub const REFACTOR_EXTRACT_VARIABLE: &str = "refactor.extract_variable";
     /// Extract statements into a method/function.
@@ -739,6 +741,13 @@ const BUILTIN_SPECS: &[BuiltinActionSpec] = &[
         ActionCategory::Refactor,
         "Rename symbol or file across the project",
         WhenScope::Workspace,
+    ),
+    spec(
+        ids::REFACTOR_REFACTOR_THIS,
+        "Refactor This...",
+        ActionCategory::Refactor,
+        "Show the refactorings available at the caret",
+        WhenScope::EditableText,
     ),
     spec(
         ids::REFACTOR_EXTRACT_VARIABLE,

@@ -13,6 +13,7 @@ pub mod input;
 pub mod line_cache;
 pub mod parameter_info;
 pub mod quick_fix;
+pub mod refactor;
 pub mod shared;
 pub mod state;
 pub mod syntax;
@@ -1364,6 +1365,48 @@ impl EditorView {
         }
         self.finish_input(started, changed, cx);
         changed
+    }
+
+    /// Rows of the *Refactor This...* popup for the current caret / selection (`KOVA-084`).
+    #[must_use]
+    pub fn refactor_menu(
+        &self,
+        platform: kova_core::Platform,
+    ) -> Vec<kova_core::refactor::RefactorMenuItem> {
+        self.state.refactor_menu(self.language_hint, platform)
+    }
+
+    /// Plans and applies a local refactoring as one Undo step (`KOVA-084`). Returns the status
+    /// message on success, or the reason the refactoring cannot run.
+    ///
+    /// # Errors
+    ///
+    /// Returns the human readable reason when the editor is read-only or the refactoring does
+    /// not apply at the caret / selection.
+    pub fn run_refactor(
+        &mut self,
+        kind: kova_core::refactor::RefactorKind,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<String, String> {
+        if self.state.is_read_only() {
+            return Err("The file is read-only".to_owned());
+        }
+        self.state.sync_external_edits();
+        let plan = self
+            .state
+            .plan_refactor(kind, self.language_hint)
+            .map_err(|e| e.message().to_owned())?;
+        let mut applied = false;
+        self.run_edit(window, cx, |state, _| {
+            applied = state.apply_refactor_plan(&plan);
+            applied
+        });
+        if applied {
+            Ok(plan.summary)
+        } else {
+            Err("The refactoring produced no changes".to_owned())
+        }
     }
 
     pub(crate) const fn selections(&self) -> &SelectionSet {
