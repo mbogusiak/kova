@@ -396,6 +396,27 @@ impl AddDataSourceModal {
         self.open_dropdown = None;
     }
 
+    /// Returns the currently expanded drop-down menu, if any.
+    #[must_use]
+    pub const fn open_dropdown(&self) -> Option<OpenSelectDropdown> {
+        self.open_dropdown
+    }
+
+    /// Toggles `dropdown` open or closed and focuses its corresponding field.
+    pub fn toggle_dropdown(&mut self, dropdown: OpenSelectDropdown) {
+        self.focused_field = Self::field_for_dropdown(dropdown);
+        self.open_dropdown = if self.open_dropdown == Some(dropdown) {
+            None
+        } else {
+            Some(dropdown)
+        };
+    }
+
+    /// Closes any currently open drop-down menu, returning `true` if one was open.
+    pub fn close_dropdown(&mut self) -> bool {
+        self.open_dropdown.take().is_some()
+    }
+
     /// Returns the current port text.
     #[must_use]
     pub fn port_text(&self) -> &str {
@@ -829,6 +850,11 @@ impl AddDataSourceModal {
 
     fn ensure_valid_focus(&mut self) {
         let fields = self.visible_fields();
+        if let Some(dropdown) = self.open_dropdown
+            && !fields.contains(&Self::field_for_dropdown(dropdown))
+        {
+            self.open_dropdown = None;
+        }
         if !fields.contains(&self.focused_field)
             && let Some(&first) = fields.first()
         {
@@ -881,6 +907,15 @@ impl AddDataSourceModal {
             AddSourceField::SslMode => Some(OpenSelectDropdown::SslMode),
             AddSourceField::SshAuthMethod => Some(OpenSelectDropdown::SshAuthMethod),
             _ => None,
+        }
+    }
+
+    const fn field_for_dropdown(dropdown: OpenSelectDropdown) -> AddSourceField {
+        match dropdown {
+            OpenSelectDropdown::Environment => AddSourceField::Environment,
+            OpenSelectDropdown::PasswordStorage => AddSourceField::PasswordStorage,
+            OpenSelectDropdown::SslMode => AddSourceField::SslMode,
+            OpenSelectDropdown::SshAuthMethod => AddSourceField::SshAuthMethod,
         }
     }
 
@@ -1442,10 +1477,10 @@ impl WorkspaceShell {
 
         let body = match modal.active_tab() {
             AddSourceTab::General => {
-                Self::render_add_source_general_tab(modal, &cp, border_subtle, cx)
+                Self::render_add_source_general_tab(modal, &cp, border_strong, cx)
             }
             AddSourceTab::SshSsl => {
-                Self::render_add_source_ssh_ssl_tab(modal, &cp, border_subtle, cx)
+                Self::render_add_source_ssh_ssl_tab(modal, &cp, border_subtle, border_strong, cx)
             }
         };
 
@@ -1541,7 +1576,17 @@ impl WorkspaceShell {
             .border_1()
             .border_color(border_strong)
             .shadow_lg()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    cx.stop_propagation();
+                    if let Some(m) = this.add_source_modal.as_mut()
+                        && m.close_dropdown()
+                    {
+                        cx.notify();
+                    }
+                }),
+            )
             .child(header)
             .child(engine_bar)
             .child(tabs_row)
@@ -1600,7 +1645,7 @@ impl WorkspaceShell {
     fn render_add_source_general_tab(
         modal: &AddDataSourceModal,
         cp: &ControlPalette,
-        border_subtle: gpui::Hsla,
+        border_strong: gpui::Hsla,
         cx: &Context<'_, Self>,
     ) -> Div {
         let mut form = div()
@@ -1611,61 +1656,40 @@ impl WorkspaceShell {
             .py(px(12.0));
 
         // Row 1: Name + Environment + Read-only
-        let env_dropdown_open = modal.open_dropdown == Some(OpenSelectDropdown::Environment);
-        let mut env_wrap = div().relative().child(
-            SelectInput {
-                label: modal.environment.display_name().to_owned(),
-                focused: modal.focused_field() == AddSourceField::Environment,
-                open: env_dropdown_open,
-            }
-            .render("db-field-env", cp)
-            .w(px(120.0))
-            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                if let Some(m) = this.add_source_modal.as_mut() {
-                    m.focused_field = AddSourceField::Environment;
-                    m.open_dropdown = if m.open_dropdown == Some(OpenSelectDropdown::Environment) {
-                        None
-                    } else {
-                        Some(OpenSelectDropdown::Environment)
-                    };
-                    cx.notify();
-                }
-            })),
+        let env_wrap = render_select_field(
+            modal,
+            (
+                OpenSelectDropdown::Environment,
+                "db-field-env",
+                modal.environment.display_name().to_owned(),
+                120.0,
+            ),
+            || {
+                EnvironmentTag::ALL
+                    .into_iter()
+                    .map(|env_tag| {
+                        SelectInput::option_row(
+                            SharedString::from(format!("db-env-opt-{}", env_tag.display_name())),
+                            env_tag.display_name(),
+                            modal.environment == env_tag,
+                            cp,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _window, cx| {
+                                if let Some(m) = this.add_source_modal.as_mut() {
+                                    m.environment = env_tag;
+                                    m.open_dropdown = None;
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                    })
+                    .collect()
+            },
+            cp,
+            border_strong,
+            cx,
         );
-        if env_dropdown_open {
-            let mut menu = div()
-                .absolute()
-                .top(px(28.0))
-                .left_0()
-                .w(px(120.0))
-                .p(px(4.0))
-                .rounded(px(6.0))
-                .bg(cp.elevated)
-                .border_1()
-                .border_color(border_subtle)
-                .shadow_md()
-                .occlude();
-            for env_tag in EnvironmentTag::ALL {
-                menu = menu.child(
-                    SelectInput::option_row(
-                        SharedString::from(format!("db-env-opt-{}", env_tag.display_name())),
-                        env_tag.display_name(),
-                        modal.environment == env_tag,
-                        cp,
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _window, cx| {
-                            if let Some(m) = this.add_source_modal.as_mut() {
-                                m.environment = env_tag;
-                                m.open_dropdown = None;
-                                cx.notify();
-                            }
-                        },
-                    )),
-                );
-            }
-            env_wrap = env_wrap.child(menu);
-        }
 
         let ro_toggle = ToggleSwitch {
             on: modal.read_only,
@@ -1809,62 +1833,40 @@ impl WorkspaceShell {
             }
         }));
 
-        let store_dropdown_open = modal.open_dropdown == Some(OpenSelectDropdown::PasswordStorage);
-        let mut store_wrap = div().relative().child(
-            SelectInput {
-                label: modal.password_storage.display_name().to_owned(),
-                focused: modal.focused_field() == AddSourceField::PasswordStorage,
-                open: store_dropdown_open,
-            }
-            .render("db-field-password-storage", cp)
-            .w(px(210.0))
-            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                if let Some(m) = this.add_source_modal.as_mut() {
-                    m.focused_field = AddSourceField::PasswordStorage;
-                    m.open_dropdown =
-                        if m.open_dropdown == Some(OpenSelectDropdown::PasswordStorage) {
-                            None
-                        } else {
-                            Some(OpenSelectDropdown::PasswordStorage)
-                        };
-                    cx.notify();
-                }
-            })),
+        let store_wrap = render_select_field(
+            modal,
+            (
+                OpenSelectDropdown::PasswordStorage,
+                "db-field-password-storage",
+                modal.password_storage.display_name().to_owned(),
+                210.0,
+            ),
+            || {
+                PasswordStorage::ALL
+                    .into_iter()
+                    .map(|policy| {
+                        SelectInput::option_row(
+                            SharedString::from(format!("db-store-opt-{}", policy.display_name())),
+                            policy.display_name(),
+                            modal.password_storage == policy,
+                            cp,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _window, cx| {
+                                if let Some(m) = this.add_source_modal.as_mut() {
+                                    m.password_storage = policy;
+                                    m.open_dropdown = None;
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                    })
+                    .collect()
+            },
+            cp,
+            border_strong,
+            cx,
         );
-        if store_dropdown_open {
-            let mut menu = div()
-                .absolute()
-                .top(px(28.0))
-                .left_0()
-                .w(px(210.0))
-                .p(px(4.0))
-                .rounded(px(6.0))
-                .bg(cp.elevated)
-                .border_1()
-                .border_color(border_subtle)
-                .shadow_md()
-                .occlude();
-            for policy in PasswordStorage::ALL {
-                menu = menu.child(
-                    SelectInput::option_row(
-                        SharedString::from(format!("db-store-opt-{}", policy.display_name())),
-                        policy.display_name(),
-                        modal.password_storage == policy,
-                        cp,
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _window, cx| {
-                            if let Some(m) = this.add_source_modal.as_mut() {
-                                m.password_storage = policy;
-                                m.open_dropdown = None;
-                                cx.notify();
-                            }
-                        },
-                    )),
-                );
-            }
-            store_wrap = store_wrap.child(menu);
-        }
 
         form.child(
             div()
@@ -1893,6 +1895,7 @@ impl WorkspaceShell {
         modal: &AddDataSourceModal,
         cp: &ControlPalette,
         border_subtle: gpui::Hsla,
+        border_strong: gpui::Hsla,
         cx: &Context<'_, Self>,
     ) -> Div {
         let mut form = div()
@@ -1903,62 +1906,41 @@ impl WorkspaceShell {
             .py(px(12.0));
 
         // SSL Mode selector
-        let ssl_open = modal.open_dropdown == Some(OpenSelectDropdown::SslMode);
-        let mut ssl_wrap = div().relative().child(
-            SelectInput {
-                label: modal.ssl_mode.display_name().to_owned(),
-                focused: modal.focused_field() == AddSourceField::SslMode,
-                open: ssl_open,
-            }
-            .render("db-field-ssl-mode", cp)
-            .w(px(200.0))
-            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                if let Some(m) = this.add_source_modal.as_mut() {
-                    m.focused_field = AddSourceField::SslMode;
-                    m.open_dropdown = if m.open_dropdown == Some(OpenSelectDropdown::SslMode) {
-                        None
-                    } else {
-                        Some(OpenSelectDropdown::SslMode)
-                    };
-                    cx.notify();
-                }
-            })),
+        let ssl_wrap = render_select_field(
+            modal,
+            (
+                OpenSelectDropdown::SslMode,
+                "db-field-ssl-mode",
+                modal.ssl_mode.display_name().to_owned(),
+                200.0,
+            ),
+            || {
+                SslMode::ALL
+                    .into_iter()
+                    .map(|mode| {
+                        SelectInput::option_row(
+                            SharedString::from(format!("db-ssl-opt-{}", mode.display_name())),
+                            mode.display_name(),
+                            modal.ssl_mode == mode,
+                            cp,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _window, cx| {
+                                if let Some(m) = this.add_source_modal.as_mut() {
+                                    m.ssl_mode = mode;
+                                    m.open_dropdown = None;
+                                    m.ensure_valid_focus();
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                    })
+                    .collect()
+            },
+            cp,
+            border_strong,
+            cx,
         );
-        if ssl_open {
-            let mut menu = div()
-                .absolute()
-                .top(px(28.0))
-                .left_0()
-                .w(px(200.0))
-                .p(px(4.0))
-                .rounded(px(6.0))
-                .bg(cp.elevated)
-                .border_1()
-                .border_color(border_subtle)
-                .shadow_md()
-                .occlude();
-            for mode in SslMode::ALL {
-                menu = menu.child(
-                    SelectInput::option_row(
-                        SharedString::from(format!("db-ssl-opt-{}", mode.display_name())),
-                        mode.display_name(),
-                        modal.ssl_mode == mode,
-                        cp,
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _window, cx| {
-                            if let Some(m) = this.add_source_modal.as_mut() {
-                                m.ssl_mode = mode;
-                                m.open_dropdown = None;
-                                m.ensure_valid_focus();
-                                cx.notify();
-                            }
-                        },
-                    )),
-                );
-            }
-            ssl_wrap = ssl_wrap.child(menu);
-        }
         form = form.child(field_column("SSL Mode", ssl_wrap, cp));
 
         if modal.ssl_mode != SslMode::Disable {
@@ -2080,63 +2062,44 @@ impl WorkspaceShell {
                     )),
             );
 
-            let auth_open = modal.open_dropdown == Some(OpenSelectDropdown::SshAuthMethod);
-            let mut auth_wrap = div().relative().child(
-                SelectInput {
-                    label: modal.ssh_auth_method.display_name().to_owned(),
-                    focused: modal.focused_field() == AddSourceField::SshAuthMethod,
-                    open: auth_open,
-                }
-                .render("db-field-ssh-auth", cp)
-                .w(px(230.0))
-                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    if let Some(m) = this.add_source_modal.as_mut() {
-                        m.focused_field = AddSourceField::SshAuthMethod;
-                        m.open_dropdown =
-                            if m.open_dropdown == Some(OpenSelectDropdown::SshAuthMethod) {
-                                None
-                            } else {
-                                Some(OpenSelectDropdown::SshAuthMethod)
-                            };
-                        cx.notify();
-                    }
-                })),
+            let auth_wrap = render_select_field(
+                modal,
+                (
+                    OpenSelectDropdown::SshAuthMethod,
+                    "db-field-ssh-auth",
+                    modal.ssh_auth_method.display_name().to_owned(),
+                    230.0,
+                ),
+                || {
+                    SshAuthMethod::ALL
+                        .into_iter()
+                        .map(|method| {
+                            SelectInput::option_row(
+                                SharedString::from(format!(
+                                    "db-ssh-auth-{}",
+                                    method.display_name()
+                                )),
+                                method.display_name(),
+                                modal.ssh_auth_method == method,
+                                cp,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, _window, cx| {
+                                    if let Some(m) = this.add_source_modal.as_mut() {
+                                        m.ssh_auth_method = method;
+                                        m.open_dropdown = None;
+                                        m.ensure_valid_focus();
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                        })
+                        .collect()
+                },
+                cp,
+                border_strong,
+                cx,
             );
-            if auth_open {
-                let mut menu = div()
-                    .absolute()
-                    .top(px(28.0))
-                    .left_0()
-                    .w(px(230.0))
-                    .p(px(4.0))
-                    .rounded(px(6.0))
-                    .bg(cp.elevated)
-                    .border_1()
-                    .border_color(border_subtle)
-                    .shadow_md()
-                    .occlude();
-                for method in SshAuthMethod::ALL {
-                    menu = menu.child(
-                        SelectInput::option_row(
-                            SharedString::from(format!("db-ssh-auth-{}", method.display_name())),
-                            method.display_name(),
-                            modal.ssh_auth_method == method,
-                            cp,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, _window, cx| {
-                                if let Some(m) = this.add_source_modal.as_mut() {
-                                    m.ssh_auth_method = method;
-                                    m.open_dropdown = None;
-                                    m.ensure_valid_focus();
-                                    cx.notify();
-                                }
-                            },
-                        )),
-                    );
-                }
-                auth_wrap = auth_wrap.child(menu);
-            }
 
             form = form.child(
                 div()
@@ -2215,6 +2178,75 @@ impl WorkspaceShell {
 
         form
     }
+}
+
+fn render_select_dropdown_menu(
+    width_px: f32,
+    options: impl IntoIterator<Item = Stateful<Div>>,
+    cp: &ControlPalette,
+    border_strong: gpui::Hsla,
+) -> gpui::Deferred {
+    let mut menu = div()
+        .w(px(width_px))
+        .p(px(4.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .rounded(px(6.0))
+        .bg(cp.elevated)
+        .border_1()
+        .border_color(border_strong)
+        .shadow_md()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    for option in options {
+        menu = menu.child(option);
+    }
+    gpui::deferred(
+        gpui::anchored()
+            .snap_to_window_with_margin(px(8.0))
+            .offset(gpui::point(px(0.0), px(28.0)))
+            .child(menu),
+    )
+    .with_priority(1)
+}
+
+fn render_select_field(
+    modal: &AddDataSourceModal,
+    spec: (OpenSelectDropdown, &'static str, String, f32),
+    build_options: impl FnOnce() -> Vec<Stateful<Div>>,
+    cp: &ControlPalette,
+    border_strong: gpui::Hsla,
+    cx: &Context<'_, WorkspaceShell>,
+) -> Div {
+    let (dropdown, trigger_id, label, width_px) = spec;
+    let field = AddDataSourceModal::field_for_dropdown(dropdown);
+    let open = modal.open_dropdown() == Some(dropdown);
+    let mut wrap = div().relative().child(
+        SelectInput {
+            label,
+            focused: modal.focused_field() == field,
+            open,
+        }
+        .render(trigger_id, cp)
+        .w(px(width_px))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+            if let Some(m) = this.add_source_modal.as_mut() {
+                m.toggle_dropdown(dropdown);
+                cx.notify();
+            }
+        })),
+    );
+    if open {
+        wrap = wrap.child(render_select_dropdown_menu(
+            width_px,
+            build_options(),
+            cp,
+            border_strong,
+        ));
+    }
+    wrap
 }
 
 fn render_text_field_row(
@@ -2597,5 +2629,193 @@ mod tests {
                 cancel_test_id: Some(42),
             }
         );
+    }
+
+    #[test]
+    fn dropdown_toggle_switch_and_close_work_for_all_selects() {
+        let mut modal = AddDataSourceModal::new_create();
+        assert_eq!(modal.open_dropdown(), None);
+        assert!(!modal.close_dropdown());
+
+        // Opening PasswordStorage focuses its field and opens the dropdown.
+        modal.toggle_dropdown(OpenSelectDropdown::PasswordStorage);
+        assert_eq!(
+            modal.open_dropdown(),
+            Some(OpenSelectDropdown::PasswordStorage)
+        );
+        assert_eq!(modal.focused_field(), AddSourceField::PasswordStorage);
+
+        // Switching directly to Environment replaces the open dropdown without closing first.
+        modal.toggle_dropdown(OpenSelectDropdown::Environment);
+        assert_eq!(modal.open_dropdown(), Some(OpenSelectDropdown::Environment));
+        assert_eq!(modal.focused_field(), AddSourceField::Environment);
+
+        // Clicking the same dropdown again toggles it closed.
+        modal.toggle_dropdown(OpenSelectDropdown::Environment);
+        assert_eq!(modal.open_dropdown(), None);
+
+        // Opening SshAuthMethod on SSH / SSL tab and closing via close_dropdown().
+        modal.set_tab(AddSourceTab::SshSsl);
+        modal.ssh_enabled = true;
+        modal.toggle_dropdown(OpenSelectDropdown::SshAuthMethod);
+        assert_eq!(
+            modal.open_dropdown(),
+            Some(OpenSelectDropdown::SshAuthMethod)
+        );
+        assert_eq!(modal.focused_field(), AddSourceField::SshAuthMethod);
+        assert!(modal.close_dropdown());
+        assert_eq!(modal.open_dropdown(), None);
+        assert!(!modal.close_dropdown());
+    }
+
+    #[test]
+    fn escape_tab_engine_and_field_transitions_clear_open_dropdown() {
+        let mut modal = AddDataSourceModal::new_create();
+
+        // Enter on a focused dropdown opens it; Escape closes the dropdown without closing modal.
+        modal.focus_field(AddSourceField::PasswordStorage);
+        assert_eq!(
+            modal.handle_key(&key("enter")),
+            AddSourceKeyOutcome::Consumed
+        );
+        assert_eq!(
+            modal.open_dropdown(),
+            Some(OpenSelectDropdown::PasswordStorage)
+        );
+        assert_eq!(
+            modal.handle_key(&key("escape")),
+            AddSourceKeyOutcome::Consumed
+        );
+        assert_eq!(modal.open_dropdown(), None);
+        assert_eq!(
+            modal.handle_key(&key("escape")),
+            AddSourceKeyOutcome::Close {
+                cancel_test_id: None,
+            }
+        );
+
+        // Tab closes an open dropdown and advances focus.
+        modal.toggle_dropdown(OpenSelectDropdown::Environment);
+        assert_eq!(modal.handle_key(&key("tab")), AddSourceKeyOutcome::Consumed);
+        assert_eq!(modal.open_dropdown(), None);
+        assert_eq!(modal.focused_field(), AddSourceField::ReadOnly);
+
+        // Switching tabs clears open_dropdown.
+        modal.toggle_dropdown(OpenSelectDropdown::PasswordStorage);
+        modal.set_tab(AddSourceTab::SshSsl);
+        assert_eq!(modal.open_dropdown(), None);
+
+        // Switching engine clears open_dropdown.
+        modal.toggle_dropdown(OpenSelectDropdown::SslMode);
+        assert_eq!(modal.open_dropdown(), Some(OpenSelectDropdown::SslMode));
+        modal.select_engine(DbEngine::MySql);
+        assert_eq!(modal.open_dropdown(), None);
+
+        // Focusing another field clears open_dropdown.
+        modal.toggle_dropdown(OpenSelectDropdown::PasswordStorage);
+        modal.focus_field(AddSourceField::Host);
+        assert_eq!(modal.open_dropdown(), None);
+
+        // Disabling SSH tunnel clears SshAuthMethod dropdown if it was open.
+        modal.set_tab(AddSourceTab::SshSsl);
+        modal.focus_field(AddSourceField::SshEnabled);
+        assert_eq!(
+            modal.handle_key(&key("space")),
+            AddSourceKeyOutcome::Consumed
+        );
+        modal.toggle_dropdown(OpenSelectDropdown::SshAuthMethod);
+        assert_eq!(
+            modal.open_dropdown(),
+            Some(OpenSelectDropdown::SshAuthMethod)
+        );
+        modal.ssh_enabled = false;
+        modal.ensure_valid_focus();
+        assert_eq!(modal.open_dropdown(), None);
+    }
+
+    #[test]
+    fn dropdown_menu_builds_without_panic_across_all_selects_and_themes() {
+        let light = KovaTheme::from_aether(
+            std::sync::Arc::new(kova_theme::AetherTheme::builtin(
+                kova_theme::BuiltinTheme::KovaLight,
+            )),
+            1,
+        );
+        for theme in [KovaTheme::islands_dark(), light] {
+            let cp = ControlPalette::from_theme(&theme);
+            let border_strong = hsla_from_rgba(theme.borders().strong);
+
+            let env_rows: Vec<_> = EnvironmentTag::ALL
+                .into_iter()
+                .map(|tag| {
+                    SelectInput::option_row(
+                        SharedString::from(format!("test-env-{}", tag.display_name())),
+                        tag.display_name(),
+                        tag == EnvironmentTag::Prod,
+                        &cp,
+                    )
+                })
+                .collect();
+            drop(render_select_dropdown_menu(
+                120.0,
+                env_rows,
+                &cp,
+                border_strong,
+            ));
+
+            let store_rows: Vec<_> = PasswordStorage::ALL
+                .into_iter()
+                .map(|policy| {
+                    SelectInput::option_row(
+                        SharedString::from(format!("test-store-{}", policy.display_name())),
+                        policy.display_name(),
+                        policy == PasswordStorage::Keychain,
+                        &cp,
+                    )
+                })
+                .collect();
+            drop(render_select_dropdown_menu(
+                210.0,
+                store_rows,
+                &cp,
+                border_strong,
+            ));
+
+            let ssl_mode_rows: Vec<_> = SslMode::ALL
+                .into_iter()
+                .map(|mode| {
+                    SelectInput::option_row(
+                        SharedString::from(format!("test-ssl-{}", mode.display_name())),
+                        mode.display_name(),
+                        mode == SslMode::Require,
+                        &cp,
+                    )
+                })
+                .collect();
+            drop(render_select_dropdown_menu(
+                200.0,
+                ssl_mode_rows,
+                &cp,
+                border_strong,
+            ));
+
+            let ssh_auth_rows: Vec<_> = SshAuthMethod::ALL
+                .into_iter()
+                .map(|method| {
+                    SelectInput::option_row(
+                        SharedString::from(format!("test-ssh-{}", method.display_name())),
+                        method.display_name(),
+                        method == SshAuthMethod::KeyPair,
+                        &cp,
+                    )
+                })
+                .collect();
+            drop(render_select_dropdown_menu(
+                230.0,
+                ssh_auth_rows,
+                &cp,
+                border_strong,
+            ));
+        }
     }
 }
