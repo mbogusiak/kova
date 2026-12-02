@@ -9,6 +9,7 @@
 
 pub mod client;
 pub mod events;
+pub mod project_run;
 pub mod runner;
 
 pub use client::{
@@ -16,6 +17,7 @@ pub use client::{
     BuildTargetCapabilities, BuildTargetIdentifier, select_test_targets, test_params_json,
 };
 pub use events::{BspEvent, BspEventMapper, BspMessageLevel, BspStatusCode};
+pub use project_run::{RunControl, STOP_GRACE, run_project};
 pub use runner::{
     BuildBackend, BuildRequest, TestBackend, TestRunRequest, apply_submodule_scope,
     module_report_dirs, plan_build_backend, plan_test_backend, resolve_submodule_for_file,

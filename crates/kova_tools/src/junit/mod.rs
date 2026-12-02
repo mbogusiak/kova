@@ -5,6 +5,7 @@ pub mod cargo_test_parser;
 pub mod compiler_parser;
 pub mod launch;
 pub mod model;
+pub mod run_launch;
 pub mod stacktrace_parser;
 pub mod xml_report;
 
@@ -20,6 +21,10 @@ pub use launch::{
 pub use model::{
     NodeId, NodeKind, OutputKind, OutputLine, OutputStream, RunState, TestCounts, TestEvent,
     TestFilter, TestId, TestNode, TestOutcome, TestRun, TestStatus, VisibleRow,
+};
+pub use run_launch::{
+    MainClassCandidate, RunEvent, RunKind, RunPlan, RunPlanError, RunStep, detect_run_label,
+    detect_run_plan, scan_main_classes,
 };
 pub use stacktrace_parser::{
     StackFrame, TraceLine, parse_stack_frame, parse_stacktrace, stack_frames,
