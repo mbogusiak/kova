@@ -266,6 +266,8 @@ pub enum ShellAction {
     EditorEscape,
     /// Trigger basic code completion (`Ctrl+Space`).
     CompleteBasic,
+    /// Show Parameter Info tooltip at caret (`Cmd+P` on macOS, `Ctrl+P` on Linux/Windows).
+    ParameterInfo,
     /// Show Quick Documentation popup at caret (`F1` on macOS, `Ctrl+Q` on Linux/Windows).
     QuickDocumentation,
     /// Collapse foldable region at caret (`Cmd+-` / `Ctrl+-`).
@@ -377,6 +379,7 @@ impl ShellAction {
             ids::EDITOR_SAVE => Self::Save,
             ids::EDITOR_ESCAPE => Self::EditorEscape,
             ids::EDITOR_COMPLETE_BASIC => Self::CompleteBasic,
+            ids::EDITOR_PARAMETER_INFO => Self::ParameterInfo,
             ids::EDITOR_QUICK_DOC => Self::QuickDocumentation,
             ids::EDITOR_DUPLICATE_LINE => Self::DuplicateLine,
             ids::EDITOR_DELETE_LINE => Self::DeleteLine,
@@ -1618,6 +1621,21 @@ mod tests {
         assert_eq!(
             press(&mut linux, "ctrl-q", FocusContext::EditorText, false, now),
             DispatchOutcome::Action(ShellAction::QuickDocumentation)
+        );
+    }
+
+    #[test]
+    fn cmd_p_and_ctrl_p_resolve_to_parameter_info() {
+        let now = Instant::now();
+        let mut mac = KeyDispatchLayer::new(Platform::MacOs);
+        assert_eq!(
+            press(&mut mac, "cmd-p", FocusContext::EditorText, false, now),
+            DispatchOutcome::Action(ShellAction::ParameterInfo)
+        );
+        let mut linux = KeyDispatchLayer::new(Platform::Linux);
+        assert_eq!(
+            press(&mut linux, "ctrl-p", FocusContext::EditorText, false, now),
+            DispatchOutcome::Action(ShellAction::ParameterInfo)
         );
     }
 

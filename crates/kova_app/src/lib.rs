@@ -15,6 +15,7 @@ pub mod definition;
 pub mod hover_doc;
 pub mod io;
 pub mod menus;
+pub mod parameter_info;
 pub mod test_runs;
 pub mod theme_watch;
 pub mod updater;
@@ -224,6 +225,13 @@ pub enum AppEvent {
         apply_expanded_dirs: bool,
         /// Optional warning when `session.json` was corrupted and fell back to defaults.
         warning: Option<String>,
+    },
+    /// Parameter Info overload signatures arrived from Level 1/1.5 or Level 2 (`jdt.ls`) (`KOVA-077`).
+    ParameterInfoResolved {
+        /// Request identifier for stale-reply filtering.
+        request_id: u64,
+        /// Resolution outcome.
+        outcome: kova_ui::ParameterInfoOutcome,
     },
 }
 
@@ -926,6 +934,10 @@ pub fn handle_app_event(
             window,
             cx,
         ),
+        AppEvent::ParameterInfoResolved {
+            request_id,
+            outcome,
+        } => shell.apply_parameter_info_result(request_id, outcome, cx),
     }
 }
 
@@ -1639,6 +1651,10 @@ fn install_shell_sinks(
     shell.set_definition_sink(definition::definition_sink(runtime.clone(), events.clone()));
     shell.set_completion_sink(completion::completion_sink(runtime.clone(), events.clone()));
     shell.set_hover_doc_sink(hover_doc::hover_doc_sink(runtime.clone(), events.clone()));
+    shell.set_parameter_info_sink(parameter_info::parameter_info_sink(
+        runtime.clone(),
+        events.clone(),
+    ));
     shell.set_project_host_sink(project_host_sink);
     shell.set_update_host_sink(update_host_sink);
 }

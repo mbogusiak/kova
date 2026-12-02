@@ -532,6 +532,71 @@ impl JdkOnDemandIndex {
         out
     }
 
+    /// Collects visible constructors declared directly on `fqcn` (with optional parameter names
+    /// resolved from `lib/src.zip`), consulting `snapshot` first and falling back to `.jmod`/`.jar`.
+    #[must_use]
+    pub fn collect_constructors(
+        &self,
+        fqcn: &str,
+        snapshot: Option<&JvmIndexSnapshot>,
+    ) -> Vec<JvmCompletionMember> {
+        let (members, from_project_snapshot, from_jdk) = if let Some(snap) = snapshot
+            && let Some(ty) = snap.resolve_fqcn(fqcn)
+        {
+            let is_project = matches!(ty.origin, JvmSourceOrigin::ProjectSource { .. });
+            (snap.members_of(fqcn).to_vec(), is_project, false)
+        } else if let Some(unit) = self.lookup_class(fqcn) {
+            (unit.members, false, true)
+        } else {
+            return Vec::new();
+        };
+
+        let source_params = if from_jdk {
+            self.source_parameter_lists(fqcn)
+        } else {
+            SourceParamTableView(Arc::new(Vec::new()))
+        };
+
+        let mut out = Vec::new();
+        let mut seen_sigs: HashSet<Option<String>> = HashSet::new();
+        for member in members {
+            if member.kind != JvmSymbolKind::Constructor {
+                continue;
+            }
+            let allowed_vis = if from_project_snapshot {
+                member.modifiers.visibility != JvmVisibility::Private
+            } else {
+                member.modifiers.visibility == JvmVisibility::Public
+            };
+            if !allowed_vis {
+                continue;
+            }
+            let (mut params_signature, return_type) =
+                split_display_signature(member.kind, &member.display_signature);
+            if let Some(named) = params_signature
+                .as_deref()
+                .and_then(|p| source_params.match_params(&member.name, p))
+            {
+                params_signature = Some(named);
+            }
+            if !seen_sigs.insert(params_signature.clone()) {
+                continue;
+            }
+            out.push(JvmCompletionMember {
+                owner_fqcn: member.owner_fqcn,
+                name: member.name,
+                kind: member.kind,
+                params_signature,
+                return_type,
+                descriptor: member.descriptor,
+                is_static: false,
+                is_deprecated: member.modifiers.is_deprecated,
+                sort_priority: 0,
+            });
+        }
+        out
+    }
+
     /// Resolves the canonical field type FQCN of `field_name` on `fqcn` (e.g. `java.lang.System`
     /// + `"out"` → `Some("java.io.PrintStream")`).
     #[must_use]
@@ -1169,6 +1234,11 @@ mod tests {
         assert_eq!(names, vec!["length", "toString"]);
         assert_eq!(members[0].sort_priority, 1);
         assert_eq!(members[1].sort_priority, 3);
+
+        let ctors = index.collect_constructors("java.lang.String", Some(&snap));
+        assert_eq!(ctors.len(), 1);
+        assert_eq!(ctors[0].kind, JvmSymbolKind::Constructor);
+        assert_eq!(ctors[0].params_signature.as_deref(), Some("()"));
     }
 
     fn build_class(internal: &str, access: u16, methods: &[(&str, &str, u16)]) -> Vec<u8> {

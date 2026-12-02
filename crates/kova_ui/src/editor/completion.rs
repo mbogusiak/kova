@@ -251,6 +251,18 @@ impl CompletionPopupState {
         &self.prefix
     }
 
+    /// Whether this completion session is a `::` method reference.
+    #[must_use]
+    pub const fn is_method_reference(&self) -> bool {
+        self.is_method_reference
+    }
+
+    /// All unfiltered completion proposals cached for this popup session.
+    #[must_use]
+    pub fn all_proposals(&self) -> &[CompletionProposal] {
+        &self.all_proposals
+    }
+
     /// Currently visible filtered & ranked completion items.
     #[must_use]
     pub fn filtered(&self) -> &[FilteredCompletionItem] {

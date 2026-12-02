@@ -242,6 +242,7 @@ impl WorkspaceShell {
     pub fn open_commit_panel(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let panel = self.ensure_commit_panel(window, cx);
         self.close_completion_popup(cx);
+        self.close_parameter_info(cx);
         self.branches_popup_open = false;
         self.commit_panel_open = true;
         self.ex_line = None;
@@ -395,6 +396,7 @@ impl WorkspaceShell {
     pub fn open_branches_popup(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let popup = self.ensure_branches_popup(window, cx);
         self.close_completion_popup(cx);
+        self.close_parameter_info(cx);
         self.commit_panel_open = false;
         self.branches_popup_open = true;
         self.ex_line = None;

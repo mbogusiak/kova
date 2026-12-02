@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use kova_buffer::BufferSnapshot;
 use kova_core::completion::{CompletionProposal, CompletionTriggerKind};
 use kova_core::hover::{HoverDocTrigger, HoverQuickDoc};
+use kova_core::parameter_info::ParameterInfoSignature;
 
 /// Status-bar message when saving an *Untitled* buffer without a path.
 pub const SAVE_PATH_REQUIRED_MESSAGE: &str = "Save path required (open via `kova <path>`)";
@@ -226,6 +227,54 @@ pub enum HoverDocOutcome {
 
 /// Callback that resolves a [`HoverDocRequest`] off the UI thread (`KOVA-075`).
 pub type HoverDocSink = Arc<dyn Fn(HoverDocRequest) + Send + Sync>;
+
+/// Request to resolve Parameter Info overloads at `cursor_byte` (`KOVA-077`), dispatched to a
+/// host [`ParameterInfoSink`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParameterInfoRequest {
+    /// Monotonic request identifier so stale async replies can be discarded.
+    pub request_id: u64,
+    /// Open workspace root directory, if any.
+    pub project_root: Option<PathBuf>,
+    /// Active document key (project-relative inside workspace, or absolute outside).
+    pub source_path: PathBuf,
+    /// Full text snapshot of the active document.
+    pub source_text: String,
+    /// Caret UTF-8 byte offset inside the call argument list.
+    pub cursor_byte: usize,
+    /// In-memory contents of currently open buffers.
+    pub open_buffers: Vec<(PathBuf, String)>,
+    /// Project-relative paths from the workspace tree.
+    pub workspace_files: Vec<PathBuf>,
+}
+
+/// Outcome returned by the host [`ParameterInfoSink`] for a [`ParameterInfoRequest`] (`KOVA-077`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParameterInfoOutcome {
+    /// Overload signatures resolved for the enclosing call site.
+    Ready {
+        /// UTF-8 byte offset of `(` in `source_text`.
+        open_paren_byte: usize,
+        /// UTF-8 byte offset of the matching `)`, if closed.
+        close_paren_byte: Option<usize>,
+        /// 0-based active parameter index counted from commas before `cursor_byte`.
+        active_param_index: usize,
+        /// Resolved overload signatures.
+        signatures: Vec<ParameterInfoSignature>,
+        /// Preferred active overload index (e.g. from LSP `signatureHelp`).
+        active_signature: Option<usize>,
+        /// `true` when no further asynchronous LSP update will follow.
+        is_final: bool,
+    },
+    /// No enclosing call site or no overload signatures resolved for this stage.
+    Empty {
+        /// `true` when no further asynchronous LSP update will follow.
+        is_final: bool,
+    },
+}
+
+/// Callback that resolves a [`ParameterInfoRequest`] off the UI thread (`KOVA-077`).
+pub type ParameterInfoSink = Arc<dyn Fn(ParameterInfoRequest) + Send + Sync>;
 
 /// Severity of the transient status-bar message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
