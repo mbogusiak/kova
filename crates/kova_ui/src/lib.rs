@@ -7,6 +7,7 @@ pub mod app_menu;
 pub mod controls;
 pub mod database;
 pub mod debugger;
+pub mod diagnostics;
 pub mod dock;
 pub mod document;
 pub mod editor;

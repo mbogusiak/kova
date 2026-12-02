@@ -53,6 +53,7 @@ mod completion;
 mod context_menu;
 mod database;
 mod debug;
+mod diagnostics;
 mod git;
 mod hover_doc;
 mod open_project_modal;
@@ -526,6 +527,8 @@ struct AnalysisResult {
     engine: Option<Arc<SyntaxEngine>>,
     structure: StructureModel,
     problems: Vec<ProblemEntry>,
+    /// Syntax errors as byte-range editor diagnostics (`KOVA-076`).
+    syntax_diagnostics: Vec<kova_core::diagnostics::EditorDiagnostic>,
     /// Highlight / fold / entry-point snapshot pushed to every editor showing the document.
     syntax: Option<Arc<EditorSyntax>>,
 }
@@ -698,6 +701,15 @@ pub struct WorkspaceShell {
     completion_popup: CompletionPopupState,
     completion_scroll: UniformListScrollHandle,
     completion_sink: Option<CompletionSink>,
+    /// Per-document diagnostic tiers (`KOVA-076`).
+    document_diagnostics: diagnostics::DiagnosticsByDocument,
+    /// Merged diagnostics per document, cached for tabs and new editors (`KOVA-076`).
+    merged_diagnostics: HashMap<PathBuf, Vec<kova_core::diagnostics::EditorDiagnostic>>,
+    /// Host resolver for instant local semantic analysis (`KOVA-076`).
+    local_analysis_sink: Option<crate::document::LocalAnalysisSink>,
+    next_local_analysis_request_id: u64,
+    /// Latest local analysis request per document key (stale replies are dropped).
+    pending_local_analysis: HashMap<PathBuf, u64>,
     next_completion_request_id: u64,
     pending_completion_request_id: Option<u64>,
     pending_completion_trigger: Option<CompletionTriggerKind>,
@@ -709,6 +721,8 @@ pub struct WorkspaceShell {
     pending_hover_doc_request_id: Option<u64>,
     pending_hover_doc_trigger: Option<HoverDocTrigger>,
     pending_hover_doc_anchor_byte: Option<usize>,
+    /// Hovered identifier or diagnostic span of the pending request (`KOVA-076`).
+    pending_hover_doc_range: Option<Range<usize>>,
     hover_doc_scroll: ScrollHandle,
     hover_doc_card_hovered: bool,
     hover_doc_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -918,6 +932,11 @@ impl WorkspaceShell {
             completion_popup: CompletionPopupState::new(),
             completion_scroll: UniformListScrollHandle::new(),
             completion_sink: None,
+            document_diagnostics: HashMap::new(),
+            merged_diagnostics: HashMap::new(),
+            local_analysis_sink: None,
+            next_local_analysis_request_id: 1,
+            pending_local_analysis: HashMap::new(),
             next_completion_request_id: 1,
             pending_completion_request_id: None,
             pending_completion_trigger: None,
@@ -928,6 +947,7 @@ impl WorkspaceShell {
             pending_hover_doc_request_id: None,
             pending_hover_doc_trigger: None,
             pending_hover_doc_anchor_byte: None,
+            pending_hover_doc_range: None,
             hover_doc_scroll: ScrollHandle::new(),
             hover_doc_card_hovered: false,
             hover_doc_bounds: Rc::new(Cell::new(None)),
@@ -1208,6 +1228,7 @@ impl WorkspaceShell {
         let engine = self.syntax_engine.clone();
         let executor = cx.background_executor().clone();
         let file_label = path.to_string_lossy().into_owned();
+        let diag_key = path.clone();
         self.analysis_task = Some(cx.spawn(async move |this, cx| {
             if !debounce.is_zero() {
                 executor.timer(debounce).await;
@@ -1220,13 +1241,12 @@ impl WorkspaceShell {
                     this.syntax_engine = result.engine;
                 }
                 this.structure = result.structure;
-                if let Some(document) = document.as_ref() {
-                    this.sync_editor_diagnostics_from_problems(document, &result.problems, cx);
-                }
                 this.bottom_panel.set_problems(result.problems);
                 if let (Some(document), Some(syntax)) = (document.as_ref(), result.syntax) {
                     this.push_editor_syntax(document, Some(&syntax), cx);
                 }
+                this.set_syntax_diagnostics(&diag_key, result.syntax_diagnostics, cx);
+                this.request_local_analysis(&diag_key);
                 cx.notify();
             })
             .ok();
@@ -1693,6 +1713,7 @@ impl WorkspaceShell {
     /// Clears previous compiler/build diagnostics while preserving active editor syntax problems.
     pub fn clear_build_problems(&mut self, cx: &mut Context<'_, Self>) {
         self.bottom_panel.clear_build_problems();
+        self.clear_build_diagnostics(cx);
         cx.notify();
     }
 
@@ -1703,10 +1724,8 @@ impl WorkspaceShell {
         problems: Vec<ProblemEntry>,
         cx: &mut Context<'_, Self>,
     ) {
-        if let Some(doc) = self.documents.get(Path::new(file)) {
-            self.sync_editor_diagnostics_from_problems(doc, &problems, cx);
-        }
-        self.bottom_panel.set_build_problems(file, problems);
+        self.bottom_panel.set_build_problems(file, problems.clone());
+        self.set_build_diagnostics(file, problems, cx);
         cx.notify();
     }
 
@@ -2378,8 +2397,12 @@ impl WorkspaceShell {
             let (font_family, font_size) = editor_font(&self.applied_settings);
             let is_read_only = self.read_only_docs.contains(rel_path);
             let lang_hint = SourceLanguageKind::from_path(rel_path);
+            let initial_diagnostics = self.initial_editor_diagnostics(rel_path);
             let editor = cx.new(|cx| {
                 let mut editor = EditorView::with_shared_buffer(buffer.clone(), cx);
+                editor
+                    .set_diagnostics(diagnostics::to_inline_diagnostics(&initial_diagnostics), cx);
+                editor.set_highlight_diagnostics(initial_diagnostics, cx);
                 editor.set_vim_enabled(vim_enabled, cx);
                 editor.set_font(&font_family, font_size, cx);
                 editor.set_language_hint(lang_hint);
@@ -2563,6 +2586,7 @@ impl WorkspaceShell {
             .retain(|path| documents.contains_key(path));
         self.query_consoles
             .retain(|path, _| documents.contains_key(path));
+        self.prune_document_diagnostics();
     }
 
     // ---------------------------------------------------------------------------------------
@@ -7471,6 +7495,13 @@ impl WorkspaceShell {
         } else {
             el.text_color(p.text_muted).hover(|s| s.bg(p.hover))
         };
+        if let Some(color) = tab
+            .path
+            .as_deref()
+            .and_then(|path| self.tab_diagnostic_color(path, cx))
+        {
+            el = el.text_color(color);
+        }
         let badge = div()
             .id(SharedString::from(format!(
                 "tab-close-{}-{}",
@@ -8460,6 +8491,7 @@ fn analyze_document(
             engine: None,
             structure: StructureModel::default(),
             problems: Vec::new(),
+            syntax_diagnostics: Vec::new(),
             syntax: None,
         };
     };
@@ -8468,13 +8500,17 @@ fn analyze_document(
             engine,
             structure: StructureModel::default(),
             problems: Vec::new(),
+            syntax_diagnostics: Vec::new(),
             syntax: None,
         };
     };
     let outline = kova_syntax::extract_structure(&tree, snapshot);
     let structure = StructureModel::from_outline(&outline);
 
-    let problems = kova_syntax::collect_syntax_diagnostics(&tree, MAX_SYNTAX_PROBLEMS)
+    let raw_diagnostics = kova_syntax::collect_syntax_diagnostics(&tree, MAX_SYNTAX_PROBLEMS);
+    let syntax_diagnostics =
+        crate::diagnostics::syntax_to_editor_diagnostics(&snapshot.text(), &raw_diagnostics);
+    let problems = raw_diagnostics
         .into_iter()
         .map(|diagnostic| ProblemEntry {
             file: file_label.to_owned(),
@@ -8494,6 +8530,7 @@ fn analyze_document(
         engine,
         structure,
         problems,
+        syntax_diagnostics,
         syntax,
     }
 }

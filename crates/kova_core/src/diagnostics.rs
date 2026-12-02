@@ -138,6 +138,13 @@ pub trait SymbolTypeResolver {
 
     /// Returns `true` when `simple_name` is declared in the workspace under `package_name`.
     fn has_workspace_type(&self, package_name: Option<&str>, simple_name: &str) -> bool;
+
+    /// Returns `true` when the host enumerated the workspace's declared types, so an unknown
+    /// capitalized name cannot be a same-package type from an unopened file. When `false`
+    /// (default), unresolved type names are never flagged.
+    fn knows_workspace_types(&self) -> bool {
+        false
+    }
 }
 
 /// Default no-op [`SymbolTypeResolver`] relying solely on `kova_core`'s built-in JDK fallback
@@ -304,7 +311,20 @@ pub fn analyze_local_diagnostics(
         resolver,
         max_diagnostics: ctx.max_diagnostics,
         out: Vec::new(),
+        uses_lombok: false,
+        has_lombok_log: false,
+        lambda_params: collect_lambda_param_names(text, &tokens),
+        declared_names: collect_declared_names(text, &tokens, ctx.language),
     };
+    analyzer.uses_lombok = analyzer
+        .imports
+        .iter()
+        .any(|imp| imp.path.starts_with("lombok."));
+    analyzer.has_lombok_log = tokens.windows(2).any(|pair| {
+        pair[0].kind == TokKind::At
+            && pair[1].kind == TokKind::Ident
+            && LOMBOK_LOG_ANNOTATIONS.contains(&pair[1].text(text))
+    });
     analyzer.analyze();
     analyzer.out
 }
@@ -716,10 +736,11 @@ fn collect_file_declarations(
         }
 
         if is_type_decl_keyword(word, lang)
-            && !matches!(
-                tokens.get(idx.wrapping_sub(1)).map(|t| t.kind),
-                Some(TokKind::At)
-            )
+            && (word == "interface"
+                || !matches!(
+                    tokens.get(idx.wrapping_sub(1)).map(|t| t.kind),
+                    Some(TokKind::At)
+                ))
             && let Some(name_tok) = tokens.get(idx + 1)
             && name_tok.kind == TokKind::Ident
         {
@@ -760,6 +781,156 @@ fn collect_file_declarations(
 
     decls
 }
+
+/// Members every Java/Kotlin enum declares implicitly (`values()`, `name()`, ...).
+const ENUM_IMPLICIT_MEMBERS: &[&str] = &[
+    "values",
+    "valueOf",
+    "name",
+    "ordinal",
+    "compareTo",
+    "getDeclaringClass",
+    "describeConstable",
+    "entries",
+];
+
+/// `java.lang.Object` members inherited by every local type.
+const OBJECT_MEMBERS: &[&str] = &[
+    "toString",
+    "equals",
+    "hashCode",
+    "getClass",
+    "notify",
+    "notifyAll",
+    "wait",
+    "clone",
+    "finalize",
+];
+
+/// Public `java.lang` types, implicitly imported in every Java/Kotlin file, recognised even when
+/// no JDK index is available.
+const JAVA_LANG_TYPES: &[&str] = &[
+    "AbstractMethodError",
+    "Appendable",
+    "ArithmeticException",
+    "ArrayIndexOutOfBoundsException",
+    "ArrayStoreException",
+    "AssertionError",
+    "AutoCloseable",
+    "Boolean",
+    "BootstrapMethodError",
+    "Byte",
+    "CharSequence",
+    "Character",
+    "Class",
+    "ClassCastException",
+    "ClassCircularityError",
+    "ClassFormatError",
+    "ClassLoader",
+    "ClassNotFoundException",
+    "ClassValue",
+    "CloneNotSupportedException",
+    "Cloneable",
+    "Comparable",
+    "Deprecated",
+    "Double",
+    "Enum",
+    "EnumConstantNotPresentException",
+    "Error",
+    "Exception",
+    "ExceptionInInitializerError",
+    "Float",
+    "FunctionalInterface",
+    "IllegalAccessError",
+    "IllegalAccessException",
+    "IllegalArgumentException",
+    "IllegalCallerException",
+    "IllegalMonitorStateException",
+    "IllegalStateException",
+    "IllegalThreadStateException",
+    "IncompatibleClassChangeError",
+    "IndexOutOfBoundsException",
+    "InheritableThreadLocal",
+    "InstantiationError",
+    "InstantiationException",
+    "Integer",
+    "InternalError",
+    "InterruptedException",
+    "Iterable",
+    "LayerInstantiationException",
+    "LinkageError",
+    "Long",
+    "MatchException",
+    "Math",
+    "Module",
+    "ModuleLayer",
+    "NegativeArraySizeException",
+    "NoClassDefFoundError",
+    "NoSuchFieldError",
+    "NoSuchFieldException",
+    "NoSuchMethodError",
+    "NoSuchMethodException",
+    "NullPointerException",
+    "Number",
+    "NumberFormatException",
+    "Object",
+    "OutOfMemoryError",
+    "Override",
+    "Package",
+    "Process",
+    "ProcessBuilder",
+    "ProcessHandle",
+    "Readable",
+    "Record",
+    "ReflectiveOperationException",
+    "Runnable",
+    "Runtime",
+    "RuntimeException",
+    "RuntimePermission",
+    "SafeVarargs",
+    "ScopedValue",
+    "SecurityException",
+    "SecurityManager",
+    "Short",
+    "StackOverflowError",
+    "StackTraceElement",
+    "StackWalker",
+    "StrictMath",
+    "String",
+    "StringBuffer",
+    "StringBuilder",
+    "StringIndexOutOfBoundsException",
+    "StringTemplate",
+    "SuppressWarnings",
+    "System",
+    "Thread",
+    "ThreadDeath",
+    "ThreadGroup",
+    "ThreadLocal",
+    "Throwable",
+    "TypeNotPresentException",
+    "UnknownError",
+    "UnsatisfiedLinkError",
+    "UnsupportedClassVersionError",
+    "UnsupportedOperationException",
+    "VerifyError",
+    "VirtualMachineError",
+    "Void",
+    "WrongThreadException",
+];
+
+/// Lombok logger annotations that inject a `log` field.
+const LOMBOK_LOG_ANNOTATIONS: &[&str] = &[
+    "Slf4j",
+    "XSlf4j",
+    "Log",
+    "Log4j",
+    "Log4j2",
+    "CommonsLog",
+    "JBossLog",
+    "Flogger",
+    "CustomLog",
+];
 
 fn try_collect_enum_constant(
     tokens: &[Token],
@@ -807,6 +978,11 @@ fn parse_type_declaration(
     decls.type_members.entry(type_name.clone()).or_default();
     if kw == "enum" {
         enum_classes.insert(type_name.clone());
+        let members = decls.type_members.entry(type_name.clone()).or_default();
+        for implicit in ENUM_IMPLICIT_MEMBERS {
+            members.insert((*implicit).to_owned());
+            decls.all_declared_members.insert((*implicit).to_owned());
+        }
     }
 
     let mut scan = idx + 2;
@@ -1112,6 +1288,15 @@ struct LocalSymbolAnalyzer<'a> {
     resolver: &'a dyn SymbolTypeResolver,
     max_diagnostics: usize,
     out: Vec<EditorDiagnostic>,
+    /// File uses Lombok, whose generated members (`getX()`, `builder()`) are invisible here.
+    uses_lombok: bool,
+    /// File has a Lombok logger annotation injecting `log`.
+    has_lombok_log: bool,
+    /// Every lambda parameter name declared anywhere in the file (`x ->`, `(a, b) ->`).
+    lambda_params: HashSet<String>,
+    /// Coarse file-wide set of names seen in any declaring position (safety net for the
+    /// structural scope tracker).
+    declared_names: HashSet<String>,
 }
 
 struct AnalyzeState {
@@ -1491,7 +1676,11 @@ impl LocalSymbolAnalyzer<'_> {
         }
 
         // Lambda parameter list `(a, b) -> ...` (before seeing `->`): skip flagging `a` / `b`
-        if is_inside_arrow_lambda_params(self.tokens, idx) {
+        if self.lambda_params.contains(root)
+            || self.declared_names.contains(root)
+            || is_annotation_named_arg(self.tokens, idx)
+            || is_inside_arrow_lambda_params(self.tokens, idx)
+        {
             return idx + 1;
         }
 
@@ -1507,6 +1696,10 @@ impl LocalSymbolAnalyzer<'_> {
         // (`org.example.Foo` where resolver doesn't have dependency jars loaded), don't flag
         // intermediate package identifiers as unresolved.
         if !is_capitalized(root) && looks_like_package_qualified_type(self.text, self.tokens, idx) {
+            return self.skip_unknown_chain(idx + 1);
+        }
+
+        if !self.may_flag_unresolved(root) {
             return self.skip_unknown_chain(idx + 1);
         }
 
@@ -1620,10 +1813,21 @@ impl LocalSymbolAnalyzer<'_> {
 
     fn check_type_ref(&mut self, tok: &Token, scopes: &[ScopeFrame]) {
         let name = tok.text(self.text);
+        // `Outer.Inner` qualified type: the nested member cannot be checked lexically.
+        if self.text[..tok.range.start.min(self.text.len())]
+            .trim_end()
+            .ends_with('.')
+        {
+            return;
+        }
         if is_keyword_or_primitive(name, self.language)
             || is_type_param_in_scopes(name, scopes)
             || self.summary.types.contains(name)
             || self.resolve_type_fqcn(name).is_some()
+            || self.is_known_static_import(name)
+            || self.lambda_params.contains(name)
+            || self.declared_names.contains(name)
+            || !self.may_flag_unresolved(name)
         {
             return;
         }
@@ -1690,7 +1894,10 @@ impl LocalSymbolAnalyzer<'_> {
             return Some(format!("{pkg}.{simple}"));
         }
         let java_lang = format!("java.lang.{simple}");
-        if self.resolver.has_type(&java_lang) || has_builtin_jdk_type(&java_lang) {
+        if JAVA_LANG_TYPES.contains(&simple)
+            || self.resolver.has_type(&java_lang)
+            || has_builtin_jdk_type(&java_lang)
+        {
             return Some(java_lang);
         }
         if let Some(builtin) = resolve_builtin_jdk_fqcn(simple, &self.imports)
@@ -1714,8 +1921,13 @@ impl LocalSymbolAnalyzer<'_> {
         // Local file class members
         let simple = owner_fqcn.rsplit('.').next().unwrap_or(owner_fqcn);
         if let Some(members) = self.summary.type_members.get(simple) {
-            if members.contains(member) {
+            if members.contains(member) || OBJECT_MEMBERS.contains(&member) {
                 return Some(true);
+            }
+            // Kotlin extensions/companions and Lombok-generated members are invisible to a
+            // lexical scan: never claim a local member is missing there.
+            if self.language == SourceLanguageKind::Kotlin || self.uses_lombok {
+                return None;
             }
             if !self.summary.has_uninspectable_super.contains(simple) {
                 if let Some(supers) = self.summary.class_supers.get(simple) {
@@ -1759,6 +1971,9 @@ impl LocalSymbolAnalyzer<'_> {
 
     fn is_known_enclosing_member(&self, ident: &str, scopes: &[ScopeFrame]) -> bool {
         if self.summary.all_declared_members.contains(ident) {
+            return true;
+        }
+        if ident == "log" && self.has_lombok_log {
             return true;
         }
         for frame in scopes.iter().rev() {
@@ -1811,6 +2026,34 @@ impl LocalSymbolAnalyzer<'_> {
                         self.resolver.has_member_on_type(owner, ident, true) == Some(true)
                     }))
         })
+    }
+
+    /// Zero-false-positive gate applied before flagging an unresolved root identifier or type.
+    ///
+    /// - Kotlin: lowercase names may be extension members, scope-function receivers or
+    ///   same-package top-level declarations, so only type names are ever flagged.
+    /// - Capitalized names may be same-package types from unopened files or members of
+    ///   non-static wildcard imports, so they are flagged only when the host enumerated the
+    ///   workspace types and no on-demand (`.*`) type import exists.
+    fn may_flag_unresolved(&self, name: &str) -> bool {
+        // Lombok generates `FooBuilder` types and accessors (`getX()`) invisible to this scan.
+        if self.uses_lombok
+            && (name.ends_with("Builder")
+                || ["get", "set", "is", "with", "builder", "toBuilder"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix)))
+        {
+            return false;
+        }
+        if is_capitalized(name) {
+            self.resolver.knows_workspace_types()
+                && !self
+                    .imports
+                    .iter()
+                    .any(|imp| !imp.is_static && imp.is_wildcard)
+        } else {
+            self.language != SourceLanguageKind::Kotlin
+        }
     }
 
     fn has_static_wildcard_import(&self) -> bool {
@@ -2009,54 +2252,129 @@ fn is_keyword_or_primitive(word: &str, lang: SourceLanguageKind) -> bool {
     }
 }
 
+/// Types from Kotlin's default imports (`kotlin.*`, `kotlin.annotation.*`, `kotlin.jvm.*`, ...)
+/// beyond the core built-ins.
+const KOTLIN_DEFAULT_IMPORT_TYPES: &[&str] = &[
+    "Suppress",
+    "Deprecated",
+    "DeprecationLevel",
+    "ReplaceWith",
+    "PublishedApi",
+    "OptIn",
+    "RequiresOptIn",
+    "DslMarker",
+    "BuilderInference",
+    "JvmStatic",
+    "JvmField",
+    "JvmOverloads",
+    "JvmName",
+    "JvmInline",
+    "JvmRecord",
+    "JvmSuppressWildcards",
+    "JvmWildcard",
+    "JvmDefault",
+    "Throws",
+    "Volatile",
+    "Synchronized",
+    "Transient",
+    "Strictfp",
+    "Target",
+    "Retention",
+    "Repeatable",
+    "MustBeDocumented",
+    "AnnotationTarget",
+    "AnnotationRetention",
+    "Lazy",
+    "LazyThreadSafetyMode",
+    "Pair",
+    "Triple",
+    "Result",
+    "KotlinVersion",
+    "UInt",
+    "ULong",
+    "UShort",
+    "UByte",
+    "Sequence",
+    "IntRange",
+    "LongRange",
+    "CharRange",
+    "ClosedRange",
+    "Regex",
+    "MatchResult",
+    "Comparator",
+    "Function",
+    "Annotation",
+    "Enum",
+    "Array",
+    "IntArray",
+    "LongArray",
+    "ByteArray",
+    "ShortArray",
+    "CharArray",
+    "FloatArray",
+    "DoubleArray",
+    "BooleanArray",
+    "ArrayList",
+    "HashMap",
+    "HashSet",
+    "LinkedHashMap",
+    "LinkedHashSet",
+    "Iterator",
+    "MutableIterator",
+    "ListIterator",
+    "Grouping",
+    "IndexedValue",
+];
+
 fn is_kotlin_builtin_type(word: &str) -> bool {
-    matches!(
-        word,
-        "Any"
-            | "Unit"
-            | "Nothing"
-            | "Boolean"
-            | "Byte"
-            | "Short"
-            | "Int"
-            | "Long"
-            | "Float"
-            | "Double"
-            | "Char"
-            | "String"
-            | "CharSequence"
-            | "Number"
-            | "Throwable"
-            | "Exception"
-            | "Error"
-            | "Comparable"
-            | "Iterable"
-            | "Collection"
-            | "MutableCollection"
-            | "List"
-            | "MutableList"
-            | "Set"
-            | "MutableSet"
-            | "Map"
-            | "MutableMap"
-            | "Pair"
-            | "Triple"
-            | "Array"
-            | "IntArray"
-            | "LongArray"
-            | "BooleanArray"
-            | "ByteArray"
-            | "CharArray"
-            | "FloatArray"
-            | "DoubleArray"
-            | "ShortArray"
-            | "Sequence"
-            | "Result"
-            | "Lazy"
-            | "Regex"
-            | "MatchResult"
-            | "Function"
-    )
+    KOTLIN_DEFAULT_IMPORT_TYPES.contains(&word)
+        || matches!(
+            word,
+            "Any"
+                | "Unit"
+                | "Nothing"
+                | "Boolean"
+                | "Byte"
+                | "Short"
+                | "Int"
+                | "Long"
+                | "Float"
+                | "Double"
+                | "Char"
+                | "String"
+                | "CharSequence"
+                | "Number"
+                | "Throwable"
+                | "Exception"
+                | "Error"
+                | "Comparable"
+                | "Iterable"
+                | "Collection"
+                | "MutableCollection"
+                | "List"
+                | "MutableList"
+                | "Set"
+                | "MutableSet"
+                | "Map"
+                | "MutableMap"
+                | "Pair"
+                | "Triple"
+                | "Array"
+                | "IntArray"
+                | "LongArray"
+                | "BooleanArray"
+                | "ByteArray"
+                | "CharArray"
+                | "FloatArray"
+                | "DoubleArray"
+                | "ShortArray"
+                | "Sequence"
+                | "Result"
+                | "Lazy"
+                | "Regex"
+                | "MatchResult"
+                | "Function"
+        )
 }
 
 fn is_kotlin_builtin_symbol(word: &str) -> bool {
@@ -2118,6 +2436,153 @@ fn looks_like_package_qualified_type(src: &str, tokens: &[Token], idx: usize) ->
         cur += 2;
     }
     false
+}
+
+/// Collects every lambda parameter name in the file: `x ->`, `(a, b) ->` and typed
+/// `(String a, int b) ->` forms (the last identifier before each `,` / `)`).
+fn collect_lambda_param_names(src: &str, tokens: &[Token]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for (arrow, tok) in tokens.iter().enumerate() {
+        if tok.kind != TokKind::Arrow || arrow == 0 {
+            continue;
+        }
+        let prev = &tokens[arrow - 1];
+        if prev.kind == TokKind::Ident {
+            names.insert(prev.text(src).to_owned());
+            continue;
+        }
+        if prev.kind != TokKind::RParen {
+            continue;
+        }
+        let mut i = arrow - 1;
+        let mut last_ident: Option<&str> = None;
+        while i > 0 {
+            i -= 1;
+            match tokens[i].kind {
+                TokKind::Ident => {
+                    if last_ident.is_none() {
+                        last_ident = Some(tokens[i].text(src));
+                    }
+                }
+                TokKind::Comma | TokKind::LParen => {
+                    if let Some(name) = last_ident.take() {
+                        names.insert(name.to_owned());
+                    }
+                    if tokens[i].kind == TokKind::LParen {
+                        break;
+                    }
+                }
+                TokKind::Dot | TokKind::LAngle | TokKind::RAngle | TokKind::At => {}
+                _ => break,
+            }
+        }
+    }
+    names
+}
+
+/// Returns `true` for `name` in `@Ann(name = ...)` / `@Ann(a = 1, name = ...)`.
+fn is_annotation_named_arg(tokens: &[Token], idx: usize) -> bool {
+    tokens.get(idx + 1).is_some_and(|t| t.kind == TokKind::Eq)
+        && idx > 0
+        && matches!(tokens[idx - 1].kind, TokKind::LParen | TokKind::Comma)
+}
+
+/// Collects every identifier that appears in a declaring position anywhere in the file:
+///
+/// - `Type name =`, `Type name;`, `Type name,`, `Type name)`, `Type name(`, `Type name:`,
+///   `class Name {`, `record Name(` (preceded by a non-keyword identifier, `>`, `]` or a type
+///   declaration keyword),
+/// - generic type parameters `<T>`, `<K, V>`, `<S extends X>`,
+/// - enum-constant-like `NAME(`, `NAME,`, `NAME;` following `{` or `,`,
+/// - Kotlin `val` / `var` / `fun` / `object` names.
+fn collect_declared_names(
+    src: &str,
+    tokens: &[Token],
+    lang: SourceLanguageKind,
+) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        if tok.kind != TokKind::Ident {
+            continue;
+        }
+        let name = tok.text(src);
+        let prev = i.checked_sub(1).map(|p| &tokens[p]);
+        let next = tokens.get(i + 1).map(|t| t.kind);
+        let declaring_follower = matches!(
+            next,
+            Some(
+                TokKind::Eq
+                    | TokKind::Semi
+                    | TokKind::Comma
+                    | TokKind::RParen
+                    | TokKind::LParen
+                    | TokKind::Colon
+                    | TokKind::LBrace
+                    | TokKind::LAngle
+                    | TokKind::LBracket
+            )
+        );
+        let Some(prev) = prev else {
+            continue;
+        };
+        match prev.kind {
+            TokKind::Ident => {
+                let p = prev.text(src);
+                let keyword_prev = is_keyword_or_primitive(p, lang)
+                    && !is_type_decl_keyword(p, lang)
+                    && !matches!(
+                        p,
+                        "val"
+                            | "var"
+                            | "fun"
+                            | "int"
+                            | "long"
+                            | "short"
+                            | "byte"
+                            | "char"
+                            | "boolean"
+                            | "double"
+                            | "float"
+                            | "void"
+                            | "final"
+                    );
+                if declaring_follower && !keyword_prev {
+                    names.insert(name.to_owned());
+                }
+            }
+            TokKind::RAngle | TokKind::RBracket | TokKind::Question => {
+                if declaring_follower {
+                    names.insert(name.to_owned());
+                }
+            }
+            TokKind::LAngle | TokKind::Comma
+                if matches!(next, Some(TokKind::RAngle | TokKind::Comma))
+                    && name.len() <= 2
+                    && name.starts_with(|c: char| c.is_ascii_uppercase()) =>
+            {
+                names.insert(name.to_owned());
+            }
+            TokKind::LAngle | TokKind::Comma
+                if tokens
+                    .get(i + 1)
+                    .is_some_and(|t| t.kind == TokKind::Ident && t.text(src) == "extends") =>
+            {
+                names.insert(name.to_owned());
+            }
+            TokKind::LBrace | TokKind::Comma | TokKind::RParen
+                if matches!(
+                    next,
+                    Some(TokKind::LParen | TokKind::Comma | TokKind::Semi | TokKind::LBrace)
+                ) && name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') =>
+            {
+                names.insert(name.to_owned());
+            }
+            _ => {}
+        }
+    }
+    names
 }
 
 fn is_inside_arrow_lambda_params(tokens: &[Token], idx: usize) -> bool {
@@ -2431,6 +2896,10 @@ mod tests {
         fn has_workspace_type(&self, _package_name: Option<&str>, _simple_name: &str) -> bool {
             false
         }
+
+        fn knows_workspace_types(&self) -> bool {
+            true
+        }
     }
 
     #[test]
@@ -2524,7 +2993,7 @@ public final class KovaApplication {
     }
 
     #[test]
-    fn kotlin_declarations_named_args_and_unresolved_symbol() {
+    fn kotlin_flags_unresolved_types_but_never_lowercase_receiver_members() {
         let src = "\
 package dev.kova.demo
 
@@ -2532,6 +3001,8 @@ class Greeter(val prefix: String) {
     fun greet(target: String): String {
         val msg = listOf(prefix, target)
         println(msg)
+        val other: MissingType? = null
+        project.parentFile.writeText(\"x\")
         return missingIdent
     }
 }
@@ -2540,9 +3011,76 @@ class Greeter(val prefix: String) {
             language: SourceLanguageKind::Kotlin,
             ..LocalAnalysisContext::default()
         };
-        let diags = analyze_local_diagnostics(src, &ctx, &NoopSymbolTypeResolver);
-        assert_eq!(diags.len(), 1);
-        assert_eq!(&src[diags[0].range.clone()], "missingIdent");
+        let diags = analyze_local_diagnostics(src, &ctx, &TestResolver::new());
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(&src[diags[0].range.clone()], "MissingType");
+    }
+
+    #[test]
+    fn enums_annotations_and_lombok_have_zero_false_positives() {
+        let src = "\
+package dev.kova.demo;
+import java.util.Arrays;
+import lombok.Getter;
+import lombok.extern.slf4j.Slf4j;
+
+@Slf4j
+@Getter
+public enum Color {
+    RED, GREEN;
+    private final String label = \"x\";
+
+    public static boolean exists(String value) {
+        log.info(\"checking {}\", value);
+        return Arrays.stream(values()).map(Color::name).anyMatch(n -> n.equals(value));
+    }
+
+    public String describe() {
+        return RED.getLabel() + Color.valueOf(\"RED\").ordinal() + this.toString();
+    }
+}
+
+@interface Marker {
+    String value() default \"\";
+}
+";
+        let ctx = LocalAnalysisContext {
+            language: SourceLanguageKind::Java,
+            ..LocalAnalysisContext::default()
+        };
+        let diags = analyze_local_diagnostics(src, &ctx, &TestResolver::new());
+        assert_eq!(diags, Vec::new());
+    }
+
+    #[test]
+    fn unknown_types_are_not_flagged_without_workspace_index_or_with_wildcard_imports() {
+        let src = "\
+package dev.kova.demo;
+class A {
+    void f() {
+        SamePackageType t = SamePackageType.create();
+    }
+}
+";
+        let ctx = LocalAnalysisContext {
+            language: SourceLanguageKind::Java,
+            ..LocalAnalysisContext::default()
+        };
+        assert_eq!(
+            analyze_local_diagnostics(src, &ctx, &NoopSymbolTypeResolver),
+            Vec::new()
+        );
+        let wildcard = src.replace("class A", "import org.example.*;\nclass A");
+        assert_eq!(
+            analyze_local_diagnostics(&wildcard, &ctx, &TestResolver::new()),
+            Vec::new()
+        );
+        let flagged = analyze_local_diagnostics(src, &ctx, &TestResolver::new());
+        assert!(
+            flagged
+                .iter()
+                .any(|d| &src[d.range.clone()] == "SamePackageType")
+        );
     }
 
     #[test]

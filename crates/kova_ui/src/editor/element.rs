@@ -407,7 +407,7 @@ impl Element for EditorCanvasElement {
             );
 
             let syntax = editor.syntax().cloned();
-            let diagnostics = editor.diagnostics().to_vec();
+            let diagnostics = editor.highlight_diagnostics().to_vec();
             let diagnostic_ticks = editor.scrollbar_diagnostic_ticks(total_lines);
             let mut highlight = HighlightCtx {
                 syntax: syntax.as_deref(),
@@ -702,25 +702,7 @@ impl Element for EditorCanvasElement {
                 quad.corner_radii = px(SCROLLBAR_THUMB_RADIUS_PX).into();
                 window.paint_quad(quad);
             }
-            if !prepaint.diagnostic_ticks.is_empty() {
-                let track_h = (f32::from(bounds.size.height) - 2.0).max(0.0);
-                let tick_x = bounds.origin.x + bounds.size.width
-                    - px(SCROLLBAR_RIGHT_MARGIN_PX + SCROLLBAR_THUMB_WIDTH_PX + 1.0);
-                let tick_w = px(SCROLLBAR_THUMB_WIDTH_PX + 2.0);
-                let err_color = hsla_from_rgba(theme.editor().diagnostic_error);
-                let warn_color = hsla_from_rgba(theme.editor().diagnostic_warning);
-                for tick in &prepaint.diagnostic_ticks {
-                    let y = bounds.origin.y + px((tick.y_fraction * track_h).clamp(0.0, track_h));
-                    let color = match tick.severity {
-                        DiagnosticSeverity::Error => err_color,
-                        DiagnosticSeverity::Warning | DiagnosticSeverity::Info => warn_color,
-                    };
-                    window.paint_quad(fill(
-                        Bounds::new(point(tick_x, y), size(tick_w, px(2.0))),
-                        color,
-                    ));
-                }
-            }
+            paint_diagnostic_ticks(&prepaint.diagnostic_ticks, bounds, &theme, window);
         });
 
         if let Some(hitbox) = prepaint.hover_link_hitbox.as_ref() {
@@ -728,6 +710,35 @@ impl Element for EditorCanvasElement {
         }
         self.register_input_handlers(bounds, window, cx);
         register_hover_refresh(prepaint, window);
+    }
+}
+
+/// Paints `2 px` diagnostic tick marks along the scrollbar track (`KOVA-076`).
+fn paint_diagnostic_ticks(
+    ticks: &[ScrollbarDiagnosticTick],
+    bounds: Bounds<Pixels>,
+    theme: &KovaTheme,
+    window: &mut Window,
+) {
+    if ticks.is_empty() {
+        return;
+    }
+    let track_h = (f32::from(bounds.size.height) - 2.0).max(0.0);
+    let tick_x = bounds.origin.x + bounds.size.width
+        - px(SCROLLBAR_RIGHT_MARGIN_PX + SCROLLBAR_THUMB_WIDTH_PX + 1.0);
+    let tick_w = px(SCROLLBAR_THUMB_WIDTH_PX + 2.0);
+    let err_color = hsla_from_rgba(theme.editor().diagnostic_error);
+    let warn_color = hsla_from_rgba(theme.editor().diagnostic_warning);
+    for tick in ticks {
+        let y = bounds.origin.y + px((tick.y_fraction * track_h).clamp(0.0, track_h));
+        let color = match tick.severity {
+            DiagnosticSeverity::Error => err_color,
+            DiagnosticSeverity::Warning | DiagnosticSeverity::Info => warn_color,
+        };
+        window.paint_quad(fill(
+            Bounds::new(point(tick_x, y), size(tick_w, px(2.0))),
+            color,
+        ));
     }
 }
 
@@ -1373,7 +1384,7 @@ fn collect_diagnostic_squiggles(
     out: &mut Overlays,
 ) {
     let lh = geom.line_height_px;
-    for diag in editor.diagnostics() {
+    for diag in editor.diagnostics().iter().filter(|d| d.squiggle) {
         for line in visible {
             if line.row != diag.row {
                 continue;
@@ -1694,27 +1705,26 @@ fn shape_visible_line(
         // falling back to plain segments on the current snapshot so Build/LSP diagnostics render
         // even before Tree-sitter finishes or on plain files.
         let line_start = highlight.syntax.and_then(|s| s.line_start_byte(row));
-        let mut segments = match line_start {
-            Some(line_start) => segment_line_styles(
+        let mut segments = if let Some(line_start) = line_start {
+            segment_line_styles(
                 line_str,
                 line_start,
                 byte_range.clone(),
                 highlight.spans(),
                 tokens,
                 default_fg,
-            ),
-            None => {
-                let win_start = floor_char_boundary(line_str, byte_range.start);
-                let win_end = floor_char_boundary(line_str, byte_range.end).max(win_start);
-                if win_start < win_end {
-                    vec![StyledSegment {
-                        byte_range: win_start..win_end,
-                        style: SyntaxStyle::new(default_fg),
-                        wavy_underline: None,
-                    }]
-                } else {
-                    Vec::new()
-                }
+            )
+        } else {
+            let win_start = floor_char_boundary(line_str, byte_range.start);
+            let win_end = floor_char_boundary(line_str, byte_range.end).max(win_start);
+            if win_start < win_end {
+                vec![StyledSegment {
+                    byte_range: win_start..win_end,
+                    style: SyntaxStyle::new(default_fg),
+                    wavy_underline: None,
+                }]
+            } else {
+                Vec::new()
             }
         };
         if !highlight.diagnostics.is_empty() && !segments.is_empty() {

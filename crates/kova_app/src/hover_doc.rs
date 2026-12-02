@@ -126,14 +126,14 @@ impl HoverDocBackend {
             .clone()
     }
 
-    fn current_snapshot(&self) -> Option<Arc<JvmIndexSnapshot>> {
+    pub(crate) fn current_snapshot(&self) -> Option<Arc<JvmIndexSnapshot>> {
         self.workspace_snapshot
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
-    fn get_or_init_jdk(&self) -> Arc<JdkOnDemandIndex> {
+    pub(crate) fn get_or_init_jdk(&self) -> Arc<JdkOnDemandIndex> {
         Arc::clone(self.jdk_index.get_or_init(|| {
             let discovered = KovaPaths::resolve()
                 .ok()
@@ -150,7 +150,7 @@ impl HoverDocBackend {
         }))
     }
 
-    fn dependency_index_for(
+    pub(crate) fn dependency_index_for(
         &self,
         project_root: Option<&Path>,
     ) -> Option<Arc<DependencyArchiveIndex>> {
@@ -929,7 +929,7 @@ const fn _has_public_visibility(mods: JvmModifiers) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::expect_used,
         clippy::unwrap_used,
@@ -964,7 +964,7 @@ mod tests {
         u16::try_from(cp.len()).unwrap()
     }
 
-    fn build_class_bytes(
+    pub(crate) fn build_class_bytes(
         internal_name: &str,
         super_internal: &str,
         access_flags: u16,
@@ -1033,7 +1033,7 @@ mod tests {
         out
     }
 
-    fn write_jmod(path: &Path, entries: &[(&str, &[u8])]) {
+    pub(crate) fn write_jmod(path: &Path, entries: &[(&str, &[u8])]) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut zip_buf = std::io::Cursor::new(Vec::new());
         {

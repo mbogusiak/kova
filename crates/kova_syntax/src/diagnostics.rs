@@ -156,7 +156,7 @@ mod tests {
         let src = "class A {\n  void m() {\n    int x = 1\n  }\n}\n";
         let tree = parse(src);
         let diagnostics = collect_syntax_diagnostics(&tree, 10);
-        assert!(!diagnostics.is_empty());
+        assert_ne!(diagnostics, Vec::new());
         for diag in &diagnostics {
             assert!(
                 !diag.byte_range.is_empty(),
@@ -176,7 +176,7 @@ mod tests {
         let src = "class A {\n  void m() {\n    foo(\n  }\n";
         let tree = parse(src);
         let diagnostics = collect_syntax_diagnostics(&tree, 10);
-        assert!(!diagnostics.is_empty());
+        assert_ne!(diagnostics, Vec::new());
         assert!(
             diagnostics
                 .iter()

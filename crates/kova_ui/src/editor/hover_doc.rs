@@ -339,6 +339,37 @@ fn should_upgrade_signature(existing: &HoverQuickDoc, incoming_sig: &str) -> boo
     false
 }
 
+/// Estimates the hover card size for optional Quick Documentation plus a diagnostic banner
+/// (`KOVA-076`).
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "diagnostic counts and message lengths are small"
+)]
+pub fn estimate_hover_card_size(
+    doc: Option<&HoverQuickDoc>,
+    diagnostics: &[EditorDiagnostic],
+) -> (f32, f32) {
+    let (doc_w, doc_h) = doc.map_or((0.0, 0.0), estimate_hover_doc_size);
+    if diagnostics.is_empty() {
+        return (doc_w, doc_h);
+    }
+    let longest = diagnostics
+        .iter()
+        .map(|d| d.message.chars().count())
+        .max()
+        .unwrap_or(0);
+    let diag_w =
+        ((longest as f32) * 7.2 + 120.0).clamp(HOVER_DOC_MIN_WIDTH_PX, HOVER_DOC_MAX_WIDTH_PX);
+    let diag_h = (diagnostics.len() as f32) * 24.0 + 20.0;
+    let height = if doc.is_some() {
+        doc_h + diag_h + 9.0
+    } else {
+        diag_h
+    };
+    (doc_w.max(diag_w), height.min(HOVER_DOC_MAX_HEIGHT_PX))
+}
+
 /// Estimates an initial `(width, height)` in logical pixels for `doc` so
 /// [`compute_hover_popup_bounds`] can anchor and edge-flip the card cleanly.
 #[must_use]

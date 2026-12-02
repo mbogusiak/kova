@@ -31,7 +31,7 @@ use gpui::{
 };
 use kova_buffer::{Buffer, BufferSnapshot, BufferVersion, Motion, SelectionSet, TextEdit};
 use kova_core::completion::CompletionTextEdit;
-use kova_core::diagnostics::EditorDiagnostic;
+use kova_core::diagnostics::EditorDiagnostic as HighlightDiagnostic;
 use kova_core::navigation::{SourceLanguageKind, navigable_identifier_at_byte};
 use kova_core::quick_fix::compose_quick_fix_edits;
 use kova_syntax::EntryPoint;
@@ -203,6 +203,9 @@ pub struct EditorDiagnostic {
     pub message: String,
     /// Whether a red Quick Fix lightbulb should appear in the gutter for `row`.
     pub has_quick_fix: bool,
+    /// Whether the overlay painter draws a squiggle (`false` when the text runs already carry the
+    /// wavy underline, `KOVA-076`).
+    pub squiggle: bool,
 }
 
 /// Identifier currently underlined under `Cmd+Hover` / `Ctrl+Hover` (`KOVA-051`).
@@ -464,10 +467,11 @@ impl EditorView {
         Some((byte, range))
     }
 
-    /// Replaces the diagnostics shown inside this editor view and invalidates shaped line cache.
-    pub fn set_diagnostics(
+    /// Replaces the compilation / unresolved-symbol diagnostics rendered inline (red text, wavy
+    /// underline, scrollbar ticks, hover) and invalidates the shaped line cache (`KOVA-076`).
+    pub fn set_highlight_diagnostics(
         &mut self,
-        diagnostics: Vec<EditorDiagnostic>,
+        diagnostics: Vec<HighlightDiagnostic>,
         cx: &mut Context<'_, Self>,
     ) {
         let before = self.state.diagnostics_revision();
@@ -477,9 +481,9 @@ impl EditorView {
         }
     }
 
-    /// Returns all active diagnostics for this editor view.
+    /// Returns the highlight diagnostics of this editor view (`KOVA-076`).
     #[must_use]
-    pub fn diagnostics(&self) -> &[EditorDiagnostic] {
+    pub fn highlight_diagnostics(&self) -> &[HighlightDiagnostic] {
         self.state.diagnostics()
     }
 

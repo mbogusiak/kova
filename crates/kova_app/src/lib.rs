@@ -12,6 +12,7 @@ pub mod cli;
 pub mod completion;
 pub mod debug_sessions;
 pub mod definition;
+pub mod diagnostics;
 pub mod hover_doc;
 pub mod io;
 pub mod menus;
@@ -213,6 +214,26 @@ pub enum AppEvent {
         request_id: u64,
         /// Resolution outcome.
         outcome: Box<kova_ui::HoverDocOutcome>,
+    },
+    /// Instant local unresolved-symbol analysis finished for one document (`KOVA-076`).
+    LocalDiagnostics {
+        /// Request identifier for stale-reply filtering.
+        request_id: u64,
+        /// Document key that was analyzed.
+        path: PathBuf,
+        /// Buffer revision the diagnostics were computed for.
+        revision: u64,
+        /// Local semantic diagnostics.
+        diagnostics: Vec<kova_core::diagnostics::EditorDiagnostic>,
+    },
+    /// Language-server diagnostics of one document changed (`KOVA-076`).
+    LspDiagnostics {
+        /// Absolute document path.
+        path: PathBuf,
+        /// Document version reported by the server.
+        version: Option<i32>,
+        /// Diagnostics in UTF-16 coordinates.
+        diagnostics: Vec<kova_ui::diagnostics::LspDiagnosticInput>,
     },
     /// Persisted workspace session and open tab buffers finished loading (`KOVA-078`).
     SessionRestored {
@@ -932,6 +953,9 @@ pub fn handle_app_event(
             request_id,
             outcome,
         } => shell.apply_hover_doc_result(request_id, *outcome, cx),
+        event @ (AppEvent::LocalDiagnostics { .. } | AppEvent::LspDiagnostics { .. }) => {
+            diagnostics::apply_diagnostics_event(shell, event, cx);
+        }
         AppEvent::SessionRestored {
             root,
             session,
@@ -1670,7 +1694,17 @@ fn install_shell_sinks(
     ));
     shell.set_definition_sink(definition::definition_sink(runtime.clone(), events.clone()));
     shell.set_completion_sink(completion::completion_sink(runtime.clone(), events.clone()));
-    shell.set_hover_doc_sink(hover_doc::hover_doc_sink(runtime.clone(), events.clone()));
+    let hover_backend = hover_doc::HoverDocBackend::new();
+    shell.set_hover_doc_sink(hover_doc::hover_doc_sink_with_backend(
+        runtime.clone(),
+        events.clone(),
+        hover_backend.clone(),
+    ));
+    shell.set_local_analysis_sink(diagnostics::local_analysis_sink(
+        runtime.clone(),
+        events.clone(),
+        hover_backend,
+    ));
     shell.set_parameter_info_sink(parameter_info::parameter_info_sink(
         runtime.clone(),
         events.clone(),
