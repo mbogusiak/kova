@@ -10,8 +10,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
-use gpui::{Context, Div, Stateful, UniformListScrollHandle, Window};
+use gpui::{App, Context, Div, Stateful, UniformListScrollHandle, Window};
+use kova_buffer::Buffer;
+use kova_core::project::is_safe_relative_path;
+use kova_core::{MAX_RECENT_FILES, OpenTabState, SessionLayoutState, WorkspaceSession};
 
 use super::open_project_modal::{
     OpenProjectActionCallback, OpenProjectButton, OpenProjectCancelCallback, OpenProjectDirtyEntry,
@@ -25,8 +29,8 @@ use crate::app_menu::{
 };
 use crate::database::DatabaseResultsModel;
 use crate::dock::{
-    BottomPanelModel, DockToolId, FocusModeVariant, FocusedRegion, ProjectTreeModel, SplitTree,
-    StructureModel,
+    BottomPanelModel, DockLayoutState, DockSide, DockToolId, FocusModeVariant,
+    FocusTilingController, FocusedRegion, PaneId, ProjectTreeModel, SplitTree, StructureModel,
 };
 use crate::document::{
     DocumentState, SAVE_PATH_REQUIRED_MESSAGE, SaveAction, SaveSink, SaveStatus, SaveTicket,
@@ -70,6 +74,17 @@ pub enum OpenProjectRequestOutcome {
     OpenedModal,
     /// Ignored because a *Save & Switch* batch save is already running.
     SaveInProgress,
+}
+
+/// One tab file loaded off-thread for [`WorkspaceShell::apply_restored_session`] (`KOVA-078`).
+#[derive(Debug, Clone)]
+pub struct RestoredSessionTab {
+    /// Tab metadata from [`WorkspaceSession`] (relative path, cursor, scroll).
+    pub tab: OpenTabState,
+    /// Decoded editor buffer (`None` when the file is missing or failed to load).
+    pub buffer: Option<Buffer>,
+    /// Optional non-blocking diagnostic message when loading this file failed.
+    pub error: Option<String>,
 }
 
 /// Tracks an in-flight *Save & Switch* batch save before switching the workspace root.
@@ -129,6 +144,66 @@ pub fn canonicalize_or_raw(path: &Path) -> PathBuf {
 #[must_use]
 pub fn paths_match(lhs: &Path, rhs: &Path) -> bool {
     canonicalize_or_raw(lhs) == canonicalize_or_raw(rhs)
+}
+
+pub(crate) fn session_apply_matches_root(current_root: Option<&Path>, target_root: &Path) -> bool {
+    current_root.is_some_and(|current| paths_match(current, target_root))
+}
+
+pub(crate) fn build_session_layout(
+    dock_layout: &DockLayoutState,
+    focus_tiling: &FocusTilingController,
+) -> SessionLayoutState {
+    let focus_mode = focus_tiling.is_focus_mode();
+    let (left_open, bottom_open) = if let Some(snapshot) = focus_tiling.snapshot() {
+        (snapshot.left_open, snapshot.bottom_open)
+    } else {
+        (dock_layout.left_open, dock_layout.bottom_open)
+    };
+    SessionLayoutState {
+        focus_mode,
+        left_sidebar_visible: left_open.is_some(),
+        active_left_tool: left_open.map(|tool| tool.session_id().to_owned()),
+        bottom_panel_visible: bottom_open.is_some(),
+        active_bottom_tool: bottom_open.map(|tool| tool.session_id().to_owned()),
+    }
+}
+
+pub(crate) fn apply_session_layout(
+    layout: &SessionLayoutState,
+    dock_layout: &mut DockLayoutState,
+    focus_tiling: &mut FocusTilingController,
+    active_pane: PaneId,
+    pane_exists: impl Fn(PaneId) -> bool,
+) {
+    focus_tiling.exit_for_explicit_tool();
+    dock_layout.left_open = if layout.left_sidebar_visible {
+        layout
+            .active_left_tool
+            .as_deref()
+            .and_then(DockToolId::from_session_id)
+            .filter(|tool| tool.side() == DockSide::Left)
+            .or(Some(DockToolId::Project))
+    } else {
+        None
+    };
+    dock_layout.bottom_open = if layout.bottom_panel_visible {
+        layout
+            .active_bottom_tool
+            .as_deref()
+            .and_then(DockToolId::from_session_id)
+            .filter(|tool| tool.side() == DockSide::Bottom)
+    } else {
+        None
+    };
+    if layout.focus_mode {
+        focus_tiling.toggle_focus_mode(
+            FocusModeVariant::HideDocks,
+            dock_layout,
+            active_pane,
+            pane_exists,
+        );
+    }
 }
 
 /// Evaluates the *Open Project* decision matrix for `target_root`.
@@ -386,10 +461,258 @@ impl WorkspaceShell {
         self.pending_project_switch.as_ref()
     }
 
-    fn emit_project_host(&self, command: ProjectHostCommand) {
+    pub(super) fn emit_project_host(&self, command: ProjectHostCommand) {
         if let Some(sink) = &self.project_host_sink {
             sink(command);
         }
+    }
+
+    /// Returns `true` when at least one open document has unsaved modifications.
+    #[must_use]
+    pub fn has_dirty_documents(&self) -> bool {
+        !self.dirty_document_keys().is_empty()
+    }
+
+    /// Returns `true` when automatic session persistence is active for this window.
+    #[must_use]
+    pub fn can_persist_session(&self) -> bool {
+        self.session_ready && !self.exit_after_first_frame && self.project.root().is_some()
+    }
+
+    /// Snapshots and emits [`ProjectHostCommand::SaveSession`] when a project session is active.
+    pub(super) fn emit_save_session(&self, cx: &App) {
+        if !self.can_persist_session() {
+            return;
+        }
+        if let Some(session) = self.snapshot_session(cx) {
+            self.emit_project_host(ProjectHostCommand::SaveSession(session));
+        }
+    }
+
+    /// Builds a [`WorkspaceSession`] snapshot of open tabs, active tab, expanded tree
+    /// directories, recent files, and dock layout for the currently bound project.
+    ///
+    /// Returns `None` when no project directory is bound (`project().root().is_none()`).
+    #[must_use]
+    pub fn snapshot_session(&self, cx: &App) -> Option<WorkspaceSession> {
+        let root = self.project.root()?.to_path_buf();
+        let mut session = WorkspaceSession::empty(
+            root,
+            self.session_workspace_hash.clone().unwrap_or_default(),
+        );
+        session.layout = build_session_layout(&self.dock_layout, &self.focus_tiling);
+        session.expanded_dirs = self
+            .pending_expanded_dirs
+            .clone()
+            .unwrap_or_else(|| self.project_tree.expanded_dir_paths());
+
+        let active_pane_tab_path = self
+            .panes
+            .get(&self.active_pane)
+            .and_then(|pane| pane.tabs.active_tab())
+            .and_then(|tab| tab.path.as_deref())
+            .filter(|path| is_safe_relative_path(path))
+            .map(Path::to_path_buf);
+
+        let mut seen_tabs = HashSet::new();
+        let mut pane_ids = self.split_tree.pane_ids();
+        if !pane_ids.contains(&self.active_pane) {
+            pane_ids.insert(0, self.active_pane);
+        }
+        for pane_id in pane_ids {
+            let Some(pane) = self.panes.get(&pane_id) else {
+                continue;
+            };
+            for tab in pane.tabs.tabs() {
+                let Some(rel_path) = tab.path.as_deref() else {
+                    continue;
+                };
+                if !is_safe_relative_path(rel_path) || !seen_tabs.insert(rel_path.to_path_buf()) {
+                    continue;
+                }
+                let (cursor_line, cursor_column, scroll_top_line) =
+                    pane.editors.get(&tab.id).map_or((0, 0, 0), |editor| {
+                        let ed = editor.read(cx);
+                        let (line, col) = ed.primary_cursor_position();
+                        (
+                            line.saturating_sub(1),
+                            col.saturating_sub(1),
+                            ed.scroll_top_line(),
+                        )
+                    });
+                session.open_tabs.push(OpenTabState {
+                    rel_path: rel_path.to_path_buf(),
+                    cursor_line,
+                    cursor_column,
+                    scroll_top_line,
+                    pinned: false,
+                });
+            }
+        }
+
+        if let Some(active_path) = active_pane_tab_path {
+            session.active_tab_index = session
+                .open_tabs
+                .iter()
+                .position(|tab| tab.rel_path == active_path);
+        }
+        if session.active_tab_index.is_none() && !session.open_tabs.is_empty() {
+            session.active_tab_index = Some(0);
+        }
+
+        let mut seen_recent = HashSet::new();
+        for path in &self.recent_files {
+            if session.recent_files.len() >= MAX_RECENT_FILES {
+                break;
+            }
+            if is_safe_relative_path(path) && seen_recent.insert(path.clone()) {
+                session.recent_files.push(path.clone());
+            }
+        }
+        Some(session)
+    }
+
+    /// Applies a [`WorkspaceSession`] restored off-thread for `root`.
+    ///
+    /// Ignores stale replies if the window switched to another project while loading.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "restores layout, tree expansion, tabs, cursors, and recent files atomically"
+    )]
+    pub fn apply_restored_session(
+        &mut self,
+        root: &Path,
+        session: WorkspaceSession,
+        loaded_tabs: Vec<RestoredSessionTab>,
+        apply_expanded_dirs: bool,
+        warning: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !session_apply_matches_root(self.project.root(), root) {
+            return;
+        }
+        self.session_ready = false;
+        self.session_workspace_hash = Some(session.workspace_hash.clone());
+
+        let split_tree = &self.split_tree;
+        apply_session_layout(
+            &session.layout,
+            &mut self.dock_layout,
+            &mut self.focus_tiling,
+            self.active_pane,
+            |pane| split_tree.contains(pane),
+        );
+        if self.dock_layout.left_open == Some(DockToolId::Commit) {
+            self.refresh_commit_dock(window, cx);
+        }
+
+        if apply_expanded_dirs {
+            if self.project.is_loading() {
+                self.pending_expanded_dirs = Some(session.expanded_dirs.clone());
+            } else {
+                self.project_tree
+                    .apply_expanded_dirs(&session.expanded_dirs);
+                self.pending_expanded_dirs = None;
+            }
+        }
+
+        let pre_existing_active = self.active_document_key();
+        let pre_existing_recent = self.recent_files.clone();
+        let mut tab_warnings = Vec::new();
+
+        for item in loaded_tabs {
+            if let Some(err) = item.error {
+                tab_warnings.push(format!("{}: {err}", item.tab.rel_path.display()));
+                continue;
+            }
+            let Some(buffer) = item.buffer else {
+                continue;
+            };
+            if !self.documents.contains_key(&item.tab.rel_path) {
+                let abs = root.join(&item.tab.rel_path);
+                let shared = SharedBuffer::new(buffer);
+                self.doc_states.insert(
+                    item.tab.rel_path.clone(),
+                    DocumentState::opened(Some(abs), shared.version().as_u64(), false),
+                );
+                self.documents
+                    .insert(item.tab.rel_path.clone(), shared.clone());
+                self.show_document(&item.tab.rel_path, shared, None, window, cx);
+                if let Some(editor) = self
+                    .panes
+                    .get(&self.active_pane)
+                    .and_then(|pane| {
+                        pane.tabs
+                            .find_by_path(&item.tab.rel_path)
+                            .and_then(|tab| pane.editors.get(&tab.id))
+                    })
+                    .cloned()
+                {
+                    let line = item.tab.cursor_line.saturating_add(1);
+                    let col = item.tab.cursor_column.saturating_add(1);
+                    editor.update(cx, |editor, cx| {
+                        editor.set_cursor_position(line, col, cx);
+                        if item.tab.scroll_top_line > 0 {
+                            editor.scroll_to_line(item.tab.scroll_top_line, cx);
+                        }
+                    });
+                }
+            }
+        }
+
+        let target_active_path = pre_existing_active.or_else(|| {
+            session
+                .active_tab_index
+                .and_then(|idx| session.open_tabs.get(idx))
+                .map(|tab| tab.rel_path.clone())
+        });
+        if let Some(target_path) = target_active_path
+            && let Some(tab_id) = self
+                .panes
+                .get(&self.active_pane)
+                .and_then(|pane| pane.tabs.find_by_path(&target_path))
+                .map(|tab| tab.id)
+        {
+            self.select_tab(self.active_pane, tab_id, window, cx);
+        }
+
+        let mut merged_recent = Vec::with_capacity(MAX_RECENT_FILES);
+        let mut seen_recent = HashSet::new();
+        for path in pre_existing_recent.into_iter().chain(session.recent_files) {
+            if merged_recent.len() >= MAX_RECENT_FILES {
+                break;
+            }
+            if is_safe_relative_path(&path) && seen_recent.insert(path.clone()) {
+                merged_recent.push(path);
+            }
+        }
+        self.recent_files = merged_recent;
+
+        if let Some(msg) = warning {
+            self.set_notice(
+                StatusKind::Warning,
+                format!("Workspace session reset: {msg}"),
+                cx,
+            );
+        } else if !tab_warnings.is_empty() {
+            self.set_notice(
+                StatusKind::Warning,
+                format!(
+                    "Some session tabs could not be reopened: {}",
+                    tab_warnings.join("; ")
+                ),
+                cx,
+            );
+        }
+
+        self.session_ready = true;
+        self.refresh_analysis(Duration::ZERO, cx);
+        if matches!(self.dock_layout.focused, FocusedRegion::EditorPane(_)) {
+            self.focus_active_editor(window, cx);
+        }
+        cx.notify();
     }
 
     /// Makes `root` the project of this window: closes every tab, re-roots the tree, Git,
@@ -528,6 +851,7 @@ impl WorkspaceShell {
         window: Option<&mut Window>,
         cx: &mut Context<'_, Self>,
     ) {
+        self.emit_save_session(cx);
         self.project.switch_to(root.clone());
         self.reset_project_state(cx);
         self.load_project(cx);
@@ -535,7 +859,10 @@ impl WorkspaceShell {
         if let Some(window) = window {
             self.focus_active_editor(window, cx);
         }
-        self.emit_project_host(ProjectHostCommand::RecordRecent(root));
+        // `RecordRecent` updates the host window registry (`KOVA-079`) before `LoadSession`
+        // routes by project root.
+        self.emit_project_host(ProjectHostCommand::RecordRecent(root.clone()));
+        self.emit_project_host(ProjectHostCommand::LoadSession(root));
         cx.notify();
     }
 
@@ -562,6 +889,9 @@ impl WorkspaceShell {
 
     /// Drops every piece of state that belongs to the previous project.
     fn reset_project_state(&mut self, cx: &mut Context<'_, Self>) {
+        self.session_ready = false;
+        self.session_workspace_hash = None;
+        self.pending_expanded_dirs = None;
         let root_pane = self.split_tree.first_pane();
         self.split_tree = SplitTree::new(root_pane);
         let mut panes = HashMap::new();
@@ -1652,5 +1982,66 @@ mod tests {
         assert!(history_overlay.is_open());
         history_overlay.close();
         assert!(!history_overlay.is_open());
+    }
+
+    #[test]
+    fn stale_session_restore_is_rejected_after_project_switch() {
+        let temp = TempDir::new().expect("tempdir");
+        let orders = temp.path().join("orders");
+        let billing = temp.path().join("billing");
+        std::fs::create_dir(&orders).expect("orders");
+        std::fs::create_dir(&billing).expect("billing");
+
+        assert!(!super::session_apply_matches_root(None, &orders));
+        assert!(super::session_apply_matches_root(
+            Some(&orders),
+            &orders.join(".")
+        ));
+        assert!(!super::session_apply_matches_root(Some(&billing), &orders));
+    }
+
+    #[test]
+    fn session_layout_roundtrips_docks_and_focus_mode() {
+        use crate::dock::{DockLayoutState, DockToolId, FocusTilingController, PaneId};
+
+        let mut layout = DockLayoutState::default();
+        layout.toggle_tool(DockToolId::Commit, PaneId(1));
+        layout.toggle_tool(DockToolId::Terminal, PaneId(1));
+        let mut focus = FocusTilingController::new();
+        focus.toggle_focus_mode(
+            crate::dock::FocusModeVariant::HideDocks,
+            &mut layout,
+            PaneId(1),
+            |p| p == PaneId(1),
+        );
+
+        let saved = super::build_session_layout(&layout, &focus);
+        assert!(saved.focus_mode);
+        assert!(saved.left_sidebar_visible);
+        assert_eq!(saved.active_left_tool.as_deref(), Some("commit"));
+        assert!(saved.bottom_panel_visible);
+        assert_eq!(saved.active_bottom_tool.as_deref(), Some("terminal"));
+
+        let mut restored_layout = DockLayoutState::default();
+        let mut restored_focus = FocusTilingController::new();
+        super::apply_session_layout(
+            &saved,
+            &mut restored_layout,
+            &mut restored_focus,
+            PaneId(1),
+            |p| p == PaneId(1),
+        );
+
+        assert!(restored_focus.is_focus_mode());
+        // Exiting Focus Mode restores the Commit and Terminal docks from the snapshot.
+        restored_focus.toggle_focus_mode(
+            crate::dock::FocusModeVariant::HideDocks,
+            &mut restored_layout,
+            PaneId(1),
+            |p| p == PaneId(1),
+        );
+        assert!(!restored_focus.is_focus_mode());
+        assert_eq!(restored_layout.left_open, Some(DockToolId::Commit));
+        assert_eq!(restored_layout.bottom_open, Some(DockToolId::Terminal));
     }
 }

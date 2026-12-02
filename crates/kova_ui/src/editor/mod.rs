@@ -937,6 +937,22 @@ impl EditorView {
         self.scroll_offset
     }
 
+    /// Returns the zero-based buffer line index at the top edge of the viewport.
+    #[must_use]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped scroll_offset.y / line_height is guaranteed non-negative and bounded"
+    )]
+    pub fn scroll_top_line(&self) -> usize {
+        let lh = self.last_viewport.line_height.max(1.0);
+        let clamped_y = self
+            .last_viewport
+            .clamp_scroll_y(self.scroll_offset.y, self.visual_line_count());
+        let visual_row = (clamped_y / lh).floor().max(0.0) as usize;
+        self.fold_map.visual_to_buffer_line(visual_row)
+    }
+
     /// Returns the most recent input-dispatch latency stats.
     #[must_use]
     pub const fn input_latency(&self) -> InputLatencyStats {

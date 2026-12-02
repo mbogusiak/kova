@@ -65,10 +65,22 @@ pub fn spawn_recent_update(
     process_events: &mpsc::UnboundedSender<ProcessEvent>,
     update: RecentProjectsUpdate,
 ) {
+    spawn_recent_update_with_config(runtime, process_events, update, None);
+}
+
+/// Runs `update` on the blocking pool using `config_dir_override` (if any) and reports
+/// [`ProcessEvent::RecentProjects`].
+pub fn spawn_recent_update_with_config(
+    runtime: &Handle,
+    process_events: &mpsc::UnboundedSender<ProcessEvent>,
+    update: RecentProjectsUpdate,
+    config_dir_override: Option<PathBuf>,
+) {
     let process_events = process_events.clone();
     runtime.spawn(async move {
         let result = tokio::task::spawn_blocking(move || {
-            let paths = KovaPaths::resolve().map_err(|err| err.to_string())?;
+            let paths = crate::theme_watch::resolve_paths(config_dir_override.as_deref())
+                .map_err(|err| err.to_string())?;
             apply_recent_update(paths, &update)
         })
         .await
@@ -107,11 +119,20 @@ pub fn install(cx: &mut App) {
     });
 
     cx.on_action(|_: &ClearRecentProjects, cx| {
-        let (runtime, process_tx) = {
+        let (runtime, process_tx, config_dir) = {
             let host = cx.global::<AppHostState>();
-            (host.runtime.clone(), host.process_tx.clone())
+            (
+                host.runtime.clone(),
+                host.process_tx.clone(),
+                host.config_dir_override.clone(),
+            )
         };
-        spawn_recent_update(&runtime, &process_tx, RecentProjectsUpdate::Clear);
+        spawn_recent_update_with_config(
+            &runtime,
+            &process_tx,
+            RecentProjectsUpdate::Clear,
+            config_dir,
+        );
     });
 
     cx.on_action(|_: &OpenFile, cx| {
@@ -191,9 +212,13 @@ pub fn open_project(root: PathBuf, preferred_window: Option<WindowId>, cx: &mut 
             .map(|slot| slot.window)
     });
     let target_window = preferred.or_else(|| crate::resolve_target_window(cx).map(|(w, _)| w));
-    let (runtime, process_tx) = {
+    let (runtime, process_tx, config_dir) = {
         let host = cx.global::<AppHostState>();
-        (host.runtime.clone(), host.process_tx.clone())
+        (
+            host.runtime.clone(),
+            host.process_tx.clone(),
+            host.config_dir_override.clone(),
+        )
     };
     let root_is_dir = root.is_dir();
     let existing_window = root_is_dir
@@ -206,10 +231,11 @@ pub fn open_project(root: PathBuf, preferred_window: Option<WindowId>, cx: &mut 
         existing_window.map(|w| (w.window_id(), w)),
     ) {
         MenuOpenProjectRoute::MissingDirectory { target_window } => {
-            spawn_recent_update(
+            spawn_recent_update_with_config(
                 &runtime,
                 &process_tx,
                 RecentProjectsUpdate::Remove(root.clone()),
+                config_dir,
             );
             if let Some(window) = target_window
                 && let Err(err) = window.update(cx, |shell, window, cx| {
@@ -225,7 +251,12 @@ pub fn open_project(root: PathBuf, preferred_window: Option<WindowId>, cx: &mut 
             if let Err(err) = existing.update(cx, |_, window, _| window.activate_window()) {
                 crate::write_stderr(&format!("failed to activate project window: {err}"));
             }
-            spawn_recent_update(&runtime, &process_tx, RecentProjectsUpdate::Record(root));
+            spawn_recent_update_with_config(
+                &runtime,
+                &process_tx,
+                RecentProjectsUpdate::Record(root),
+                config_dir,
+            );
         }
         MenuOpenProjectRoute::UpdateTargetWindow { target_window } => {
             match target_window.update(cx, |shell, window, cx| {
@@ -244,7 +275,12 @@ pub fn open_project(root: PathBuf, preferred_window: Option<WindowId>, cx: &mut 
         }
         MenuOpenProjectRoute::OpenNewWindow => {
             if crate::open_workspace_window(Some(root.clone()), cx).is_ok() {
-                spawn_recent_update(&runtime, &process_tx, RecentProjectsUpdate::Record(root));
+                spawn_recent_update_with_config(
+                    &runtime,
+                    &process_tx,
+                    RecentProjectsUpdate::Record(root),
+                    config_dir,
+                );
             }
         }
     }

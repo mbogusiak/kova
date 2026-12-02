@@ -11,7 +11,7 @@
 //! executor whenever the active document changes.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -68,8 +68,8 @@ pub use open_project_modal::{
     OpenProjectModal, OpenProjectModalMode, ProjectHostCommand, ProjectHostSink,
 };
 pub use project::{
-    OpenProjectRequestOutcome, PendingProjectSwitch, SwitchProjectError, SwitchProjectMode,
-    canonicalize_or_raw, paths_match,
+    OpenProjectRequestOutcome, PendingProjectSwitch, RestoredSessionTab, SwitchProjectError,
+    SwitchProjectMode, canonicalize_or_raw, paths_match,
 };
 use project_dropdown::ProjectDropdownState;
 pub use project_dropdown::{
@@ -555,6 +555,12 @@ pub struct WorkspaceShell {
     on_first_frame: Option<FirstFrameCallback>,
     /// Active project: root, titlebar name and generation-tagged loading phase (`KOVA-049`).
     project: ActiveProject,
+    /// Whether initial workspace session restoration completed for the active project (`KOVA-078`).
+    session_ready: bool,
+    /// Canonical workspace hash supplied by [`Self::apply_restored_session`] (`KOVA-078`).
+    session_workspace_hash: Option<String>,
+    /// Expanded directory paths deferred until `load_project` finishes scanning (`KOVA-078`).
+    pending_expanded_dirs: Option<BTreeSet<PathBuf>>,
     pub(crate) dock_layout: DockLayoutState,
     project_tree: ProjectTreeModel,
     project_scroll: UniformListScrollHandle,
@@ -808,6 +814,9 @@ impl WorkspaceShell {
             exit_after_first_frame,
             on_first_frame,
             project: ActiveProject::unloaded("kova-orders"),
+            session_ready: false,
+            session_workspace_hash: None,
+            pending_expanded_dirs: None,
             dock_layout: DockLayoutState::default(),
             project_tree,
             project_scroll: UniformListScrollHandle::new(),
@@ -1080,6 +1089,9 @@ impl WorkspaceShell {
             window.focus(editor.read(cx).focus_handle());
         }
         self.load_project(cx);
+        if let Some(root) = self.project.root_owned() {
+            self.emit_project_host(ProjectHostCommand::LoadSession(root));
+        }
         self.refresh_analysis(Duration::ZERO, cx);
         cx.notify();
     }
@@ -1119,6 +1131,9 @@ impl WorkspaceShell {
                 match tree {
                     Ok(mut tree) => {
                         tree.set_show_git_ignored(this.project_tree.show_git_ignored());
+                        if let Some(expanded) = this.pending_expanded_dirs.take() {
+                            tree.apply_expanded_dirs(&expanded);
+                        }
                         this.test_runner
                             .set_project_files(tree.file_paths().map(Path::to_path_buf).collect());
                         this.project_tree = tree;
@@ -2408,6 +2423,7 @@ impl WorkspaceShell {
         self.set_active_pane(pane_id, cx);
         self.dock_layout.focus(FocusedRegion::EditorPane(pane_id));
         self.refresh_analysis(Duration::ZERO, cx);
+        self.emit_save_session(cx);
         cx.notify();
     }
 
@@ -2444,6 +2460,7 @@ impl WorkspaceShell {
         }
         self.set_active_pane(pane, cx);
         self.refresh_analysis(Duration::ZERO, cx);
+        self.emit_save_session(cx);
         self.focus_active_editor(window, cx);
     }
 
@@ -2470,6 +2487,7 @@ impl WorkspaceShell {
         }
         self.drop_unused_documents();
         self.refresh_analysis(Duration::ZERO, cx);
+        self.emit_save_session(cx);
         self.focus_active_editor(window, cx);
     }
 
@@ -2841,6 +2859,7 @@ impl WorkspaceShell {
         if tool == DockToolId::Commit {
             self.refresh_commit_dock(window, cx);
         }
+        self.emit_save_session(cx);
         match self.dock_layout.focused {
             FocusedRegion::EditorPane(_) => self.focus_active_editor(window, cx),
             region => self.focus_dock(region, window, cx),
@@ -2851,6 +2870,7 @@ impl WorkspaceShell {
         if self.dock_layout.bottom_open != Some(tab.tool()) {
             self.dock_layout.toggle_tool(tab.tool(), self.active_pane);
         }
+        self.emit_save_session(cx);
         self.focus_dock(FocusedRegion::BottomPanel, window, cx);
     }
 
@@ -5449,6 +5469,7 @@ impl WorkspaceShell {
             }
             FocusToggle::Restored(region) => self.focus_dock(region, window, cx),
         }
+        self.emit_save_session(cx);
     }
 
     /// On-screen rectangles of every visible island, mirroring [`Self::render`].
@@ -5788,6 +5809,7 @@ impl WorkspaceShell {
         }
         self.set_active_pane(self.active_pane, cx);
         self.refresh_analysis(Duration::ZERO, cx);
+        self.emit_save_session(cx);
         self.focus_active_editor(window, cx);
     }
 
@@ -5805,8 +5827,14 @@ impl WorkspaceShell {
             "down" => self.project_tree.move_selection_down(),
             "k" if vim_nav => self.project_tree.move_selection_up(),
             "j" if vim_nav => self.project_tree.move_selection_down(),
-            "left" => self.project_tree.collapse_selected(),
-            "right" => self.project_tree.expand_selected(),
+            "left" => {
+                self.project_tree.collapse_selected();
+                self.emit_save_session(cx);
+            }
+            "right" => {
+                self.project_tree.expand_selected();
+                self.emit_save_session(cx);
+            }
             "enter" => {
                 if let Some(TreeActivation::OpenFile(path)) = self.project_tree.activate_selected()
                 {

@@ -170,6 +170,41 @@ impl DockToolId {
             | Self::DatabaseResults => DockSide::Bottom,
         }
     }
+
+    /// Stable lowercase identifier persisted in `WorkspaceSession` layout state.
+    #[must_use]
+    pub const fn session_id(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Commit => "commit",
+            Self::Run => "run",
+            Self::Problems => "problems",
+            Self::Structure => "structure",
+            Self::Database => "database",
+            Self::Terminal => "terminal",
+            Self::Tests => "tests",
+            Self::Debug => "debug",
+            Self::DatabaseResults => "database_results",
+        }
+    }
+
+    /// Parses a session identifier produced by [`Self::session_id`].
+    #[must_use]
+    pub fn from_session_id(id: &str) -> Option<Self> {
+        match id {
+            "project" => Some(Self::Project),
+            "commit" | "git" => Some(Self::Commit),
+            "run" => Some(Self::Run),
+            "problems" => Some(Self::Problems),
+            "structure" => Some(Self::Structure),
+            "database" => Some(Self::Database),
+            "terminal" => Some(Self::Terminal),
+            "tests" => Some(Self::Tests),
+            "debug" => Some(Self::Debug),
+            "database_results" => Some(Self::DatabaseResults),
+            _ => None,
+        }
+    }
 }
 
 /// Top tool-window group rendered on the left stripe rail.
@@ -522,5 +557,14 @@ mod tests {
         state.toggle_tool(DockToolId::Debug, PaneId(1));
         assert_eq!(state.bottom_open, None);
         assert!(!state.is_tool_active(DockToolId::Debug));
+    }
+
+    #[test]
+    fn session_id_roundtrips_every_dock_tool() {
+        for tool in DockToolId::ALL {
+            assert_eq!(DockToolId::from_session_id(tool.session_id()), Some(tool));
+        }
+        assert_eq!(DockToolId::from_session_id("git"), Some(DockToolId::Commit));
+        assert_eq!(DockToolId::from_session_id("unknown"), None);
     }
 }

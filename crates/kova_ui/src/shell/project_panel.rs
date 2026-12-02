@@ -558,6 +558,7 @@ impl WorkspaceShell {
         if self.project_tree.reveal_path(&active_path) {
             self.project_scroll
                 .scroll_to_item(self.project_tree.selected_index(), ScrollStrategy::Center);
+            self.emit_save_session(cx);
             if let Some(window) = focus_dock_window {
                 self.focus_dock(FocusedRegion::ProjectDock, window, cx);
             } else {
@@ -580,6 +581,7 @@ impl WorkspaceShell {
         self.project_tree.expand_all();
         self.project_scroll
             .scroll_to_item(self.project_tree.selected_index(), ScrollStrategy::Center);
+        self.emit_save_session(cx);
         cx.notify();
     }
 
@@ -588,6 +590,7 @@ impl WorkspaceShell {
         self.project_tree.collapse_all();
         self.project_scroll
             .scroll_to_item(self.project_tree.selected_index(), ScrollStrategy::Center);
+        self.emit_save_session(cx);
         cx.notify();
     }
 
@@ -1117,7 +1120,11 @@ impl WorkspaceShell {
         self.dock_layout.focus(FocusedRegion::ProjectDock);
         match self.project_tree.activate_selected() {
             Some(TreeActivation::OpenFile(path)) => self.open_path(&path, None, window, cx),
-            Some(TreeActivation::Toggled) | None => {
+            Some(TreeActivation::Toggled) => {
+                self.emit_save_session(cx);
+                self.focus_dock(FocusedRegion::ProjectDock, window, cx);
+            }
+            None => {
                 self.focus_dock(FocusedRegion::ProjectDock, window, cx);
             }
         }
