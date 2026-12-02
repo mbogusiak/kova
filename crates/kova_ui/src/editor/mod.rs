@@ -11,6 +11,7 @@ pub mod hover_doc;
 pub mod ime;
 pub mod input;
 pub mod line_cache;
+pub mod parameter_info;
 pub mod shared;
 pub mod state;
 pub mod syntax;
@@ -127,6 +128,10 @@ enum PaneRole {
 pub enum EditorEvent {
     /// The shared document was edited through this view.
     Edited,
+    /// The primary caret moved (`KOVA-077`).
+    CursorMoved,
+    /// The editor viewport was scrolled by wheel or scrollbar drag (`KOVA-077`).
+    Scrolled,
     /// The view was clicked and took keyboard focus.
     Focused,
     /// A gutter `▶` icon (or `Ctrl+Shift+R` on its line) asked to run an entry point.
@@ -217,6 +222,7 @@ pub struct EditorView {
     state: EditorState,
     pane_role: PaneRole,
     last_emitted_version: BufferVersion,
+    last_emitted_head: usize,
     scroll_offset: Point<f32>,
     max_scroll_x: f32,
     last_viewport: ViewportMetrics,
@@ -267,9 +273,13 @@ impl EditorView {
     #[must_use]
     pub fn with_shared_buffer(buffer: SharedBuffer, cx: &mut Context<'_, Self>) -> Self {
         let line_height = ViewportMetrics::quantized_line_height(DEFAULT_EDITOR_FONT_SIZE_PX);
+        let last_emitted_version = buffer.version();
+        let state = EditorState::with_shared_buffer(buffer);
+        let initial_head = state.primary_head();
         Self {
-            last_emitted_version: buffer.version(),
-            state: EditorState::with_shared_buffer(buffer),
+            last_emitted_version,
+            last_emitted_head: initial_head,
+            state,
             pane_role: PaneRole::Active,
             scroll_offset: Point::new(0.0, 0.0),
             max_scroll_x: 0.0,
@@ -1017,6 +1027,7 @@ impl EditorView {
         let target = row as f32 * lh - (self.last_viewport.viewport_height - lh) / 2.0;
         self.scroll_offset.y = self.last_viewport.clamp_scroll_y(target, total_lines);
         self.ensure_primary_cursor_visible();
+        self.emit_if_cursor_moved(cx);
         cx.notify();
     }
 
@@ -1120,6 +1131,12 @@ impl EditorView {
             y,
             line_height: lh,
         })
+    }
+
+    /// Returns `true` when `point` (window coordinates) lies inside the editor canvas.
+    #[must_use]
+    pub fn contains_window_point(&self, point: Point<Pixels>) -> bool {
+        self.last_canvas_bounds.contains(&point)
     }
 
     /// Returns the window-space rectangle of the primary caret (`KOVA-052`).
@@ -1657,6 +1674,7 @@ impl EditorView {
     ) {
         self.cancel_hover_doc_timer();
         cx.emit(EditorEvent::HoverDismissRequested);
+        cx.emit(EditorEvent::Scrolled);
         let line_step = px(self.last_viewport.line_height * SCROLL_LINES_MULTIPLIER);
         let pixel_delta = event.delta.pixel_delta(line_step);
         // In GPUI, scrolling down yields negative delta.y, so negate to advance viewport downward.
@@ -1839,7 +1857,17 @@ impl EditorView {
         }
         self.input_latency.record(started.elapsed());
         self.emit_if_edited(cx);
+        self.emit_if_cursor_moved(cx);
         cx.notify();
+    }
+
+    /// Emits [`EditorEvent::CursorMoved`] whenever `primary_head()` changes through this view.
+    fn emit_if_cursor_moved(&mut self, cx: &mut Context<'_, Self>) {
+        let head = self.state.primary_head();
+        if head != self.last_emitted_head {
+            self.last_emitted_head = head;
+            cx.emit(EditorEvent::CursorMoved);
+        }
     }
 
     /// Emits [`EditorEvent::Edited`] once per document version change made through this view,
@@ -2160,6 +2188,7 @@ impl EditorView {
                 self.state.set_caret(byte);
             }
         }
+        self.emit_if_cursor_moved(cx);
         cx.emit(EditorEvent::ContextMenuRequested {
             position: event.position,
             row,
@@ -2316,6 +2345,7 @@ impl EditorView {
                 self.scroll_offset.y = self
                     .last_viewport
                     .clamp_scroll_y(drag.start_scroll_y + scroll_delta, total_lines);
+                cx.emit(EditorEvent::Scrolled);
                 cx.notify();
             }
             return;

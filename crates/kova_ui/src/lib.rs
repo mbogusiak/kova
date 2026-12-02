@@ -55,9 +55,11 @@ pub use dock::{
 pub use document::{
     CompletionOutcome, CompletionRequest, CompletionSink, DefinitionOutcome, DefinitionRequest,
     DefinitionSink, DefinitionTargetKind, DocumentState, HoverDocOutcome, HoverDocRequest,
-    HoverDocSink, SaveRequest, SaveSink, SaveStatus, SaveTicket, StatusKind,
+    HoverDocSink, ParameterInfoOutcome, ParameterInfoRequest, ParameterInfoSink, SaveRequest,
+    SaveSink, SaveStatus, SaveTicket, StatusKind,
 };
 pub use editor::hover_doc::HoverPopupState;
+pub use editor::parameter_info::ParameterInfoState;
 pub use editor::shared::SharedBuffer;
 pub use editor::{EditorEvent, EditorView, is_go_to_def_modifiers};
 pub use git::{

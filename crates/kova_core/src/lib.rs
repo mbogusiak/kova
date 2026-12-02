@@ -11,6 +11,7 @@ pub mod hover;
 pub mod keymap;
 pub mod markdown;
 pub mod navigation;
+pub mod parameter_info;
 pub mod perf;
 pub mod project;
 pub mod sql_console;
@@ -51,6 +52,12 @@ pub use navigation::{
     ExternalTargetCandidates, NavLocation, NavigationHistory, ResolvedLocation, SourceLanguageKind,
     SymbolQuery, extract_symbol_query, navigable_identifier_at_byte,
     resolve_external_fqcn_candidates, resolve_local_definition,
+};
+pub use parameter_info::{
+    CallSiteContext, NO_PARAMETERS_LABEL, ParameterInfoSignature, ParameterSpec,
+    completion_context_for_qualifier, extract_call_site, matching_close_paren_at,
+    parse_signature_params, parse_signature_params_with_flags, resolve_call_receiver_target,
+    resolve_local_parameter_info, resolve_local_parameter_info_with_options,
 };
 pub use project::{
     ActiveProject, BuildSystemKind, DEFAULT_MAX_ENTRIES, MAX_RECENT_FILES,

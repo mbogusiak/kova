@@ -11,8 +11,8 @@ use kova_buffer::{Utf16Point, Utf16Range};
 use lsp_types::{
     CodeAction, CodeActionOrCommand, CompletionItem, CompletionResponse, CompletionTextEdit,
     DocumentChangeOperation, DocumentChanges, Documentation, Hover, HoverContents, InlayHint,
-    InlayHintLabel, MarkedString, OneOf, PrepareRenameResponse, ResourceOp, TextDocumentEdit, Uri,
-    WorkspaceEdit,
+    InlayHintLabel, MarkedString, OneOf, ParameterLabel, PrepareRenameResponse, ResourceOp,
+    SignatureHelp, SignatureInformation, TextDocumentEdit, Uri, WorkspaceEdit,
 };
 use serde_json::{Value, json};
 use url::Url;
@@ -663,6 +663,147 @@ pub async fn hover(
 }
 
 // ---------------------------------------------------------------------------
+// Signature help (Parameter Info)
+// ---------------------------------------------------------------------------
+
+/// One parameter entry inside [`SignatureInfoEntry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureParamInfo {
+    /// Display label of this parameter (`"T a"`, `"Comparator<? super T> c"`).
+    pub label: String,
+    /// Optional parameter documentation.
+    pub documentation: Option<String>,
+}
+
+/// One callable overload returned by `textDocument/signatureHelp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureInfoEntry {
+    /// Full signature label returned by the language server.
+    pub label: String,
+    /// Optional overload documentation.
+    pub documentation: Option<String>,
+    /// Extracted parameter labels in declaration order.
+    pub parameters: Vec<SignatureParamInfo>,
+    /// Per-signature active parameter index, if provided by the server.
+    pub active_parameter: Option<u32>,
+}
+
+/// Normalized response from `textDocument/signatureHelp`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SignatureHelpInfo {
+    /// Candidate overload signatures.
+    pub signatures: Vec<SignatureInfoEntry>,
+    /// Index of the active overload signature, if any.
+    pub active_signature: Option<u32>,
+    /// 0-based active parameter index, if any.
+    pub active_parameter: Option<u32>,
+}
+
+impl SignatureHelpInfo {
+    /// Converts a raw LSP [`SignatureHelp`] payload into [`SignatureHelpInfo`].
+    #[must_use]
+    pub fn from_lsp(help: &SignatureHelp) -> Self {
+        let signatures = help
+            .signatures
+            .iter()
+            .map(SignatureInfoEntry::from_lsp)
+            .collect();
+        Self {
+            signatures,
+            active_signature: help.active_signature,
+            active_parameter: help.active_parameter,
+        }
+    }
+}
+
+impl SignatureInfoEntry {
+    /// Converts a raw LSP [`SignatureInformation`] entry into [`SignatureInfoEntry`].
+    #[must_use]
+    pub fn from_lsp(info: &SignatureInformation) -> Self {
+        let parameters = info
+            .parameters
+            .iter()
+            .flatten()
+            .filter_map(|p| {
+                let label = match &p.label {
+                    ParameterLabel::Simple(text) => text.clone(),
+                    ParameterLabel::LabelOffsets([start, end]) => {
+                        slice_utf16_offsets(&info.label, *start, *end)?
+                    }
+                };
+                Some(SignatureParamInfo {
+                    label,
+                    documentation: documentation_text(p.documentation.as_ref()),
+                })
+            })
+            .collect();
+        Self {
+            label: info.label.clone(),
+            documentation: documentation_text(info.documentation.as_ref()),
+            parameters,
+            active_parameter: info.active_parameter,
+        }
+    }
+}
+
+fn slice_utf16_offsets(text: &str, start_u16: u32, end_u16: u32) -> Option<String> {
+    if end_u16 < start_u16 {
+        return None;
+    }
+    let start_target = usize::try_from(start_u16).ok()?;
+    let end_target = usize::try_from(end_u16).ok()?;
+    let mut u16_pos = 0usize;
+    let mut byte_start = (start_target == 0).then_some(0usize);
+    let mut byte_end = (end_target == 0).then_some(0usize);
+
+    for (idx, ch) in text.char_indices() {
+        if byte_start.is_none() && u16_pos >= start_target {
+            byte_start = Some(idx);
+        }
+        if byte_end.is_none() && u16_pos >= end_target {
+            byte_end = Some(idx);
+            break;
+        }
+        u16_pos += ch.len_utf16();
+        let next_byte = idx + ch.len_utf8();
+        if byte_start.is_none() && u16_pos == start_target {
+            byte_start = Some(next_byte);
+        }
+        if byte_end.is_none() && u16_pos == end_target {
+            byte_end = Some(next_byte);
+            break;
+        }
+    }
+    let s = byte_start?;
+    let e = byte_end.unwrap_or(text.len());
+    text.get(s..e).map(str::to_owned)
+}
+
+/// Requests `textDocument/signatureHelp` at `pos` (`KOVA-077`).
+///
+/// # Errors
+/// Transport, timeout and protocol errors of the request.
+pub async fn signature_help(
+    client: &JdtlsClient,
+    uri: &str,
+    pos: Utf16Point,
+) -> Result<Option<SignatureHelpInfo>, LspDapError> {
+    let response: Option<SignatureHelp> = client
+        .request(
+            "textDocument/signatureHelp",
+            text_position_params(uri, pos)?,
+        )
+        .await?;
+    let Some(help) = response else {
+        return Ok(None);
+    };
+    if help.signatures.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(SignatureHelpInfo::from_lsp(&help)))
+}
+
+// ---------------------------------------------------------------------------
 // Code actions (Alt+Enter)
 // ---------------------------------------------------------------------------
 
@@ -1242,5 +1383,38 @@ mod tests {
         assert_eq!(session.take_edits().len(), 1);
         drop(session);
         assert!(format!("{collector:?}").contains("collecting: false"));
+    }
+
+    #[test]
+    fn signature_help_extracts_simple_and_offset_parameter_labels() {
+        let help: SignatureHelp = serde_json::from_value(json!({
+            "signatures": [
+                {
+                    "label": "compare(String a, String b, Comparator<? super String> c) : int",
+                    "parameters": [
+                        { "label": "String a" },
+                        { "label": [18, 26] },
+                        { "label": [28, 56] }
+                    ]
+                }
+            ],
+            "activeSignature": 0,
+            "activeParameter": 1
+        }))
+        .unwrap_or_else(|err| panic!("{err}"));
+
+        let info = SignatureHelpInfo::from_lsp(&help);
+        assert_eq!(info.active_signature, Some(0));
+        assert_eq!(info.active_parameter, Some(1));
+        assert_eq!(info.signatures.len(), 1);
+        let labels: Vec<&str> = info.signatures[0]
+            .parameters
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["String a", "String b", "Comparator<? super String> c"]
+        );
     }
 }

@@ -87,6 +87,9 @@ impl WorkspaceShell {
                         live_prefix,
                         proposals,
                     );
+                    if self.completion_popup.is_open() {
+                        self.close_parameter_info(cx);
+                    }
                     self.completion_popup.set_incomplete(is_incomplete);
                     // As-you-type popups never show an empty "No suggestions" list.
                     if self.completion_popup.filtered().is_empty()
@@ -117,6 +120,9 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) {
         self.close_hover_doc(cx);
+        if trigger_kind == CompletionTriggerKind::Invoked {
+            self.close_parameter_info(cx);
+        }
         let Some(source_path) = self.active_document_key() else {
             return;
         };
@@ -428,6 +434,10 @@ impl WorkspaceShell {
             return;
         };
         let anchor_byte = self.completion_popup.anchor_byte();
+        let immediate_param_info = super::parameter_info::extract_completion_parameter_overloads(
+            &self.completion_popup,
+            index,
+        );
         self.close_completion_popup(cx);
 
         let Some(editor) = self.active_editor().cloned() else {
@@ -435,10 +445,13 @@ impl WorkspaceShell {
         };
         let caret_byte = editor.read(cx).state().primary_head();
         let replace_range = anchor_byte.min(caret_byte)..caret_byte;
-        editor.update(cx, |ed, cx| {
-            ed.apply_completion_insertion(replace_range, &insertion, window, cx);
+        let applied = editor.update(cx, |ed, cx| {
+            ed.apply_completion_insertion(replace_range, &insertion, window, cx)
         });
         window.focus(editor.read(cx).focus_handle());
+        if applied && let Some((overloads, active_overload)) = immediate_param_info {
+            self.open_parameter_info_after_completion(overloads, active_overload, cx);
+        }
         cx.notify();
     }
 
@@ -848,5 +861,66 @@ mod tests {
                 panic!("expected Ready SQL completion outcome, got {other:?}")
             }
         }
+    }
+
+    #[test]
+    fn extract_completion_parameter_overloads_collects_all_matching_method_overloads() {
+        use kova_core::completion::{CompletionProposal, CompletionProposalKind, CompletionSource};
+
+        let make = |label: &str, params: &str, has_params: bool, is_ref: bool| CompletionProposal {
+            label: label.to_owned(),
+            kind: CompletionProposalKind::Method,
+            params_signature: Some(params.to_owned()),
+            return_type: Some("T".to_owned()),
+            detail_right: None,
+            insert_text: label.to_owned(),
+            is_callable: true,
+            has_params,
+            is_method_reference: is_ref,
+            additional_text_edits: Vec::new(),
+            source: CompletionSource::JdkBuiltin,
+            is_deprecated: false,
+            sort_priority: 0,
+            is_static: true,
+            type_params: None,
+            fqcn: None,
+        };
+
+        let mut popup = crate::editor::completion::CompletionPopupState::new();
+        popup.open_with(
+            1,
+            10,
+            false,
+            "req".to_owned(),
+            vec![
+                make("requireNonNull", "(T obj)", true, false),
+                make("requireNonNull", "(T obj, String message)", true, false),
+                make("nonNull", "(Object obj)", true, false),
+                make("toString", "()", false, false),
+            ],
+        );
+
+        let extracted =
+            crate::shell::parameter_info::extract_completion_parameter_overloads(&popup, 1);
+        assert!(extracted.is_some());
+        if let Some((overloads, active)) = extracted {
+            assert_eq!(active, 1);
+            let displays: Vec<&str> = overloads.iter().map(|s| s.display.as_str()).collect();
+            assert_eq!(displays, vec!["T obj", "T obj, String message"]);
+        }
+
+        // Method reference (`::`) skips parameter info auto-open.
+        let mut ref_popup = crate::editor::completion::CompletionPopupState::new();
+        ref_popup.open_with(
+            2,
+            10,
+            true,
+            String::new(),
+            vec![make("requireNonNull", "(T obj)", true, false)],
+        );
+        assert!(
+            crate::shell::parameter_info::extract_completion_parameter_overloads(&ref_popup, 0)
+                .is_none()
+        );
     }
 }

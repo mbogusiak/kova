@@ -542,7 +542,7 @@ pub fn extract_completion_context(
     })
 }
 
-fn is_inside_comment_or_string_or_block(
+pub(crate) fn is_inside_comment_or_string_or_block(
     snapshot: &BufferSnapshot,
     line: &str,
     rel: usize,
@@ -621,7 +621,7 @@ fn is_inside_multiline_block_comment(snapshot: &BufferSnapshot, abs_byte: usize)
     in_block
 }
 
-fn extract_receiver_expression(before_sep: &str) -> (Option<String>, Vec<String>) {
+pub(crate) fn extract_receiver_expression(before_sep: &str) -> (Option<String>, Vec<String>) {
     let trimmed = before_sep.trim_end();
     if trimmed.is_empty() {
         return (None, Vec::new());

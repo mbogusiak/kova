@@ -56,6 +56,7 @@ mod debug;
 mod git;
 mod hover_doc;
 mod open_project_modal;
+mod parameter_info;
 mod project;
 mod project_dropdown;
 mod project_panel;
@@ -119,12 +120,13 @@ use crate::dock::{
 };
 use crate::document::{
     CompletionSink, DefinitionOutcome, DefinitionRequest, DefinitionSink, DefinitionTargetKind,
-    DocumentState, HoverDocSink, SAVE_PATH_REQUIRED_MESSAGE, SaveAction, SaveSink, SaveTicket,
-    StatusKind,
+    DocumentState, HoverDocSink, ParameterInfoSink, SAVE_PATH_REQUIRED_MESSAGE, SaveAction,
+    SaveSink, SaveTicket, StatusKind,
 };
 use crate::editor::actions::{Save, WORKSPACE_KEY_CONTEXT};
 use crate::editor::completion::CompletionPopupState;
 use crate::editor::hover_doc::HoverPopupState;
+use crate::editor::parameter_info::ParameterInfoState;
 use crate::editor::syntax::{EditorSyntax, RunEntryPointRequested};
 use crate::editor::vim::VimKeyResult;
 use crate::editor::{EditorEvent, EditorView, SharedBuffer, is_go_to_def_modifiers};
@@ -710,6 +712,13 @@ pub struct WorkspaceShell {
     hover_doc_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     hover_doc_dismiss_epoch: u64,
     hover_doc_origin: Option<(PaneId, TabId)>,
+    /// Floating Parameter Info tooltip state (`KOVA-077`).
+    parameter_info_sink: Option<ParameterInfoSink>,
+    parameter_info_popup: ParameterInfoState,
+    next_parameter_info_request_id: u64,
+    pending_parameter_info_request_id: Option<u64>,
+    parameter_info_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    parameter_info_origin: Option<(PaneId, TabId)>,
     /// Whether the cursor is currently hovering the left `Project` island (`KOVA-055`).
     project_dock_hovered: bool,
     /// Tool-window stripe rail button currently under the pointer (`KOVA-059`).
@@ -915,6 +924,12 @@ impl WorkspaceShell {
             hover_doc_bounds: Rc::new(Cell::new(None)),
             hover_doc_dismiss_epoch: 0,
             hover_doc_origin: None,
+            parameter_info_sink: None,
+            parameter_info_popup: ParameterInfoState::new(),
+            next_parameter_info_request_id: 1,
+            pending_parameter_info_request_id: None,
+            parameter_info_bounds: Rc::new(Cell::new(None)),
+            parameter_info_origin: None,
             project_dock_hovered: false,
             hovered_stripe_tool: None,
             new_item_modal: NewProjectItemModal::default(),
@@ -1252,6 +1267,9 @@ impl WorkspaceShell {
                 if self.hover_doc_origin != Some((pane, tab)) {
                     self.close_hover_doc(cx);
                 }
+                if self.parameter_info_origin != Some((pane, tab)) {
+                    self.close_parameter_info(cx);
+                }
                 if let Some(state) = self.panes.get_mut(&pane) {
                     state.tabs.select_tab(tab);
                 }
@@ -1268,6 +1286,7 @@ impl WorkspaceShell {
                         self.close_completion_popup(cx);
                     }
                 }
+                self.sync_parameter_info_with_caret(editor, cx);
                 let buffer = editor.read(cx).shared_buffer();
                 let mut dirty_path = None;
                 for state in self.panes.values_mut() {
@@ -1331,8 +1350,15 @@ impl WorkspaceShell {
                     self.toggle_breakpoint_at(&key, *row, cx);
                 }
             }
+            EditorEvent::CursorMoved => {
+                self.sync_parameter_info_with_caret(editor, cx);
+            }
+            EditorEvent::Scrolled => {
+                self.close_parameter_info(cx);
+            }
             EditorEvent::GoToDefinition { row: _, byte } => {
                 self.close_hover_doc(cx);
+                self.close_parameter_info(cx);
                 if !self.dispatch_definition_to_sink(Some(*byte), cx) {
                     self.queued_go_to_definition_byte = Some(*byte);
                     cx.notify();
@@ -1349,6 +1375,7 @@ impl WorkspaceShell {
                 ..
             } => {
                 self.close_hover_doc(cx);
+                self.close_parameter_info(cx);
                 self.on_editor_context_menu(pane, tab, *position, *row, *byte, cx);
             }
             EditorEvent::HoverDocRequested { byte, ident_range } => {
@@ -2015,6 +2042,7 @@ impl WorkspaceShell {
         if changed {
             self.close_completion_popup(cx);
             self.close_hover_doc(cx);
+            self.close_parameter_info(cx);
             self.refresh_analysis(Duration::ZERO, cx);
         }
     }
@@ -2304,6 +2332,7 @@ impl WorkspaceShell {
     ) {
         self.close_completion_popup(cx);
         self.close_hover_doc(cx);
+        self.close_parameter_info(cx);
         self.close_context_menu(cx);
         let pane_id = self.active_pane;
         let existing = self
@@ -2444,6 +2473,7 @@ impl WorkspaceShell {
     ) {
         self.close_completion_popup(cx);
         self.close_hover_doc(cx);
+        self.close_parameter_info(cx);
         self.close_context_menu(cx);
         let path = if let Some(state) = self.panes.get_mut(&pane) {
             state.tabs.select_tab(tab);
@@ -3155,30 +3185,7 @@ impl WorkspaceShell {
             cx.stop_propagation();
             return true;
         }
-        if self.query_history_overlay.is_open() {
-            match self
-                .query_history_overlay
-                .handle_key(keystroke, &self.query_history)
-            {
-                HistoryKeyOutcome::Close => {
-                    self.focus_active_editor(window, cx);
-                }
-                HistoryKeyOutcome::PasteSelected(entry_id) => {
-                    self.apply_history_modal_action(
-                        HistoryModalAction::Paste(entry_id),
-                        window,
-                        cx,
-                    );
-                }
-                HistoryKeyOutcome::Consumed => {
-                    self.query_history_scroll.scroll_to_item(
-                        self.query_history_overlay.selected_index(),
-                        ScrollStrategy::Top,
-                    );
-                    cx.notify();
-                }
-                HistoryKeyOutcome::Ignored => {}
-            }
+        if self.handle_query_history_overlay_key(keystroke, window, cx) {
             cx.stop_propagation();
             return true;
         }
@@ -3215,7 +3222,45 @@ impl WorkspaceShell {
         if self.handle_hover_doc_key_capture(keystroke, cx) {
             return true;
         }
-        self.completion_popup.is_open() && self.handle_completion_key_capture(keystroke, window, cx)
+        if self.completion_popup.is_open()
+            && self.handle_completion_key_capture(keystroke, window, cx)
+        {
+            return true;
+        }
+        self.handle_parameter_info_key_capture(keystroke, cx)
+    }
+
+    /// Routes a key to the open Query History overlay (`KOVA-068`). Returns `true` when the
+    /// overlay is open and owned the key.
+    fn handle_query_history_overlay_key(
+        &mut self,
+        keystroke: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if !self.query_history_overlay.is_open() {
+            return false;
+        }
+        match self
+            .query_history_overlay
+            .handle_key(keystroke, &self.query_history)
+        {
+            HistoryKeyOutcome::Close => {
+                self.focus_active_editor(window, cx);
+            }
+            HistoryKeyOutcome::PasteSelected(entry_id) => {
+                self.apply_history_modal_action(HistoryModalAction::Paste(entry_id), window, cx);
+            }
+            HistoryKeyOutcome::Consumed => {
+                self.query_history_scroll.scroll_to_item(
+                    self.query_history_overlay.selected_index(),
+                    ScrollStrategy::Top,
+                );
+                cx.notify();
+            }
+            HistoryKeyOutcome::Ignored => {}
+        }
+        true
     }
 
     fn handle_find_bar_capture(
@@ -3366,6 +3411,7 @@ impl WorkspaceShell {
             ShellAction::OpenSearchScope(scope) => self.open_search_scope(scope, window, cx),
             ShellAction::OpenRecentFiles => self.open_recent_files(window, cx),
             ShellAction::GoToLine => {
+                self.close_parameter_info(cx);
                 self.ex_line = Some(ExCommandLine::new(':'));
             }
             ShellAction::NextProblem => self.jump_adjacent_problem(true, window, cx),
@@ -3382,7 +3428,11 @@ impl WorkspaceShell {
             ShellAction::CompleteBasic => {
                 self.trigger_completion(CompletionTriggerKind::Invoked, cx);
             }
+            ShellAction::ParameterInfo => {
+                self.trigger_parameter_info_at_caret(cx);
+            }
             ShellAction::QuickDocumentation => {
+                self.close_parameter_info(cx);
                 self.trigger_quick_doc_at_caret(cx);
             }
             ShellAction::NavigateBack => self.navigate_back(window, cx),
@@ -4575,6 +4625,7 @@ impl WorkspaceShell {
         let return_focus = window.focused(cx);
         self.close_completion_popup(cx);
         self.close_hover_doc(cx);
+        self.close_parameter_info(cx);
         self.ex_line = None;
         self.keymap.reset();
         self.chord_hint = None;
@@ -4602,6 +4653,7 @@ impl WorkspaceShell {
         let return_focus = window.focused(cx);
         self.close_completion_popup(cx);
         self.close_hover_doc(cx);
+        self.close_parameter_info(cx);
         self.ex_line = None;
         self.keymap.reset();
         self.chord_hint = None;
@@ -4617,6 +4669,7 @@ impl WorkspaceShell {
         let return_focus = window.focused(cx);
         self.close_completion_popup(cx);
         self.close_hover_doc(cx);
+        self.close_parameter_info(cx);
         self.ex_line = None;
         self.keymap.reset();
         self.chord_hint = None;
@@ -4699,6 +4752,7 @@ impl WorkspaceShell {
         let return_focus = window.focused(cx);
         self.close_completion_popup(cx);
         self.close_hover_doc(cx);
+        self.close_parameter_info(cx);
         self.ex_line = None;
         self.keymap.reset();
         self.chord_hint = None;
@@ -5155,6 +5209,7 @@ impl WorkspaceShell {
         self.settings_open = true;
         self.close_completion_popup(cx);
         self.close_hover_doc(cx);
+        self.close_parameter_info(cx);
         self.ex_line = None;
         self.keymap.reset();
         self.chord_hint = None;
@@ -5582,6 +5637,7 @@ impl WorkspaceShell {
     }
 
     fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.close_parameter_info(cx);
         let pane = self.active_pane;
         if let Some(tab) = self.panes.get(&pane).and_then(|p| p.tabs.active_tab_id()) {
             self.close_tab(pane, tab, window, cx);
@@ -5800,6 +5856,7 @@ impl WorkspaceShell {
     }
 
     fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.close_parameter_info(cx);
         if let Some(pane) = self.panes.get_mut(&self.active_pane) {
             if forward {
                 pane.tabs.next_tab();
@@ -8001,6 +8058,7 @@ impl Render for WorkspaceShell {
                 this.handle_project_dropdown_outside_click(event, cx);
                 this.handle_completion_outside_click(event, window, cx);
                 this.handle_hover_doc_outside_click(event, cx);
+                this.handle_parameter_info_outside_click(event, cx);
                 this.handle_project_overlay_outside_click(event, window, cx);
             }))
             .child(self.render_titlebar(p, cx))
@@ -8018,6 +8076,10 @@ impl WorkspaceShell {
         cx: &Context<'_, Self>,
     ) -> Div {
         let root = match self.render_completion_overlay(cx) {
+            Some(overlay) => root.child(overlay),
+            None => root,
+        };
+        let root = match self.render_parameter_info_overlay(cx) {
             Some(overlay) => root.child(overlay),
             None => root,
         };
