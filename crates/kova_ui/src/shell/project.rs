@@ -973,7 +973,12 @@ impl WorkspaceShell {
         self.find_in_files_task = None;
         self.recent_files.clear();
         self.last_run = None;
+        self.last_test_run = None;
         self.active_build_run_id = None;
+        self.active_project_run_id = None;
+        self.project_run_status = None;
+        self.run_panel_shows_project = false;
+        self.project_run_label.borrow_mut().take();
         if let Some(cancel) = &self.cancel_run_sink {
             cancel(super::CancelRunKind::All);
         }

@@ -192,8 +192,8 @@ pub fn format_maven_test_filter(target: &str) -> String {
 /// Gradle uses `test --tests 'Class.method' --console=plain`; Maven uses
 /// `test -Dtest=Class#method,Other -Dsurefire.failIfNoSpecifiedTests=false -B` so a filter
 /// that matches nothing in one module does not fail the reactor; Cargo uses `cargo test
-/// --no-fail-fast [<filter> ...]`. The project wrapper (`gradlew` / `mvnw`) is preferred over
-/// a global installation.
+/// [--workspace] --no-fail-fast [<filter> ...]` (`--workspace` when running every test). The
+/// project wrapper (`gradlew` / `mvnw`) is preferred over a global installation.
 #[must_use]
 pub fn build_test_command(
     tool: BuildTool,
@@ -241,6 +241,9 @@ pub fn build_test_command(
         }
         BuildTool::Cargo => {
             args.push("test".to_owned());
+            if targets.is_empty() {
+                args.push("--workspace".to_owned());
+            }
             args.push("--no-fail-fast".to_owned());
             for target in targets {
                 let filter = target.replace(['#', '$'], "::");
@@ -369,6 +372,13 @@ mod tests {
             vec!["test", "--no-fail-fast", "suite::tests::it_works"]
         );
         assert_eq!(cargo_test.report_dirs, Vec::<PathBuf>::new());
+
+        let cargo_all =
+            build_test_command(BuildTool::Cargo, tmp.path(), &[], &[], &BTreeMap::new());
+        assert_eq!(
+            cargo_all.args,
+            vec!["test", "--workspace", "--no-fail-fast"]
+        );
     }
 
     #[test]

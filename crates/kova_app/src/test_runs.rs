@@ -1,23 +1,25 @@
-//! Host side of `Build Project` (`KOVA-058`) and the *Test Runner* (`KOVA-040`): executes
-//! [`BuildRunRequest`]s and [`TestRunRequest`]s from the shell on the `tokio` runtime through
-//! `kova_lsp_dap::bsp` (BSP, or Gradle / Maven / Cargo) and reports event batches back as
-//! [`AppEvent`]s.
+//! Host side of `Build Project` (`KOVA-058`), the *Test Runner* (`KOVA-040`) and the default
+//! project run `▶` (`KOVA-083`): executes [`BuildRunRequest`]s, [`TestRunRequest`]s and
+//! [`ProjectRunRequest`]s from the shell on the `tokio` runtime through `kova_lsp_dap::bsp`
+//! (BSP, or Gradle / Maven / Cargo) and reports event batches back as [`AppEvent`]s.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use kova_buffer::Buffer;
-use kova_config::{ProjectBuildTool, ProjectConfig};
+use kova_config::{ProjectBuildTool, ProjectConfig, RunConfigKind};
 use kova_lsp_dap::bsp::{
-    BspEvent, BspMessageLevel, BuildRequest as BspBuildRequest, TestRunRequest as BspRunRequest,
-    run_build, run_tests,
+    BspEvent, BspMessageLevel, BuildRequest as BspBuildRequest, RunControl,
+    TestRunRequest as BspRunRequest, run_build, run_project, run_tests,
 };
 use kova_lsp_dap::lsp::lsp_uri_to_path;
-use kova_tools::junit::{BuildTool, CompilerOutputParser, OutputStream, TestEvent};
+use kova_tools::junit::{
+    BuildTool, CompilerOutputParser, OutputStream, RunEvent, TestEvent, detect_run_plan,
+};
 use kova_ui::{
     BuildEvent, BuildRunRequest, BuildRunSink, CancelRunKind, CancelRunSink, ProblemEntry,
-    ProblemSeverity, TestRunRequest, TestRunSink,
+    ProblemSeverity, ProjectRunRequest, ProjectRunSink, TestRunRequest, TestRunSink,
 };
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -51,15 +53,68 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Creates coordinated [`TestRunSink`], [`BuildRunSink`], and [`CancelRunSink`] handles
-/// backed by `runtime` and reporting into `events` (`KOVA-058`).
+/// Host executors installed on the shell by [`run_sinks`].
+pub struct RunSinks {
+    /// Test runs (`KOVA-040`).
+    pub test: TestRunSink,
+    /// `Build Project` (`KOVA-058`).
+    pub build: BuildRunSink,
+    /// Default project run `▶` (`KOVA-083`).
+    pub project: ProjectRunSink,
+    /// `Stop` (`■` / `Cmd+F2`).
+    pub cancel: CancelRunSink,
+}
+
+impl std::fmt::Debug for RunSinks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunSinks").finish_non_exhaustive()
+    }
+}
+
+/// Active default project run: its task and the control stopping its process group.
+struct ActiveProjectRun {
+    task: JoinHandle<()>,
+    control: RunControl,
+}
+
+/// Creates coordinated test, build, project-run and cancel handles backed by `runtime` and
+/// reporting into `events` (`KOVA-058`, `KOVA-083`).
 #[must_use]
-pub fn run_sinks(
+pub fn run_sinks(runtime: Handle, events: mpsc::UnboundedSender<AppEvent>) -> RunSinks {
+    run_sinks_with_grace(runtime, events, kova_lsp_dap::bsp::STOP_GRACE)
+}
+
+fn run_sinks_with_grace(
     runtime: Handle,
     events: mpsc::UnboundedSender<AppEvent>,
-) -> (TestRunSink, BuildRunSink, CancelRunSink) {
+    stop_grace: std::time::Duration,
+) -> RunSinks {
     let active_test: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
     let active_build: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let active_run: Arc<Mutex<Option<ActiveProjectRun>>> = Arc::new(Mutex::new(None));
+
+    let project_sink: ProjectRunSink = {
+        let runtime = runtime.clone();
+        let events = events.clone();
+        let active_run = Arc::clone(&active_run);
+        Arc::new(move |request: ProjectRunRequest| {
+            let control = RunControl::new(stop_grace);
+            let task = runtime.spawn(execute_project_run(
+                request,
+                control.clone(),
+                events.clone(),
+            ));
+            if let Some(previous) = active_run
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .replace(ActiveProjectRun { task, control })
+            {
+                // Dropping the run future kills its process group.
+                previous.control.stop();
+                previous.task.abort();
+            }
+        })
+    };
 
     let test_sink: TestRunSink = {
         let runtime = runtime.clone();
@@ -92,6 +147,13 @@ pub fn run_sinks(
     };
 
     let cancel_sink: CancelRunSink = Arc::new(move |kind: CancelRunKind| {
+        if matches!(kind, CancelRunKind::Run | CancelRunKind::All) {
+            let guard = active_run.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(run) = guard.as_ref() {
+                // SIGTERM → grace → SIGKILL; the run reports `Finished` once the group exited.
+                run.control.stop();
+            }
+        }
         if matches!(kind, CancelRunKind::Build | CancelRunKind::All)
             && let Some(task) = active_build
                 .lock()
@@ -110,7 +172,12 @@ pub fn run_sinks(
         }
     });
 
-    (test_sink, build_sink, cancel_sink)
+    RunSinks {
+        test: test_sink,
+        build: build_sink,
+        project: project_sink,
+        cancel: cancel_sink,
+    }
 }
 
 /// Creates a standalone [`TestRunSink`] installed on the shell.
@@ -118,7 +185,18 @@ pub fn run_sinks(
 /// Starting a run aborts the previous one (its build process is killed on drop).
 #[must_use]
 pub fn test_run_sink(runtime: Handle, events: mpsc::UnboundedSender<AppEvent>) -> TestRunSink {
-    run_sinks(runtime, events).0
+    run_sinks(runtime, events).test
+}
+
+/// `main_class` of the first `java_main` run configuration in `kova.toml` (disambiguates
+/// several `main` classes for `▶`).
+fn configured_main_class(project_root: &Path) -> Option<String> {
+    let cfg = ProjectConfig::load_optional(project_root).ok().flatten()?;
+    cfg.run_configurations
+        .into_iter()
+        .find(|c| c.kind == RunConfigKind::JavaMain)
+        .and_then(|c| c.main_class)
+        .filter(|m| !m.trim().is_empty())
 }
 
 fn map_project_build_tool(project_root: &Path) -> Option<BuildTool> {
@@ -205,6 +283,58 @@ async fn execute_build(request: BuildRunRequest, events: mpsc::UnboundedSender<A
     runner.finish().await;
 }
 
+async fn execute_project_run(
+    request: ProjectRunRequest,
+    control: RunControl,
+    events: mpsc::UnboundedSender<AppEvent>,
+) {
+    let run_id = request.run_id;
+    flush_pending_saves(request.pending_saves).await;
+    let root = request.project_root;
+    let plan = detect_run_plan(
+        &root,
+        map_project_build_tool(&root),
+        configured_main_class(&root).as_deref(),
+    );
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(err) => {
+            // No silent fallback to tests (`KOVA-083`): explain why nothing runs.
+            drop(events.send(AppEvent::ProjectRunEvents {
+                run_id,
+                events: vec![RunEvent::Finished {
+                    exit_code: None,
+                    message: Some(err.to_string()),
+                }],
+            }));
+            return;
+        }
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let runner = AbortOnDrop::new(tokio::spawn(async move {
+        run_project(plan, request.env, control, tx).await;
+    }));
+    while let Some(first) = rx.recv().await {
+        let mut batch = vec![first];
+        while batch.len() < MAX_BATCH {
+            let Ok(next) = rx.try_recv() else {
+                break;
+            };
+            batch.push(next);
+        }
+        if events
+            .send(AppEvent::ProjectRunEvents {
+                run_id,
+                events: batch,
+            })
+            .is_err()
+        {
+            return;
+        }
+    }
+    runner.finish().await;
+}
+
 async fn execute_test(request: TestRunRequest, events: mpsc::UnboundedSender<AppEvent>) {
     let run_id = request.run_id;
     drop(events.send(AppEvent::ClearBuildProblems));
@@ -221,6 +351,8 @@ async fn execute_test(request: TestRunRequest, events: mpsc::UnboundedSender<App
         return;
     };
     let build_tool = map_project_build_tool(&project_root);
+    // `Tests ✓` (every test, no file scope) runs through the build tool CLI (`KOVA-083`).
+    let prefer_cli = request.targets.is_empty() && request.file.is_none();
     let bsp_request = BspRunRequest {
         project_root: project_root.clone(),
         targets: request.targets,
@@ -228,6 +360,7 @@ async fn execute_test(request: TestRunRequest, events: mpsc::UnboundedSender<App
         vm_options: request.vm_options,
         env: request.env,
         build_tool,
+        prefer_cli,
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let runner = AbortOnDrop::new(tokio::spawn(async move {
@@ -562,7 +695,7 @@ mod tests {
             .build()
             .unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let (_, build_sink, _) = run_sinks(runtime.handle().clone(), tx);
+        let build_sink = run_sinks(runtime.handle().clone(), tx).build;
         build_sink(BuildRunRequest {
             run_id: 9,
             label: "Build".to_owned(),
@@ -606,7 +739,7 @@ mod tests {
             .build()
             .unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let (_, build_sink, _) = run_sinks(runtime.handle().clone(), tx);
+        let build_sink = run_sinks(runtime.handle().clone(), tx).build;
         build_sink(BuildRunRequest {
             run_id: 3,
             label: "Build".to_owned(),
@@ -771,7 +904,7 @@ mod tests {
             .build()
             .unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let (_, build_sink, _) = run_sinks(runtime.handle().clone(), tx);
+        let build_sink = run_sinks(runtime.handle().clone(), tx).build;
         build_sink(BuildRunRequest {
             run_id: 42,
             label: "Build Gradle".to_owned(),
@@ -873,7 +1006,7 @@ exit 1
             .build()
             .unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let (test_sink, _, _) = run_sinks(runtime.handle().clone(), tx);
+        let test_sink = run_sinks(runtime.handle().clone(), tx).test;
         test_sink(TestRunRequest {
             run_id: 11,
             label: "Cargo Tests".to_owned(),
@@ -957,7 +1090,12 @@ exit 1
             .build()
             .unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let (test_sink, build_sink, cancel_sink) = run_sinks(runtime.handle().clone(), tx);
+        let RunSinks {
+            test: test_sink,
+            build: build_sink,
+            cancel: cancel_sink,
+            ..
+        } = run_sinks(runtime.handle().clone(), tx);
 
         build_sink(BuildRunRequest {
             run_id: 1,
@@ -1028,5 +1166,193 @@ exit 1
             !test_finished,
             "cancelled test run must abort before emitting TestEvent::RunFinished"
         );
+    }
+
+    fn collect_project_events(
+        runtime: &tokio::runtime::Runtime,
+        rx: &mut mpsc::UnboundedReceiver<AppEvent>,
+        expected_run: u64,
+    ) -> Vec<RunEvent> {
+        runtime.block_on(async {
+            let mut all = Vec::new();
+            while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await
+            {
+                if let AppEvent::ProjectRunEvents { run_id, events } = ev {
+                    assert_eq!(run_id, expected_run);
+                    let done = events
+                        .iter()
+                        .any(|e| matches!(e, RunEvent::Finished { .. }));
+                    all.extend(events);
+                    if done {
+                        break;
+                    }
+                }
+            }
+            all
+        })
+    }
+
+    #[test]
+    fn project_run_without_entry_point_reports_why_instead_of_running_tests() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("pom.xml"), "<project/>").unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sinks = run_sinks(runtime.handle().clone(), tx);
+        (sinks.project)(ProjectRunRequest {
+            run_id: 5,
+            project_root: tmp.path().to_path_buf(),
+            env: BTreeMap::new(),
+            pending_saves: Vec::new(),
+        });
+        let events = collect_project_events(&runtime, &mut rx, 5);
+        assert!(matches!(
+            events.as_slice(),
+            [RunEvent::Finished { exit_code: None, message: Some(m) }] if m.contains("No runnable entry point")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_run_uses_kova_toml_main_class_and_streams_maven_command() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("pom.xml"), "<project/>").unwrap();
+        for class in ["One", "Two"] {
+            let file = tmp.path().join(format!("src/main/java/a/{class}.java"));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(
+                &file,
+                format!(
+                    "package a;\nclass {class} {{ public static void main(String[] x) {{}} }}\n"
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            tmp.path().join("kova.toml"),
+            "schema_version = 1\n\n[[run_configurations]]\nname = \"Two\"\nkind = \"java_main\"\nmain_class = \"a.Two\"\n",
+        )
+        .unwrap();
+        let mvnw = tmp.path().join("mvnw");
+        std::fs::write(&mvnw, "#!/bin/sh\necho \"mvnw $*\"\n").unwrap();
+        std::fs::set_permissions(&mvnw, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let jdk = tmp.path().join("jdk/bin");
+        std::fs::create_dir_all(&jdk).unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(
+            "JAVA_HOME".to_owned(),
+            tmp.path().join("jdk").display().to_string(),
+        );
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sinks = run_sinks(runtime.handle().clone(), tx);
+        (sinks.project)(ProjectRunRequest {
+            run_id: 8,
+            project_root: tmp.path().to_path_buf(),
+            env,
+            pending_saves: Vec::new(),
+        });
+        let events = collect_project_events(&runtime, &mut rx, 8);
+        let lines: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                RunEvent::Line { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            lines.contains(&"mvnw compile exec:java -Dexec.mainClass=a.Two -B"),
+            "{lines:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished {
+                exit_code: Some(0),
+                ..
+            })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_run_stops_project_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("build.gradle"),
+            "plugins { id 'org.springframework.boot' version '3.3.0' }\n",
+        )
+        .unwrap();
+        let child_pid = tmp.path().join("child.pid");
+        let gradlew = tmp.path().join("gradlew");
+        std::fs::write(
+            &gradlew,
+            format!(
+                "#!/bin/sh\ntrap '' TERM\nsleep 60 &\necho $! > \"{}\"\nwait\n",
+                child_pid.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gradlew, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(tmp.path().join("jdk/bin")).unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(
+            "JAVA_HOME".to_owned(),
+            tmp.path().join("jdk").display().to_string(),
+        );
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sinks = run_sinks_with_grace(runtime.handle().clone(), tx, Duration::from_millis(200));
+        (sinks.project)(ProjectRunRequest {
+            run_id: 21,
+            project_root: tmp.path().to_path_buf(),
+            env,
+            pending_saves: Vec::new(),
+        });
+        let pid = runtime.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&child_pid)
+                    && !text.trim().is_empty()
+                {
+                    break text.trim().to_owned();
+                }
+                assert!(Instant::now() < deadline, "project run never started");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        (sinks.cancel)(CancelRunKind::Run);
+        let events = collect_project_events(&runtime, &mut rx, 21);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RunEvent::Line { text, .. } if text.contains("gradlew bootRun --console=plain")
+        )));
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { message: Some(m), .. }) if m.contains("stopped by user")
+        ));
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(!alive, "bootRun child {pid} survived Stop");
     }
 }

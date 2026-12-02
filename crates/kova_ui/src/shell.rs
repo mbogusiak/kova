@@ -167,7 +167,8 @@ use crate::test_runner::{
 use crate::theme::{KovaTheme, hsla_from_rgba};
 use git_views::CommitDockTab;
 use kova_config::{
-    KovaSettings, ProjectConfigDocument, RunConfigKind, RunConfiguration, SettingsDocument,
+    KovaSettings, ProjectBuildTool, ProjectConfig, ProjectConfigDocument, RunConfigKind,
+    RunConfiguration, SettingsDocument,
 };
 use kova_syntax::EntryPointKind;
 use kova_tools::git::GitRepository;
@@ -175,7 +176,7 @@ use kova_tools::http_runner::{
     HttpEnvironments, HttpExecutor, HttpExecutorConfig, HttpFile, HttpRequestSpec,
     discover_project_root, prepare_request_at_line,
 };
-use kova_tools::junit::{OutputStream, TestEvent, TestRun};
+use kova_tools::junit::{BuildTool, OutputStream, RunEvent, TestEvent, TestRun, detect_run_label};
 
 /// Canonical Islands UI layout geometry (`KOVA-025` spec §FR-1, `new_ui_dock_mockup.svg`).
 /// Outer margin, island gap and focus ring width come from [`LayoutDensity`] (`KOVA-026`);
@@ -374,6 +375,30 @@ pub enum BuildEvent {
 /// Host callback executing a [`BuildRunRequest`] off the UI thread.
 pub type BuildRunSink = Arc<dyn Fn(BuildRunRequest) + Send + Sync>;
 
+/// A request to start the project with its default run (`▶`, `KOVA-083`): Spring Boot,
+/// Quarkus, Gradle `application`, a `main` class or `cargo run`, detected by the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRunRequest {
+    /// Identifier echoed by the host with every [`RunEvent`] batch.
+    pub run_id: u64,
+    /// Project root.
+    pub project_root: PathBuf,
+    /// Extra environment variables.
+    pub env: BTreeMap<String, String>,
+    /// Dirty path-backed project files flushed atomically before spawning the run.
+    pub pending_saves: Vec<(PathBuf, String)>,
+}
+
+/// Host callback executing a [`ProjectRunRequest`] off the UI thread.
+pub type ProjectRunSink = Arc<dyn Fn(ProjectRunRequest) + Send + Sync>;
+
+/// State of the default project run shown in the *Run* panel (`KOVA-083`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProjectRunStatus {
+    Running { label: String },
+    Finished { exit_code: Option<i32> },
+}
+
 /// Which active background runner task to cancel on `Stop` (`Cmd+F2` / `■`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CancelRunKind {
@@ -381,11 +406,13 @@ pub enum CancelRunKind {
     Build,
     /// Cancel only the active test runner process.
     Test,
-    /// Cancel both active build and test processes.
+    /// Stop the default project run (`▶`): `SIGTERM` to its process group, then `SIGKILL`.
+    Run,
+    /// Cancel every active build, test and project run.
     All,
 }
 
-/// Host callback cancelling an in-flight build or test run.
+/// Host callback cancelling an in-flight build, test or project run.
 pub type CancelRunSink = Arc<dyn Fn(CancelRunKind) + Send + Sync>;
 
 /// Resolved Hsla colours for one frame (copied into row closures without borrowing the theme).
@@ -545,20 +572,30 @@ struct AnalysisResult {
     syntax: Option<Arc<EditorSyntax>>,
 }
 
-/// Most recently executed target re-run by `run.run_last` (`Ctrl+R` / `Shift+F10`).
-#[derive(Debug, Clone)]
+/// Explicitly selected target of `▶` / `run.run_last` (`Ctrl+R` / `Shift+F10`).
+///
+/// Only a `kova.toml` run configuration is sticky; gutter runs, `.http` requests and
+/// `Tests ✓` never change what `▶` starts (`KOVA-083`), so without one `▶` always starts the
+/// project's default run.
+#[derive(Debug, Clone, Copy)]
 enum LastRunTarget {
-    EntryPoint(RunEntryPointRequested),
-    HttpRequest {
-        request: RunEntryPointRequested,
-        file_key: PathBuf,
-    },
-    TestRun {
-        label: String,
-        targets: Vec<String>,
-        file: Option<PathBuf>,
-    },
     RunConfig(usize),
+}
+
+/// What `▶` starts: `Some(index)` of the selected run configuration, `None` for the project's
+/// default run. Test runs, gutter runs and the open editor never influence it (`KOVA-083`).
+fn play_target(last_run: Option<LastRunTarget>, run_config_count: usize) -> Option<usize> {
+    match last_run {
+        Some(LastRunTarget::RunConfig(idx)) if idx < run_config_count => Some(idx),
+        _ => None,
+    }
+}
+
+/// Last test run started from the gutter, a run configuration or `Tests ✓` (kept apart from
+/// [`LastRunTarget`] so `▶` never repeats tests).
+#[derive(Debug, Clone)]
+struct LastTestRun {
+    label: String,
 }
 
 /// Root GPUI view rendering the *Kova Islands* `IntelliJ` New UI workspace.
@@ -664,6 +701,16 @@ pub struct WorkspaceShell {
     run_scroll: ScrollHandle,
     next_build_run_id: u64,
     active_build_run_id: Option<u64>,
+    /// Host executor of the default project run (`▶`, `KOVA-083`).
+    project_run_sink: Option<ProjectRunSink>,
+    /// Active default project run id (`None` when idle).
+    active_project_run_id: Option<u64>,
+    /// Status of the last default project run (`None` before the first one).
+    project_run_status: Option<ProjectRunStatus>,
+    /// Whether the *Run* panel currently shows the project run (vs. `Build Project`).
+    run_panel_shows_project: bool,
+    /// Cached `(root, label)` of the default run shown in the titlebar.
+    project_run_label: std::cell::RefCell<Option<(PathBuf, String)>>,
     /// Shared `[[run_configurations]]` from the project `kova.toml`.
     run_configs: Vec<RunConfiguration>,
     /// Last `kova.toml` load / save error.
@@ -702,8 +749,10 @@ pub struct WorkspaceShell {
     find_in_files_task: Option<Task<()>>,
     /// MRU list of visited/opened document keys (`Cmd+E` / `Ctrl+E`).
     recent_files: Vec<PathBuf>,
-    /// Most recent run target for `run.run_last` (`Ctrl+R` / `Shift+F10`).
+    /// Explicitly selected run configuration for `▶` / `run.run_last`.
     last_run: Option<LastRunTarget>,
+    /// Last test run (never repeated by `▶`).
+    last_test_run: Option<LastTestRun>,
     /// Back/Forward cursor jump history (`KOVA-051`).
     nav_history: NavigationHistory,
     /// Host symbol definition resolver (Level 1 + LSP/Vineflower, `KOVA-051`).
@@ -921,6 +970,11 @@ impl WorkspaceShell {
             run_scroll: ScrollHandle::new(),
             next_build_run_id: 0,
             active_build_run_id: None,
+            project_run_sink: None,
+            active_project_run_id: None,
+            project_run_status: None,
+            run_panel_shows_project: false,
+            project_run_label: std::cell::RefCell::new(None),
             run_configs: Vec::new(),
             run_configs_error: None,
             debugger: DebuggerModel::default(),
@@ -941,6 +995,7 @@ impl WorkspaceShell {
             find_in_files_task: None,
             recent_files: vec![welcome_path],
             last_run: None,
+            last_test_run: None,
             nav_history: NavigationHistory::new(),
             definition_sink: None,
             next_definition_request_id: 1,
@@ -1492,7 +1547,6 @@ impl WorkspaceShell {
             self.start_test_run(test_request, cx);
             return;
         }
-        self.last_run = Some(LastRunTarget::EntryPoint(request.clone()));
         self.bottom_panel
             .append_build_log(request.log_line(), BuildLogKind::Info, None);
         self.dock_layout.bottom_open = Some(DockToolId::Run);
@@ -1509,12 +1563,6 @@ impl WorkspaceShell {
         text: &str,
         cx: &mut Context<'_, Self>,
     ) {
-        if let Some(file_key) = request.file_path.clone() {
-            self.last_run = Some(LastRunTarget::HttpRequest {
-                request: request.clone(),
-                file_key,
-            });
-        }
         let file = HttpFile::parse(text);
         let line = request.line;
         let title = file
@@ -1605,10 +1653,8 @@ impl WorkspaceShell {
     fn start_test_run(&mut self, mut request: TestRunRequest, cx: &mut Context<'_, Self>) {
         request.pending_saves = self.save_dirty_project_files(cx);
         self.bottom_panel.clear_build_problems();
-        self.last_run = Some(LastRunTarget::TestRun {
+        self.last_test_run = Some(LastTestRun {
             label: request.label.clone(),
-            targets: request.targets.clone(),
-            file: request.file.clone(),
         });
         let run_id = request.run_id;
         self.test_runner.start(request.clone());
@@ -1638,6 +1684,11 @@ impl WorkspaceShell {
     /// Installs the host executor of `Build Project` runs (`KOVA-058`).
     pub fn set_build_sink(&mut self, sink: BuildRunSink) {
         self.build_sink = Some(sink);
+    }
+
+    /// Installs the host executor of the default project run (`▶`, `KOVA-083`).
+    pub fn set_project_run_sink(&mut self, sink: ProjectRunSink) {
+        self.project_run_sink = Some(sink);
     }
 
     /// Installs the host callback cancelling active build/test runs (`KOVA-058`).
@@ -1782,6 +1833,7 @@ impl WorkspaceShell {
         self.next_build_run_id += 1;
         let run_id = self.next_build_run_id;
         self.active_build_run_id = Some(run_id);
+        self.run_panel_shows_project = false;
         self.bottom_panel.start_build(label.clone());
         self.dock_layout.bottom_open = Some(DockToolId::Run);
 
@@ -1806,7 +1858,125 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    /// Runs all tests in the active project (`Run → Run All Tests`).
+    /// Label of the last test run (gutter, run configuration or `Tests ✓`); `▶` never repeats it.
+    #[must_use]
+    pub fn last_test_run_label(&self) -> Option<&str> {
+        self.last_test_run.as_ref().map(|r| r.label.as_str())
+    }
+
+    /// Whether the default project run (`▶`) is active.
+    #[must_use]
+    pub const fn is_project_run_active(&self) -> bool {
+        self.active_project_run_id.is_some()
+    }
+
+    /// Starts the project's default run (`▶`, `KOVA-083`): Spring Boot / Quarkus / Gradle
+    /// `application` / `main` class / `cargo run`, independent of the open editor.
+    ///
+    /// While a run is active this is a no-op that only highlights the *Run* panel.
+    pub fn run_project_action(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(root) = self.project.root_owned() else {
+            self.set_notice(
+                StatusKind::Warning,
+                "Open a Gradle, Maven, or Cargo project to run it".to_owned(),
+                cx,
+            );
+            return;
+        };
+        self.dock_layout.bottom_open = Some(DockToolId::Run);
+        if self.active_project_run_id.is_some() {
+            self.run_panel_shows_project = true;
+            self.set_notice(
+                StatusKind::Info,
+                "The project is already running: stop it (■ / ⌘F2) to restart".to_owned(),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let pending_saves = self.save_dirty_project_files(cx);
+        // Re-detect the titlebar label on every run (build files may have changed).
+        self.project_run_label.borrow_mut().take();
+        let label = self.titlebar_run_label();
+
+        self.next_build_run_id += 1;
+        let run_id = self.next_build_run_id;
+        self.bottom_panel.clear_build_logs();
+        self.run_panel_shows_project = true;
+        self.run_scroll = ScrollHandle::new();
+        let request = ProjectRunRequest {
+            run_id,
+            project_root: root,
+            env: BTreeMap::new(),
+            pending_saves,
+        };
+        if let Some(sink) = &self.project_run_sink {
+            self.active_project_run_id = Some(run_id);
+            self.project_run_status = Some(ProjectRunStatus::Running { label });
+            sink(request);
+        } else {
+            self.bottom_panel.append_build_log(
+                "No run executor attached: launch Kova via `kova <project-dir>`.",
+                BuildLogKind::Stderr,
+                None,
+            );
+            self.project_run_status = Some(ProjectRunStatus::Finished { exit_code: None });
+        }
+        cx.notify();
+    }
+
+    /// Applies a batch of default project run events reported by the host for `run_id`.
+    pub fn apply_project_run_events(
+        &mut self,
+        run_id: u64,
+        events: Vec<RunEvent>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.active_project_run_id != Some(run_id) {
+            return;
+        }
+        for event in events {
+            match event {
+                RunEvent::Started { label } => {
+                    if !label.is_empty() {
+                        self.project_run_status = Some(ProjectRunStatus::Running { label });
+                    }
+                }
+                RunEvent::Line { stream, text } => {
+                    let kind = match stream {
+                        OutputStream::Stdout => BuildLogKind::Stdout,
+                        OutputStream::Stderr => BuildLogKind::Stderr,
+                    };
+                    self.bottom_panel.append_build_log(text, kind, None);
+                }
+                RunEvent::Finished { exit_code, message } => {
+                    if let Some(msg) = message {
+                        self.bottom_panel
+                            .append_build_log(msg, BuildLogKind::Stderr, None);
+                    }
+                    let summary = exit_code.map_or_else(
+                        || "Process finished".to_owned(),
+                        |code| format!("Process finished with exit code {code}"),
+                    );
+                    let kind = if exit_code == Some(0) {
+                        BuildLogKind::Success
+                    } else {
+                        BuildLogKind::Info
+                    };
+                    self.bottom_panel.append_build_log(summary, kind, None);
+                    self.project_run_status = Some(ProjectRunStatus::Finished { exit_code });
+                    self.active_project_run_id = None;
+                }
+            }
+        }
+        if self.run_panel_shows_project {
+            self.run_scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    /// Runs all tests in the active project (`Tests ✓`, `Run → Run All Tests`): always every
+    /// test of every module, regardless of the open file or the last run.
     pub fn run_all_tests_action(&mut self, cx: &mut Context<'_, Self>) {
         let Some(root) = self.project.root_owned() else {
             self.set_notice(
@@ -1826,6 +1996,16 @@ impl WorkspaceShell {
     /// Stops any active build, test run, or debug session (`Cmd+F2` / `Ctrl+F2` / `■`).
     pub fn stop_active_run_action(&mut self, cx: &mut Context<'_, Self>) {
         let mut stopped_any = false;
+        if self.active_project_run_id.is_some() {
+            if let Some(cancel) = &self.cancel_run_sink {
+                cancel(CancelRunKind::Run);
+            }
+            // The host reports `Finished` once the process group exited.
+            self.bottom_panel
+                .append_build_log("Stopping…", BuildLogKind::Info, None);
+            self.dock_layout.bottom_open = Some(DockToolId::Run);
+            stopped_any = true;
+        }
         if self.debugger.status().is_active() {
             self.send_debug([DebugCommand::Stop]);
             stopped_any = true;
@@ -2005,46 +2185,12 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    /// `▶` / `run.run_last`: the selected `kova.toml` run configuration, otherwise the project's
+    /// default run. Never falls back to tests and never depends on the open editor (`KOVA-083`).
     fn run_last_action(&mut self, cx: &mut Context<'_, Self>) {
-        match self.last_run.clone() {
-            Some(LastRunTarget::EntryPoint(req)) => self.handle_run_request(&req, cx),
-            Some(LastRunTarget::HttpRequest { request, file_key }) => {
-                let text = self
-                    .documents
-                    .get(&file_key)
-                    .map(|b| b.snapshot().text())
-                    .or_else(|| std::fs::read_to_string(self.debug_abs_path(&file_key)).ok())
-                    .unwrap_or_default();
-                self.run_http_request(&request, &text, cx);
-            }
-            Some(LastRunTarget::TestRun {
-                label,
-                targets,
-                file,
-            }) => {
-                let req =
-                    self.test_runner
-                        .new_request(label, targets, self.project.root_owned(), file);
-                self.start_test_run(req, cx);
-            }
-            Some(LastRunTarget::RunConfig(idx)) => self.run_configuration(idx, cx),
-            None => {
-                if let Some(req) = self.test_runner.rerun_all_request() {
-                    self.start_test_run(req, cx);
-                } else if !self.run_configs.is_empty() {
-                    self.run_configuration(0, cx);
-                } else if self
-                    .active_editor()
-                    .and_then(|editor| editor.read(cx).debug_entry_point())
-                    .is_some()
-                {
-                    self.run_context_action(cx);
-                } else if self.project.root().is_some() {
-                    self.run_all_tests_action(cx);
-                } else {
-                    self.run_context_action(cx);
-                }
-            }
+        match play_target(self.last_run, self.run_configs.len()) {
+            Some(idx) => self.run_configuration(idx, cx),
+            None => self.run_project_action(cx),
         }
         cx.notify();
     }
@@ -6137,37 +6283,43 @@ impl WorkspaceShell {
     // ---------------------------------------------------------------------------------------
 
     fn titlebar_run_label(&self) -> String {
-        match &self.last_run {
-            Some(LastRunTarget::TestRun { label, .. }) => label.clone(),
-            Some(LastRunTarget::EntryPoint(req)) => test_label(&req.symbol_name),
-            Some(LastRunTarget::HttpRequest { request, .. }) => request.symbol_name.clone(),
-            Some(LastRunTarget::RunConfig(idx)) => self
-                .run_configs
-                .get(*idx)
-                .map_or_else(|| self.project.name().to_owned(), |c| c.name.clone()),
-            None => {
-                if let Some(first) = self.run_configs.first() {
-                    first.name.clone()
-                } else if let Some(root) = self.project.root() {
-                    match BuildSystemKind::detect(root) {
-                        BuildSystemKind::Gradle => "Gradle".to_owned(),
-                        BuildSystemKind::Maven => "Maven".to_owned(),
-                        BuildSystemKind::Cargo => "Cargo".to_owned(),
-                        BuildSystemKind::Mixed => "Gradle / Maven".to_owned(),
-                        BuildSystemKind::Unknown => self.project.name().to_owned(),
-                    }
-                } else {
-                    "No Project".to_owned()
-                }
-            }
+        if let Some(LastRunTarget::RunConfig(idx)) = self.last_run
+            && let Some(config) = self.run_configs.get(idx)
+        {
+            return config.name.clone();
         }
+        let Some(root) = self.project.root() else {
+            return "No Project".to_owned();
+        };
+        if let Some((cached_root, label)) = self.project_run_label.borrow().as_ref()
+            && cached_root == root
+        {
+            return label.clone();
+        }
+        let override_tool = ProjectConfig::load_optional(root)
+            .ok()
+            .flatten()
+            .and_then(|cfg| match cfg.build_tool? {
+                ProjectBuildTool::Auto => None,
+                ProjectBuildTool::Gradle => Some(BuildTool::Gradle),
+                ProjectBuildTool::Maven => Some(BuildTool::Maven),
+                ProjectBuildTool::Cargo => Some(BuildTool::Cargo),
+            });
+        let mut label = detect_run_label(root, override_tool);
+        if label.is_empty() {
+            self.project.name().clone_into(&mut label);
+        }
+        *self.project_run_label.borrow_mut() = Some((root.to_path_buf(), label.clone()));
+        label
     }
 
     fn is_any_run_active(&self) -> bool {
-        matches!(
-            self.bottom_panel.build_status(),
-            BuildRunStatus::Running { .. }
-        ) || self.test_runner.run().is_some_and(TestRun::is_running)
+        self.active_project_run_id.is_some()
+            || matches!(
+                self.bottom_panel.build_status(),
+                BuildRunStatus::Running { .. }
+            )
+            || self.test_runner.run().is_some_and(TestRun::is_running)
             || self.debugger.status().is_active()
     }
 
@@ -6964,17 +7116,39 @@ impl WorkspaceShell {
         reason = "declarative GPUI layout for build status, run configs, and streaming log view"
     )]
     fn render_run_body(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
-        let (status_label, status_color) = match self.bottom_panel.build_status() {
-            BuildRunStatus::Idle => ("Idle".to_owned(), p.text_muted),
-            BuildRunStatus::Running { label } => (format!("{label}…"), p.border_focus),
-            BuildRunStatus::Finished {
-                success: true,
-                duration_ms,
-            } => (format!("Build succeeded ({duration_ms} ms)"), p.run_icon),
-            BuildRunStatus::Finished {
-                success: false,
-                duration_ms,
-            } => (format!("Build failed ({duration_ms} ms)"), p.error),
+        let project_status = self
+            .project_run_status
+            .as_ref()
+            .filter(|_| self.run_panel_shows_project);
+        let (status_label, status_color) = match (project_status, self.bottom_panel.build_status())
+        {
+            (Some(ProjectRunStatus::Running { label }), _) => {
+                (format!("{label}: running…"), p.border_focus)
+            }
+            (Some(ProjectRunStatus::Finished { exit_code: Some(0) }), _) => {
+                ("Finished (exit code 0)".to_owned(), p.run_icon)
+            }
+            (
+                Some(ProjectRunStatus::Finished {
+                    exit_code: Some(code),
+                }),
+                _,
+            ) => (format!("Finished (exit code {code})"), p.error),
+            (Some(ProjectRunStatus::Finished { exit_code: None }), _) => {
+                ("Stopped".to_owned(), p.text_muted)
+            }
+            (None, status) => match status {
+                BuildRunStatus::Idle => ("Idle".to_owned(), p.text_muted),
+                BuildRunStatus::Running { label } => (format!("{label}…"), p.border_focus),
+                BuildRunStatus::Finished {
+                    success: true,
+                    duration_ms,
+                } => (format!("Build succeeded ({duration_ms} ms)"), p.run_icon),
+                BuildRunStatus::Finished {
+                    success: false,
+                    duration_ms,
+                } => (format!("Build failed ({duration_ms} ms)"), p.error),
+            },
         };
         let is_building = matches!(
             self.bottom_panel.build_status(),
@@ -8637,6 +8811,18 @@ fn demo_project_nodes() -> Vec<ProjectNode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn play_starts_project_unless_a_run_configuration_is_selected() {
+        assert_eq!(play_target(None, 0), None);
+        assert_eq!(play_target(None, 3), None, "configs alone do not hijack ▶");
+        assert_eq!(play_target(Some(LastRunTarget::RunConfig(1)), 3), Some(1));
+        assert_eq!(
+            play_target(Some(LastRunTarget::RunConfig(4)), 3),
+            None,
+            "stale config index falls back to the project run"
+        );
+    }
 
     #[test]
     fn http_env_root_prefers_project_root() {

@@ -176,6 +176,13 @@ pub enum AppEvent {
         /// Events in arrival order.
         events: Vec<kova_ui::BuildEvent>,
     },
+    /// A batch of default project run (`▶`) events for run `run_id` (`KOVA-083`).
+    ProjectRunEvents {
+        /// Run identifier from the shell's project run request.
+        run_id: u64,
+        /// Events in arrival order.
+        events: Vec<kova_tools::junit::RunEvent>,
+    },
     /// Clears previous compiler/build diagnostics at the start of a build or test run (`KOVA-058`).
     ClearBuildProblems,
     /// Compile diagnostics of one file reported by the build server or compiler (`KOVA-040`, `KOVA-058`).
@@ -925,6 +932,9 @@ pub fn handle_app_event(
         ),
         AppEvent::TestEvents { run_id, events } => shell.apply_test_events(run_id, events, cx),
         AppEvent::BuildEvents { run_id, events } => shell.apply_build_events(run_id, events, cx),
+        AppEvent::ProjectRunEvents { run_id, events } => {
+            shell.apply_project_run_events(run_id, events, cx);
+        }
         AppEvent::ClearBuildProblems => shell.clear_build_problems(cx),
         AppEvent::BuildProblems { file, problems } => {
             shell.set_build_problems(&file, problems, cx);
@@ -1683,11 +1693,11 @@ fn install_shell_sinks(
 ) {
     shell.set_save_sink(save_sink(runtime.clone(), events.clone()));
     shell.set_settings_sink(settings_write_sink(runtime, events.clone()));
-    let (test_sink, build_sink, cancel_sink) =
-        test_runs::run_sinks(runtime.clone(), events.clone());
-    shell.set_test_run_sink(test_sink);
-    shell.set_build_sink(build_sink);
-    shell.set_cancel_run_sink(cancel_sink);
+    let sinks = test_runs::run_sinks(runtime.clone(), events.clone());
+    shell.set_test_run_sink(sinks.test);
+    shell.set_build_sink(sinks.build);
+    shell.set_project_run_sink(sinks.project);
+    shell.set_cancel_run_sink(sinks.cancel);
     shell.set_debug_sink(debug_sessions::debug_command_sink(
         runtime.clone(),
         events.clone(),

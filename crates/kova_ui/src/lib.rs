@@ -76,11 +76,11 @@ pub use shell::{
     NewItemKeyOutcome, NewProjectItemState, OpenProjectButton, OpenProjectDirtyEntry,
     OpenProjectKeyOutcome, OpenProjectModal, OpenProjectModalMode, OpenProjectRequestOutcome,
     PendingProjectSwitch, ProjectDropdownAction, ProjectDropdownKeyOutcome, ProjectDropdownModel,
-    ProjectDropdownRow, ProjectHostCommand, ProjectHostSink, RestoredSessionTab, StartupMetrics,
-    SwitchProjectError, SwitchProjectMode, UpdateBannerAction, UpdateFailureKind,
-    UpdateHostCommand, UpdateHostSink, UpdateKeyOutcome, UpdateModalButton, UpdateModalModel,
-    UpdateUiState, WorkspaceShell, canonicalize_or_raw, create_project_item_on_disk, format_bytes,
-    paths_match,
+    ProjectDropdownRow, ProjectHostCommand, ProjectHostSink, ProjectRunRequest, ProjectRunSink,
+    RestoredSessionTab, StartupMetrics, SwitchProjectError, SwitchProjectMode, UpdateBannerAction,
+    UpdateFailureKind, UpdateHostCommand, UpdateHostSink, UpdateKeyOutcome, UpdateModalButton,
+    UpdateModalModel, UpdateUiState, WorkspaceShell, canonicalize_or_raw,
+    create_project_item_on_disk, format_bytes, paths_match,
 };
 pub use terminal::{TerminalDock, TerminalLaunch, TerminalView};
 pub use test_runner::{TestRunRequest, TestRunSink, TestRunnerAction, TestRunnerModel};

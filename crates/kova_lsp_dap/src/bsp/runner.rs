@@ -75,6 +75,10 @@ pub struct TestRunRequest {
     pub env: BTreeMap<String, String>,
     /// Build tool forced by `kova.toml` (`None` = auto-detect).
     pub build_tool: Option<BuildTool>,
+    /// Prefer the build-tool command line over BSP (`Tests ✓` runs every test through
+    /// `gradle test` / `mvn test` for deterministic reports, `KOVA-083`); BSP is still used when
+    /// no Gradle / Maven / Cargo build is detected.
+    pub prefer_cli: bool,
 }
 
 /// How a test run is executed.
@@ -178,17 +182,20 @@ pub fn apply_submodule_scope(command: &mut TestCommand, project_root: &Path, sub
 }
 
 /// Chooses the test backend for `request` (BSP connection first for JVM projects, then the
-/// detected or configured build tool).
+/// detected or configured build tool; with [`TestRunRequest::prefer_cli`] the build tool wins).
 #[must_use]
 pub fn plan_test_backend(request: &TestRunRequest) -> Option<TestBackend> {
-    if request.build_tool != Some(BuildTool::Cargo)
+    let detected = request
+        .build_tool
+        .or_else(|| BuildTool::detect(&request.project_root));
+    let cli_first = request.prefer_cli && detected.is_some();
+    if !cli_first
+        && request.build_tool != Some(BuildTool::Cargo)
         && let Some(details) = BspConnectionDetails::discover_jvm(&request.project_root)
     {
         return Some(TestBackend::Bsp(details));
     }
-    let tool = request
-        .build_tool
-        .or_else(|| BuildTool::detect(&request.project_root))?;
+    let tool = detected?;
     let mut command = build_test_command(
         tool,
         &request.project_root,
@@ -484,14 +491,14 @@ enum CliMode {
     Test,
 }
 
-struct PreparedCommand {
-    program: PathBuf,
-    args: Vec<String>,
-    env_vars: BTreeMap<String, String>,
-    wrapper_via_sh: bool,
+pub(crate) struct PreparedCommand {
+    pub(crate) program: PathBuf,
+    pub(crate) args: Vec<String>,
+    pub(crate) env_vars: BTreeMap<String, String>,
+    pub(crate) wrapper_via_sh: bool,
 }
 
-fn prepare_command_env(
+pub(crate) fn prepare_command_env(
     working_dir: &Path,
     extra_env: &BTreeMap<String, String>,
     program: &Path,
@@ -855,6 +862,22 @@ mod tests {
             Some(TestBackend::Bsp(_))
         ));
 
+        // `Tests ✓` (all tests) forces the build-tool CLI even with a BSP connection.
+        let all = TestRunRequest {
+            project_root: tmp.path().to_path_buf(),
+            prefer_cli: true,
+            ..TestRunRequest::default()
+        };
+        let Some(TestBackend::Cli(cmd)) = plan_test_backend(&all) else {
+            panic!("expected CLI backend for prefer_cli");
+        };
+        assert_eq!(cmd.tool, BuildTool::Maven);
+        assert_eq!(cmd.args, vec!["test", "-B"]);
+        // Without a detectable build tool BSP remains the fallback.
+        std::fs::remove_file(tmp.path().join("pom.xml")).unwrap();
+        assert!(matches!(plan_test_backend(&all), Some(TestBackend::Bsp(_))));
+        std::fs::write(tmp.path().join("pom.xml"), "<project/>").unwrap();
+
         // Explicit Cargo override bypasses JVM BSP discovery.
         request.build_tool = Some(BuildTool::Cargo);
         let Some(TestBackend::Cli(cmd)) = plan_test_backend(&request) else {
@@ -1095,5 +1118,47 @@ fi
                 .report_dirs
                 .contains(&sub.join("target/surefire-reports"))
         );
+    }
+
+    #[test]
+    fn module_report_dirs_collect_junit_and_spock_reports_from_submodules() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("settings.gradle"), "include 'core'").unwrap();
+        std::fs::create_dir_all(tmp.path().join("core")).unwrap();
+        std::fs::write(tmp.path().join("core/build.gradle"), "").unwrap();
+        let gradle_dir = tmp.path().join("core/build/test-results/test");
+        std::fs::create_dir_all(&gradle_dir).unwrap();
+        std::fs::write(
+            gradle_dir.join("TEST-com.acme.OrderSpec.xml"),
+            r#"<testsuite name="com.acme.OrderSpec" tests="1" failures="0" errors="0" skipped="0" time="0.1"><testcase name="creates an order" classname="com.acme.OrderSpec" time="0.1"/></testsuite>"#,
+        )
+        .unwrap();
+        let maven_dir = tmp.path().join("target/surefire-reports");
+        std::fs::create_dir_all(&maven_dir).unwrap();
+        std::fs::write(
+            maven_dir.join("TEST-com.acme.OrderTest.xml"),
+            r#"<testsuite name="com.acme.OrderTest" tests="1" failures="1" errors="0" skipped="0" time="0.1"><testcase name="rejects" classname="com.acme.OrderTest" time="0.1"><failure message="boom">java.lang.AssertionError: boom</failure></testcase></testsuite>"#,
+        )
+        .unwrap();
+
+        let dirs = module_report_dirs(tmp.path());
+        assert!(dirs.contains(&gradle_dir));
+        assert!(dirs.contains(&maven_dir));
+        let (events, errors) = collect_reports(&dirs, None);
+        assert_eq!(errors.len(), 0);
+        let finished: Vec<(String, Option<String>)> = events
+            .iter()
+            .filter_map(|e| match e {
+                TestEvent::TestFinished { id, .. } => {
+                    Some((id.class_name.clone(), id.method.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(finished.contains(&(
+            "com.acme.OrderSpec".to_owned(),
+            Some("creates an order".to_owned())
+        )));
+        assert!(finished.contains(&("com.acme.OrderTest".to_owned(), Some("rejects".to_owned()))));
     }
 }
