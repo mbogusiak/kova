@@ -14,6 +14,7 @@ pub mod navigation;
 pub mod parameter_info;
 pub mod perf;
 pub mod project;
+pub mod quick_fix;
 pub mod sql_console;
 pub mod vim;
 
@@ -68,6 +69,10 @@ pub use project::{
     SessionLayoutState, WorkspaceSession, load_recent_workspaces, load_workspace_session,
     load_workspace_session_or_default, project_display_name, record_recent_workspace,
     save_recent_workspaces, save_workspace_session, scan_project,
+};
+pub use quick_fix::{
+    QuickFixCandidate, QuickFixContext, QuickFixItem, QuickFixKind, QuickFixPreview,
+    QuickFixResolver, compose_quick_fix_edits, extract_quick_fix_context,
 };
 
 pub use sql_console::{

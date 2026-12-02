@@ -16,6 +16,7 @@ pub mod hover_doc;
 pub mod io;
 pub mod menus;
 pub mod parameter_info;
+pub mod quick_fix;
 pub mod test_runs;
 pub mod theme_watch;
 pub mod updater;
@@ -232,6 +233,18 @@ pub enum AppEvent {
         request_id: u64,
         /// Resolution outcome.
         outcome: kova_ui::ParameterInfoOutcome,
+    },
+    /// Quick Fix items arrived from Level 1 or Level 2 (`jdt.ls` code actions) (`KOVA-081`).
+    QuickFixResolved {
+        /// Request identifier for stale-reply filtering.
+        request_id: u64,
+        /// Resolution outcome.
+        outcome: kova_ui::QuickFixOutcome,
+    },
+    /// A lazy LSP code action finished executing (`KOVA-081`).
+    QuickFixExecuted {
+        /// Edits and optional status message.
+        outcome: kova_ui::QuickFixExecuteOutcome,
     },
 }
 
@@ -938,6 +951,13 @@ pub fn handle_app_event(
             request_id,
             outcome,
         } => shell.apply_parameter_info_result(request_id, outcome, cx),
+        AppEvent::QuickFixResolved {
+            request_id,
+            outcome,
+        } => shell.apply_quick_fix_result(request_id, outcome, cx),
+        AppEvent::QuickFixExecuted { outcome } => {
+            shell.apply_quick_fix_executed(outcome, window, cx);
+        }
     }
 }
 
@@ -1655,6 +1675,9 @@ fn install_shell_sinks(
         runtime.clone(),
         events.clone(),
     ));
+    let (quick_fix_sink, quick_fix_execute_sink) = quick_fix::quick_fix_sinks(runtime, events);
+    shell.set_quick_fix_sink(quick_fix_sink);
+    shell.set_quick_fix_execute_sink(quick_fix_execute_sink);
     shell.set_project_host_sink(project_host_sink);
     shell.set_update_host_sink(update_host_sink);
 }

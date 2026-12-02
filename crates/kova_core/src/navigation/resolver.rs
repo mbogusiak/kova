@@ -205,7 +205,7 @@ impl SourceLanguageKind {
         }
     }
 
-    fn is_keyword(self, word: &str) -> bool {
+    pub(crate) fn is_keyword(self, word: &str) -> bool {
         match self {
             Self::Java => JAVA_KEYWORDS.contains(&word),
             Self::Kotlin => KOTLIN_KEYWORDS.contains(&word),

@@ -12,6 +12,7 @@ pub mod ime;
 pub mod input;
 pub mod line_cache;
 pub mod parameter_info;
+pub mod quick_fix;
 pub mod shared;
 pub mod state;
 pub mod syntax;
@@ -29,11 +30,14 @@ use gpui::{
     Render, ScrollWheelEvent, ShapedLine, SharedString, Styled as _, Task, Window, div, px,
 };
 use kova_buffer::{Buffer, BufferSnapshot, BufferVersion, Motion, SelectionSet, TextEdit};
+use kova_core::completion::CompletionTextEdit;
 use kova_core::navigation::{SourceLanguageKind, navigable_identifier_at_byte};
+use kova_core::quick_fix::compose_quick_fix_edits;
 use kova_syntax::EntryPoint;
 use kova_tools::git::{GitRepository, gutter_hunks};
 use smallvec::SmallVec;
 
+use crate::dock::ProblemSeverity;
 use crate::editor::completion::{CaretWindowRect, CompletionInsertion};
 
 use crate::editor::element::EditorCanvasElement;
@@ -176,6 +180,28 @@ pub enum EditorEvent {
     HoverPointerLeft,
     /// Editor scrolled or received a pointer press that should dismiss any open Quick Doc card (`KOVA-075`).
     HoverDismissRequested,
+    /// User clicked a red lightbulb in the gutter to trigger Quick Fix (`KOVA-081`).
+    QuickFixRequested {
+        /// 0-based buffer row of the clicked lightbulb.
+        row: usize,
+        /// Byte offset of the diagnostic/symbol on that row.
+        byte: usize,
+    },
+}
+
+/// Inline diagnostic range and gutter Quick Fix indicator (`KOVA-081`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorDiagnostic {
+    /// 0-based buffer row.
+    pub row: usize,
+    /// UTF-8 byte range to underline with a squiggle.
+    pub byte_range: Range<usize>,
+    /// Diagnostic severity (`Error` → red squiggle + red lightbulb).
+    pub severity: ProblemSeverity,
+    /// Diagnostic message.
+    pub message: String,
+    /// Whether a red Quick Fix lightbulb should appear in the gutter for `row`.
+    pub has_quick_fix: bool,
 }
 
 /// Identifier currently underlined under `Cmd+Hover` / `Ctrl+Hover` (`KOVA-051`).
@@ -259,6 +285,7 @@ pub struct EditorView {
     hover_doc_ident: Option<Range<usize>>,
     find_bar: FindBarState,
     find_focus_handle: FocusHandle,
+    diagnostics: Vec<EditorDiagnostic>,
 }
 
 impl EditorView {
@@ -316,6 +343,7 @@ impl EditorView {
             hover_doc_ident: None,
             find_bar: FindBarState::new(),
             find_focus_handle: cx.focus_handle(),
+            diagnostics: Vec::new(),
         }
     }
 
@@ -507,6 +535,33 @@ impl EditorView {
             self.reveal_row(row);
         }
         cx.notify();
+    }
+
+    /// Inline diagnostics (red squiggles and gutter quick-fix lightbulbs) (`KOVA-081`).
+    #[must_use]
+    pub fn diagnostics(&self) -> &[EditorDiagnostic] {
+        &self.diagnostics
+    }
+
+    /// Replaces the inline diagnostics shown in this editor view (`KOVA-081`).
+    pub fn set_diagnostics(
+        &mut self,
+        diagnostics: Vec<EditorDiagnostic>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.diagnostics == diagnostics {
+            return;
+        }
+        self.diagnostics = diagnostics;
+        cx.notify();
+    }
+
+    /// Returns the first diagnostic on `row` eligible for a gutter Quick Fix lightbulb.
+    #[must_use]
+    pub fn quick_fix_row(&self, row: usize) -> Option<&EditorDiagnostic> {
+        self.diagnostics
+            .iter()
+            .find(|d| d.row == row && d.has_quick_fix)
     }
 
     /// Git gutter and inline blame state for this editor (`KOVA-043`).
@@ -1181,6 +1236,48 @@ impl EditorView {
         if changed {
             self.state.set_caret(composed.caret_after);
 
+            let lines_after = self.state.snapshot().len_lines();
+            if lines_after != lines_before {
+                let delta = isize::try_from(lines_after)
+                    .unwrap_or(isize::MAX)
+                    .saturating_sub(isize::try_from(lines_before).unwrap_or(isize::MAX));
+                self.fold_map.shift_after_edit(row_before, delta);
+            }
+        }
+        self.finish_input(started, changed, cx);
+        changed
+    }
+
+    /// Applies Quick Fix [`CompletionTextEdit`]s as one atomic Undo transaction (`KOVA-081`).
+    pub fn apply_quick_fix_edits(
+        &mut self,
+        edits: &[CompletionTextEdit],
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if self.state.is_read_only() || edits.is_empty() {
+            return false;
+        }
+        let started = Instant::now();
+        self.reset_cursor_blink(window, cx);
+        self.state.sync_external_edits();
+
+        let snap = self.state.snapshot();
+        let lines_before = snap.len_lines();
+        let fallback_caret = self.state.primary_head();
+        let row_before = snap
+            .byte_to_point(fallback_caret.min(snap.len_bytes()))
+            .map_or(0, |p| p.row);
+        let composed = compose_quick_fix_edits(&snap, edits, fallback_caret);
+        if composed.edits.is_empty() {
+            return false;
+        }
+
+        let changed = self
+            .state
+            .apply_edits(&composed.edits, kova_buffer::EditOrigin::Compound);
+        if changed {
+            self.state.set_caret(composed.caret_after);
             let lines_after = self.state.snapshot().len_lines();
             if lines_after != lines_before {
                 let delta = isize::try_from(lines_after)
@@ -2231,11 +2328,18 @@ impl EditorView {
         }
         match ViewportMetrics::gutter_slot_at(local_x, self.last_gutter_width_px) {
             GutterSlot::Run => {
-                let entry = self.entry_point_at(row).cloned();
-                entry.is_some_and(|entry| {
+                if let Some(entry) = self.entry_point_at(row).cloned() {
                     cx.emit(EditorEvent::RunEntryPoint(Box::new(entry)));
-                    true
-                })
+                    return true;
+                }
+                if let Some(diag) = self.quick_fix_row(row).cloned() {
+                    let byte = diag.byte_range.start;
+                    self.state.set_caret(byte);
+                    cx.emit(EditorEvent::QuickFixRequested { row, byte });
+                    cx.notify();
+                    return true;
+                }
+                false
             }
             GutterSlot::Fold => self.toggle_fold_row(row),
             GutterSlot::Other => {

@@ -12,9 +12,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kova_buffer::BufferSnapshot;
-use kova_core::completion::{CompletionProposal, CompletionTriggerKind};
+use kova_core::completion::{CompletionProposal, CompletionTextEdit, CompletionTriggerKind};
 use kova_core::hover::{HoverDocTrigger, HoverQuickDoc};
 use kova_core::parameter_info::ParameterInfoSignature;
+use kova_core::quick_fix::QuickFixItem;
 
 /// Status-bar message when saving an *Untitled* buffer without a path.
 pub const SAVE_PATH_REQUIRED_MESSAGE: &str = "Save path required (open via `kova <path>`)";
@@ -275,6 +276,75 @@ pub enum ParameterInfoOutcome {
 
 /// Callback that resolves a [`ParameterInfoRequest`] off the UI thread (`KOVA-077`).
 pub type ParameterInfoSink = Arc<dyn Fn(ParameterInfoRequest) + Send + Sync>;
+
+/// Request to resolve Quick Fix / Intention items at `cursor_byte` (`KOVA-081`),
+/// dispatched to a host [`QuickFixSink`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickFixRequest {
+    /// Monotonic request identifier so stale async replies can be discarded.
+    pub request_id: u64,
+    /// Open workspace root directory, if any.
+    pub project_root: Option<PathBuf>,
+    /// Active document key (project-relative inside workspace, or absolute outside).
+    pub source_path: PathBuf,
+    /// Full text snapshot of the active document.
+    pub source_text: String,
+    /// Byte offset of the caret or clicked diagnostic.
+    pub cursor_byte: usize,
+    /// In-memory contents of currently open buffers.
+    pub open_buffers: Vec<(PathBuf, String)>,
+    /// Project-relative paths from the workspace tree.
+    pub workspace_files: Vec<PathBuf>,
+}
+
+/// Outcome returned by the host [`QuickFixSink`] for a [`QuickFixRequest`] (`KOVA-081`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuickFixOutcome {
+    /// Quick Fix items ready for display (Level 1 immediate or Level 2 LSP merged).
+    Ready {
+        /// Document byte offset where the popup anchors.
+        anchor_byte: usize,
+        /// Resolved Quick Fix items.
+        items: Vec<QuickFixItem>,
+        /// `true` when no further asynchronous LSP stage will follow.
+        is_final: bool,
+    },
+    /// No Quick Fix items produced for this stage.
+    Empty {
+        /// `true` when no further asynchronous LSP stage will follow.
+        is_final: bool,
+    },
+}
+
+/// Callback that resolves a [`QuickFixRequest`] off the UI thread (`KOVA-081`).
+pub type QuickFixSink = Arc<dyn Fn(QuickFixRequest) + Send + Sync>;
+
+/// Request to resolve & execute a lazy LSP `CodeActionChoice` via `apply_code_action` (`KOVA-081`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickFixExecuteRequest {
+    /// Request identifier that produced the LSP code action.
+    pub request_id: u64,
+    /// Index of the action inside the host's cached LSP choices for `request_id`.
+    pub lsp_action_index: usize,
+    /// Active document key.
+    pub source_path: PathBuf,
+    /// Open workspace root directory, if any.
+    pub project_root: Option<PathBuf>,
+}
+
+/// Outcome of executing a lazy LSP code action (`KOVA-081`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickFixExecuteOutcome {
+    /// Active document key the edits target.
+    pub source_path: PathBuf,
+    /// Edits to apply atomically to the active buffer.
+    pub edits: Vec<CompletionTextEdit>,
+    /// Optional status notice or error message.
+    pub message: Option<String>,
+}
+
+/// Callback that executes a lazy LSP code action off the UI thread (`KOVA-081`).
+pub type QuickFixExecuteSink = Arc<dyn Fn(QuickFixExecuteRequest) + Send + Sync>;
 
 /// Severity of the transient status-bar message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

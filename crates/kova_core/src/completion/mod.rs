@@ -25,8 +25,9 @@ pub use resolver::{
 };
 pub use types::{
     ComposedCompletionEdit, TYPE_COMPLETION_LIMIT, TypeCandidate, build_type_proposals,
-    compose_completion_edits, import_edit_for_type, project_type_candidates, type_name_matches,
-    type_requires_import,
+    compose_completion_edits, has_conflicting_import, import_edit_for_type,
+    project_type_candidates, static_import_edit_for_member, static_import_requires_import,
+    type_name_matches, type_requires_import,
 };
 
 /// Visual category of a completion proposal (`M` / `F` / `C` / `K`).

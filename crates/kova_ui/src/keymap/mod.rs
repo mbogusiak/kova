@@ -268,6 +268,10 @@ pub enum ShellAction {
     CompleteBasic,
     /// Show Parameter Info tooltip at caret (`Cmd+P` on macOS, `Ctrl+P` on Linux/Windows).
     ParameterInfo,
+    /// Show Quick Fix / Intentions popup at caret (`Alt+Enter` / `Option+Enter`).
+    ShowIntentions,
+    /// Rename symbol under caret or selected tree item (`Shift+F6`).
+    RenameReference,
     /// Show Quick Documentation popup at caret (`F1` on macOS, `Ctrl+Q` on Linux/Windows).
     QuickDocumentation,
     /// Collapse foldable region at caret (`Cmd+-` / `Ctrl+-`).
@@ -380,6 +384,8 @@ impl ShellAction {
             ids::EDITOR_ESCAPE => Self::EditorEscape,
             ids::EDITOR_COMPLETE_BASIC => Self::CompleteBasic,
             ids::EDITOR_PARAMETER_INFO => Self::ParameterInfo,
+            ids::EDITOR_SHOW_INTENTIONS => Self::ShowIntentions,
+            ids::REFACTOR_RENAME => Self::RenameReference,
             ids::EDITOR_QUICK_DOC => Self::QuickDocumentation,
             ids::EDITOR_DUPLICATE_LINE => Self::DuplicateLine,
             ids::EDITOR_DELETE_LINE => Self::DeleteLine,
@@ -1637,6 +1643,42 @@ mod tests {
             press(&mut linux, "ctrl-p", FocusContext::EditorText, false, now),
             DispatchOutcome::Action(ShellAction::ParameterInfo)
         );
+    }
+
+    #[test]
+    fn alt_enter_resolves_to_show_intentions_and_shift_f6_to_rename_reference() {
+        let now = Instant::now();
+        for platform in [Platform::MacOs, Platform::Linux] {
+            let mut layer = KeyDispatchLayer::new(platform);
+            assert_eq!(
+                press(
+                    &mut layer,
+                    "alt-enter",
+                    FocusContext::EditorText,
+                    false,
+                    now
+                ),
+                DispatchOutcome::Action(ShellAction::ShowIntentions),
+                "{platform:?} alt+enter in editor"
+            );
+            assert_eq!(
+                press(
+                    &mut layer,
+                    "alt-enter",
+                    FocusContext::EditorVimNormal,
+                    true,
+                    now
+                ),
+                DispatchOutcome::Action(ShellAction::ShowIntentions),
+                "{platform:?} alt+enter in vim normal"
+            );
+            assert_eq!(
+                press(&mut layer, "shift-f6", FocusContext::EditorText, false, now),
+                DispatchOutcome::Action(ShellAction::RenameReference),
+                "{platform:?} shift+f6 in editor"
+            );
+            assert!(!is_text_composition(&ks("alt-enter"), platform));
+        }
     }
 
     #[test]

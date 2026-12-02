@@ -39,6 +39,110 @@ pub struct LocatedClassBytes {
     pub bytes: Vec<u8>,
 }
 
+/// Candidate static method discovered in project, JDK, or dependency bytecode (`KOVA-081`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticMethodHit {
+    /// Canonical FQCN of the declaring class (`java.util.Objects`, `org.apache.commons.lang3.stream.Streams`).
+    pub owner_fqcn: String,
+    /// Exact static method name (`nonNull`).
+    pub method_name: String,
+    /// Parameter list signature (`Some("(Object)")`), if known.
+    pub params_signature: Option<String>,
+    /// Return type (`Some("boolean")`), if known.
+    pub return_type: Option<String>,
+    /// Priority rank (lower is preferred).
+    pub priority: u16,
+}
+
+/// Priority rank for a static method owner (`java.util.Objects` → 0, project → 1,
+/// `org.apache.commons.*` → 2, core `java.*` utilities → 3, other `java/javax` → 4, else 5).
+#[must_use]
+pub fn static_method_owner_priority(fqcn: &str, is_project: bool) -> u16 {
+    if fqcn == "java.util.Objects" {
+        return 0;
+    }
+    if is_project {
+        return 1;
+    }
+    if fqcn.starts_with("org.apache.commons.") {
+        return 2;
+    }
+    if fqcn.starts_with("java.util.")
+        || fqcn.starts_with("java.nio.file.")
+        || fqcn.starts_with("java.lang.")
+    {
+        return 3;
+    }
+    if fqcn.starts_with("java.") || fqcn.starts_with("javax.") {
+        return 4;
+    }
+    5
+}
+
+/// Returns `true` when `fqcn`'s simple name follows common static-utility naming conventions.
+#[must_use]
+pub fn is_likely_static_utility_type(fqcn: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "Util",
+        "Utils",
+        "Utilities",
+        "Helper",
+        "Helpers",
+        "Support",
+        "Factory",
+        "Factories",
+        "Objects",
+        "Strings",
+        "Streams",
+        "Collections",
+        "Arrays",
+        "Files",
+        "Paths",
+        "Collectors",
+        "Assertions",
+        "Assert",
+        "Matchers",
+        "Preconditions",
+        "Validate",
+        "Functions",
+        "CompletableFuture",
+        "Executors",
+    ];
+    let simple = fqcn.rsplit('.').next().unwrap_or(fqcn);
+    SUFFIXES.iter().any(|suffix| simple.ends_with(suffix))
+}
+
+const COMMON_JDK_STATIC_UTILITIES: &[&str] = &[
+    "java.util.Objects",
+    "java.util.Collections",
+    "java.util.Arrays",
+    "java.nio.file.Files",
+    "java.nio.file.Paths",
+    "java.util.stream.Collectors",
+    "java.util.stream.Stream",
+    "java.lang.Math",
+    "java.lang.System",
+    "java.util.List",
+    "java.util.Set",
+    "java.util.Map",
+    "java.util.Optional",
+    "java.time.Instant",
+    "java.time.LocalDate",
+    "java.time.LocalDateTime",
+    "java.time.Duration",
+    "java.util.regex.Pattern",
+    "java.util.concurrent.CompletableFuture",
+    "java.util.concurrent.Executors",
+    "java.lang.Thread",
+    "java.lang.Integer",
+    "java.lang.Long",
+    "java.lang.Double",
+    "java.lang.Boolean",
+    "java.lang.String",
+];
+
+const MAX_EXTRA_JDK_STATIC_PROBES: usize = 48;
+
 /// Maximum depth when traversing `super_fqcn` and `interfaces` for inherited completion members.
 const MAX_INHERITANCE_DEPTH: usize = 8;
 
@@ -645,6 +749,118 @@ impl JdkOnDemandIndex {
         None
     }
 
+    /// Searches for static methods named `method_name` across `snapshot` (project & cached
+    /// types), already-cached JDK classes, common JDK utility classes, and utility-named JDK
+    /// archives (`KOVA-081`), sorted by owner priority (`java.util.Objects` → project →
+    /// `org.apache.commons.*` → core JDK).
+    #[must_use]
+    pub fn find_static_methods(
+        &self,
+        method_name: &str,
+        snapshot: Option<&JvmIndexSnapshot>,
+        limit: usize,
+    ) -> Vec<StaticMethodHit> {
+        if method_name.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let mut hits: Vec<StaticMethodHit> = Vec::new();
+        let mut seen_owners: HashSet<String> = HashSet::new();
+
+        if let Some(snap) = snapshot {
+            for (idx, ty) in snap.types().iter().enumerate() {
+                let is_project = matches!(ty.origin, JvmSourceOrigin::ProjectSource { .. });
+                for member in snap.members_at(idx) {
+                    if member.kind != JvmSymbolKind::Method
+                        || !member.modifiers.is_static
+                        || member.name != method_name
+                    {
+                        continue;
+                    }
+                    let allowed = if is_project {
+                        member.modifiers.visibility != JvmVisibility::Private
+                    } else {
+                        member.modifiers.visibility == JvmVisibility::Public
+                    };
+                    if !allowed || !seen_owners.insert(ty.fqcn.clone()) {
+                        continue;
+                    }
+                    let (params_signature, return_type) =
+                        split_display_signature(member.kind, &member.display_signature);
+                    hits.push(StaticMethodHit {
+                        owner_fqcn: ty.fqcn.clone(),
+                        method_name: member.name.clone(),
+                        params_signature,
+                        return_type,
+                        priority: static_method_owner_priority(&ty.fqcn, is_project),
+                    });
+                    break;
+                }
+            }
+        }
+
+        // Inspect already-cached JDK classes without touching disk.
+        {
+            let cache = self.cache.read().unwrap_or_else(PoisonError::into_inner);
+            for (fqcn, unit_opt) in cache.iter() {
+                if seen_owners.contains(fqcn) {
+                    continue;
+                }
+                if let Some(unit) = unit_opt
+                    && let Some(hit) = extract_static_method_from_unit(unit, method_name)
+                {
+                    seen_owners.insert(fqcn.clone());
+                    hits.push(hit);
+                }
+            }
+        }
+
+        // Probe well-known JDK utility classes.
+        for &fqcn in COMMON_JDK_STATIC_UTILITIES {
+            if seen_owners.contains(fqcn) {
+                continue;
+            }
+            if let Some(unit) = self.lookup_class(fqcn)
+                && let Some(hit) = extract_static_method_from_unit(&unit, method_name)
+            {
+                seen_owners.insert(fqcn.to_owned());
+                hits.push(hit);
+            }
+        }
+
+        // Probe additional JDK archive types (all for small test archives, else utility-named).
+        if self.has_archives() && hits.len() < limit {
+            let names: Vec<String> = self.type_names().map(str::to_owned).collect();
+            let scan_all = names.len() <= 256;
+            let mut probed = 0usize;
+            for fqcn in names {
+                if seen_owners.contains(&fqcn) {
+                    continue;
+                }
+                if !scan_all && !is_likely_static_utility_type(&fqcn) {
+                    continue;
+                }
+                if !scan_all && probed >= MAX_EXTRA_JDK_STATIC_PROBES {
+                    break;
+                }
+                probed += 1;
+                if let Some(unit) = self.lookup_class(&fqcn)
+                    && let Some(hit) = extract_static_method_from_unit(&unit, method_name)
+                {
+                    seen_owners.insert(fqcn);
+                    hits.push(hit);
+                }
+            }
+        }
+
+        hits.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.owner_fqcn.cmp(&b.owner_fqcn))
+        });
+        hits.truncate(limit);
+        hits
+    }
+
     /// Locates and reads raw `.class` bytes for `fqcn` from `.jmod` or `rt.jar` archives without
     /// parsing the full class model.
     #[must_use]
@@ -874,6 +1090,27 @@ pub(crate) fn fqcn_entry_candidates(fqcn: &str) -> Vec<String> {
         }
     }
     out
+}
+
+fn extract_static_method_from_unit(
+    unit: &ParsedClassUnit,
+    method_name: &str,
+) -> Option<StaticMethodHit> {
+    let member = unit.members.iter().find(|m| {
+        m.kind == JvmSymbolKind::Method
+            && m.modifiers.is_static
+            && m.modifiers.visibility == JvmVisibility::Public
+            && m.name == method_name
+    })?;
+    let (params_signature, return_type) =
+        split_display_signature(member.kind, &member.display_signature);
+    Some(StaticMethodHit {
+        owner_fqcn: unit.ty.fqcn.clone(),
+        method_name: member.name.clone(),
+        params_signature,
+        return_type,
+        priority: static_method_owner_priority(&unit.ty.fqcn, false),
+    })
 }
 
 fn descriptor_to_fqcn(descriptor: &str) -> Option<String> {
@@ -1446,5 +1683,63 @@ public static boolean isNull(Object obj) { return obj == null; }\n}\n";
         assert_eq!(view.match_params("none", "()"), None);
         assert_eq!(normalize_param_type("final java.util.Map<K, V>"), "Map");
         assert_eq!(strip_param_name("@NonNull String s"), "@NonNull String");
+    }
+
+    #[test]
+    fn find_static_methods_prioritizes_objects_project_and_jdk_utilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let jmods = dir.path().join("jmods");
+        std::fs::create_dir_all(&jmods).unwrap();
+        write_zip(
+            &jmods.join("java.base.jmod"),
+            true,
+            &[
+                (
+                    "classes/java/util/Objects.class",
+                    build_class(
+                        "java/util/Objects",
+                        0x0031,
+                        &[("nonNull", "(Ljava/lang/Object;)Z", 0x0009)],
+                    ),
+                ),
+                (
+                    "classes/java/lang/HelperUtil.class",
+                    build_class(
+                        "java/lang/HelperUtil",
+                        0x0031,
+                        &[
+                            ("nonNull", "(Ljava/lang/Object;)Z", 0x0009),
+                            ("instanceOnly", "()V", 0x0001),
+                        ],
+                    ),
+                ),
+            ],
+        );
+        let project_unit = parse_java_source(
+            Path::new("Checks.java"),
+            "package com.acme;\npublic class Checks {\n    public static boolean nonNull(Object o) { return o != null; }\n}\n",
+            &SourceScanOptions::default(),
+        )
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+        let snapshot = JvmIndexSnapshot::from_units(&[project_unit]);
+        let index = JdkOnDemandIndex::from_jmods_dir(jmods);
+
+        let hits = index.find_static_methods("nonNull", Some(&snapshot), 10);
+        let owners: Vec<&str> = hits.iter().map(|h| h.owner_fqcn.as_str()).collect();
+        assert_eq!(
+            owners,
+            vec![
+                "java.util.Objects",
+                "com.acme.Checks",
+                "java.lang.HelperUtil",
+            ]
+        );
+        assert_eq!(
+            index.find_static_methods("instanceOnly", Some(&snapshot), 10),
+            Vec::new()
+        );
     }
 }
