@@ -11,15 +11,20 @@ use gpui::{
     Style, TextRun, Window, fill, point, px, relative, size,
 };
 use kova_buffer::BufferSnapshot;
+use kova_core::diagnostics::{DiagnosticSeverity, EditorDiagnostic};
 use kova_syntax::{GutterIconRole, HighlightSpan};
-use kova_theme::{RgbaColor, SyntaxTokens};
+use kova_theme::{RgbaColor, SyntaxStyle, SyntaxTokens};
 use kova_tools::git::LineChangeKind;
 use smallvec::SmallVec;
 
 use crate::debugger::BreakpointIcon;
 use crate::dock::ProblemSeverity;
-use crate::editor::highlight::{build_line_text_runs, segment_line_styles};
+use crate::editor::highlight::{
+    StyledSegment, apply_diagnostic_styles, build_line_text_runs, floor_char_boundary,
+    segment_line_styles,
+};
 use crate::editor::line_cache::LineCacheKey;
+use crate::editor::state::ScrollbarDiagnosticTick;
 use crate::editor::syntax::EditorSyntax;
 use crate::editor::viewport::{
     GUTTER_DIGITS_GAP_PX, GUTTER_FOLD_SLOT_PX, GUTTER_GIT_BAR_SLOT_PX, GUTTER_RIGHT_PAD_PX,
@@ -182,13 +187,16 @@ struct GitGutterMarker {
     at_bottom: bool,
 }
 
-/// Per-frame syntax highlighting inputs for [`shape_visible_line`].
+/// Per-frame syntax highlighting and diagnostic overlay inputs for [`shape_visible_line`].
 struct HighlightCtx<'a> {
     syntax: Option<&'a EditorSyntax>,
     rows: &'a [(usize, usize)],
     spans: Option<Vec<HighlightSpan>>,
     tokens: &'a SyntaxTokens,
     default_fg: RgbaColor,
+    diagnostics: &'a [EditorDiagnostic],
+    error_color: RgbaColor,
+    warning_color: RgbaColor,
 }
 
 impl HighlightCtx<'_> {
@@ -247,6 +255,7 @@ pub struct EditorPrepaintState {
     overlays: Overlays,
     scrollbar_thumb: Option<(f32, f32)>,
     scrollbar_active: bool,
+    diagnostic_ticks: Vec<ScrollbarDiagnosticTick>,
 }
 
 /// Virtualized GPUI canvas element for [`EditorView`].
@@ -319,6 +328,8 @@ impl Element for EditorCanvasElement {
         let pill_fg = hsla_from_rgba(theme.text().muted);
         let syntax_tokens = theme.tokens().syntax.clone();
         let default_fg = theme.editor().foreground;
+        let error_color = theme.editor().diagnostic_error;
+        let warning_color = theme.editor().diagnostic_warning;
 
         self.view.update(cx, |editor, _cx| {
             let snapshot = editor.snapshot();
@@ -386,20 +397,27 @@ impl Element for EditorCanvasElement {
                 .map(|row| editor.fold_map().visual_row_of(row));
 
             let syntax_revision = editor.syntax_revision();
+            let diagnostics_revision = editor.diagnostics_revision();
             editor.line_cache_mut().sync_context(
                 snapshot.version().as_u64(),
                 theme.revision,
                 syntax_revision,
+                diagnostics_revision,
                 font_size_px,
             );
 
             let syntax = editor.syntax().cloned();
+            let diagnostics = editor.highlight_diagnostics().to_vec();
+            let diagnostic_ticks = editor.scrollbar_diagnostic_ticks(total_lines);
             let mut highlight = HighlightCtx {
                 syntax: syntax.as_deref(),
                 rows: &rows,
                 spans: None,
                 tokens: &syntax_tokens,
                 default_fg,
+                diagnostics: &diagnostics,
+                error_color,
+                warning_color,
             };
 
             let mut shaped_lines = Vec::with_capacity(rows.len());
@@ -550,6 +568,7 @@ impl Element for EditorCanvasElement {
                 overlays,
                 scrollbar_thumb: metrics.vertical_scrollbar_thumb(scroll_y, total_visual),
                 scrollbar_active: editor.is_scrollbar_active(),
+                diagnostic_ticks,
             }
         })
     }
@@ -671,7 +690,7 @@ impl Element for EditorCanvasElement {
                 window.paint_quad(fill(sep_bounds, border_subtle));
             }
 
-            // Layer 7b: Overlay vertical scrollbar thumb.
+            // Layer 7b: Overlay vertical scrollbar thumb and diagnostic ticks.
             if let Some((thumb_y, thumb_height)) = prepaint.scrollbar_thumb {
                 let thumb_x = bounds.origin.x + bounds.size.width
                     - px(SCROLLBAR_RIGHT_MARGIN_PX + SCROLLBAR_THUMB_WIDTH_PX);
@@ -683,6 +702,7 @@ impl Element for EditorCanvasElement {
                 quad.corner_radii = px(SCROLLBAR_THUMB_RADIUS_PX).into();
                 window.paint_quad(quad);
             }
+            paint_diagnostic_ticks(&prepaint.diagnostic_ticks, bounds, &theme, window);
         });
 
         if let Some(hitbox) = prepaint.hover_link_hitbox.as_ref() {
@@ -690,6 +710,35 @@ impl Element for EditorCanvasElement {
         }
         self.register_input_handlers(bounds, window, cx);
         register_hover_refresh(prepaint, window);
+    }
+}
+
+/// Paints `2 px` diagnostic tick marks along the scrollbar track (`KOVA-076`).
+fn paint_diagnostic_ticks(
+    ticks: &[ScrollbarDiagnosticTick],
+    bounds: Bounds<Pixels>,
+    theme: &KovaTheme,
+    window: &mut Window,
+) {
+    if ticks.is_empty() {
+        return;
+    }
+    let track_h = (f32::from(bounds.size.height) - 2.0).max(0.0);
+    let tick_x = bounds.origin.x + bounds.size.width
+        - px(SCROLLBAR_RIGHT_MARGIN_PX + SCROLLBAR_THUMB_WIDTH_PX + 1.0);
+    let tick_w = px(SCROLLBAR_THUMB_WIDTH_PX + 2.0);
+    let err_color = hsla_from_rgba(theme.editor().diagnostic_error);
+    let warn_color = hsla_from_rgba(theme.editor().diagnostic_warning);
+    for tick in ticks {
+        let y = bounds.origin.y + px((tick.y_fraction * track_h).clamp(0.0, track_h));
+        let color = match tick.severity {
+            DiagnosticSeverity::Error => err_color,
+            DiagnosticSeverity::Warning | DiagnosticSeverity::Info => warn_color,
+        };
+        window.paint_quad(fill(
+            Bounds::new(point(tick_x, y), size(tick_w, px(2.0))),
+            color,
+        ));
     }
 }
 
@@ -1335,7 +1384,7 @@ fn collect_diagnostic_squiggles(
     out: &mut Overlays,
 ) {
     let lh = geom.line_height_px;
-    for diag in editor.diagnostics() {
+    for diag in editor.diagnostics().iter().filter(|d| d.squiggle) {
         for line in visible {
             if line.row != diag.row {
                 continue;
@@ -1650,24 +1699,46 @@ fn shape_visible_line(
     if editor.line_cache_mut().get(key).is_none() {
         let line_str = editor.line_scratch_mut().as_str();
         let text: SharedString = line_str[byte_range.clone()].to_owned().into();
-        // Stale-safe: spans and line start come from the snapshot the tree was parsed from.
+        let tokens = highlight.tokens;
+        let default_fg = highlight.default_fg;
+        // Stale-safe: spans and line start come from the snapshot the tree was parsed from,
+        // falling back to plain segments on the current snapshot so Build/LSP diagnostics render
+        // even before Tree-sitter finishes or on plain files.
         let line_start = highlight.syntax.and_then(|s| s.line_start_byte(row));
-        let mut runs = match line_start {
-            Some(line_start) => {
-                let tokens = highlight.tokens;
-                let default_fg = highlight.default_fg;
-                let segments = segment_line_styles(
-                    line_str,
-                    line_start,
-                    byte_range,
-                    highlight.spans(),
-                    tokens,
-                    default_fg,
-                );
-                build_line_text_runs(&segments, editor_font)
+        let mut segments = if let Some(line_start) = line_start {
+            segment_line_styles(
+                line_str,
+                line_start,
+                byte_range.clone(),
+                highlight.spans(),
+                tokens,
+                default_fg,
+            )
+        } else {
+            let win_start = floor_char_boundary(line_str, byte_range.start);
+            let win_end = floor_char_boundary(line_str, byte_range.end).max(win_start);
+            if win_start < win_end {
+                vec![StyledSegment {
+                    byte_range: win_start..win_end,
+                    style: SyntaxStyle::new(default_fg),
+                    wavy_underline: None,
+                }]
+            } else {
+                Vec::new()
             }
-            None => Vec::new(),
         };
+        if !highlight.diagnostics.is_empty() && !segments.is_empty() {
+            let diag_line_start = snapshot.rope().line_to_byte(row);
+            segments = apply_diagnostic_styles(
+                line_str,
+                diag_line_start,
+                segments,
+                highlight.diagnostics,
+                highlight.error_color,
+                highlight.warning_color,
+            );
+        }
+        let mut runs = build_line_text_runs(&segments, editor_font);
         if runs.iter().map(|r| r.len).sum::<usize>() != text.len() {
             runs = vec![TextRun {
                 len: text.len(),

@@ -252,6 +252,16 @@ pub enum SessionEvent {
         /// `"hibernated"`, `"restarted"` or `"lru_hibernated"`.
         action_taken: String,
     },
+    /// Diagnostics for a document URI were updated or cleared in the project's
+    /// [`DiagnosticsStore`] (`KOVA-076`).
+    DiagnosticsUpdated {
+        /// Project.
+        project_id: ProjectId,
+        /// Document URI (`file:///...`).
+        uri: String,
+        /// Document version reported by the server, if known.
+        version: Option<i32>,
+    },
 }
 
 /// Result of [`JdtlsLauncher::launch`].
@@ -986,23 +996,39 @@ struct Launched {
 /// the hibernation snapshot that were not republished are dropped and the persisted state is
 /// cleared.
 async fn forward_diagnostics(
+    shared: Arc<ManagerShared>,
+    entry: Arc<ProjectEntry>,
     mut events: broadcast::Receiver<LspEvent>,
     initial: DiagnosticSnapshot,
     already_ready: bool,
-    store: Arc<DiagnosticsStore>,
-    paths: KovaPaths,
-    project_root: PathBuf,
 ) {
+    let project_id = entry.id.clone();
+    let store = Arc::clone(&entry.diagnostics);
+    let paths = shared.paths.clone();
+    let project_root = entry.project_root.clone();
     let mut published: HashSet<String> = HashSet::new();
     for file in initial.files {
-        published.insert(file.uri.clone());
-        store.merge_file_snapshot(file);
+        let uri = file.uri.clone();
+        let version = file.version;
+        published.insert(uri.clone());
+        if store.merge_file_snapshot(file) {
+            shared.emit(SessionEvent::DiagnosticsUpdated {
+                project_id: project_id.clone(),
+                uri,
+                version,
+            });
+        }
     }
     let mut reconciled = false;
     let reconcile = |published: &HashSet<String>| {
         for uri in store.uris() {
             if !published.contains(&uri) {
                 store.clear_uri(&uri);
+                shared.emit(SessionEvent::DiagnosticsUpdated {
+                    project_id: project_id.clone(),
+                    uri,
+                    version: None,
+                });
             }
         }
         let _cleared = HibernationStore::clear_hibernated_state(&paths, &project_root);
@@ -1030,8 +1056,15 @@ async fn forward_diagnostics(
                         "diagnostics": diagnostics,
                     }),
                 ) {
-                    store.apply_publish_diagnostics(params);
-                    published.insert(uri);
+                    let applied = store.apply_publish_diagnostics(params);
+                    published.insert(uri.clone());
+                    if applied {
+                        shared.emit(SessionEvent::DiagnosticsUpdated {
+                            project_id: project_id.clone(),
+                            uri,
+                            version,
+                        });
+                    }
                 }
             }
             Ok(LspEvent::StateChanged {
@@ -1048,8 +1081,8 @@ async fn forward_diagnostics(
 }
 
 async fn launch_session(
-    shared: &ManagerShared,
-    entry: &ProjectEntry,
+    shared: &Arc<ManagerShared>,
+    entry: &Arc<ProjectEntry>,
 ) -> Result<Launched, LspDapError> {
     let provider = entry.lock().buffer_provider.clone();
     let launched = entry
@@ -1060,12 +1093,11 @@ async fn launch_session(
     let events = client.subscribe_events();
     let initial = client.diagnostics().export_snapshot(&entry.project_root);
     let diagnostics_task = tokio::spawn(forward_diagnostics(
+        Arc::clone(shared),
+        Arc::clone(entry),
         events,
         initial,
         client.state() == LspLifecycleState::Ready,
-        Arc::clone(&entry.diagnostics),
-        shared.paths.clone(),
-        entry.project_root.clone(),
     ));
     let mut tracker = DocumentSyncTracker::new();
     let buffers = provider.map(|p| p.open_buffers()).unwrap_or_default();

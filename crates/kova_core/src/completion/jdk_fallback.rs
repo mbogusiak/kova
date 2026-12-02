@@ -1112,6 +1112,43 @@ pub fn fallback_member_type(fqcn_or_simple: &str, member_name: &str) -> Option<S
     None
 }
 
+/// Returns `true` if `fqcn` is present in the built-in JDK fallback type catalog.
+#[must_use]
+pub(crate) fn has_builtin_jdk_type(fqcn: &str) -> bool {
+    KNOWN_JDK_FQCNS.iter().any(|(_, known)| *known == fqcn)
+        || JDK_FALLBACK_CLASSES.iter().any(|c| c.fqcn == fqcn)
+        || CATALOG_TYPE_SHAPES
+            .iter()
+            .any(|(known, _, _)| *known == fqcn)
+}
+
+/// Returns `Some(true)` if `member_name` is known on `fqcn_or_simple` in the built-in JDK
+/// fallback catalog, or `None` when not confirmed (never `Some(false)` since the fallback
+/// catalog is a subset of the full JDK API).
+#[must_use]
+pub(crate) fn has_builtin_jdk_member(
+    fqcn_or_simple: &str,
+    member_name: &str,
+    static_only: bool,
+) -> Option<bool> {
+    let cls = find_fallback_class(fqcn_or_simple)?;
+    if cls
+        .members
+        .iter()
+        .any(|m| m.name == member_name && m.is_static == static_only)
+    {
+        return Some(true);
+    }
+    if !static_only {
+        for &sup in cls.supers {
+            if has_builtin_jdk_member(sup, member_name, false) == Some(true) {
+                return Some(true);
+            }
+        }
+    }
+    None
+}
+
 /// Kind and generic parameters of catalog types that are not plain classes (`KOVA-074`).
 const CATALOG_TYPE_SHAPES: &[(&str, CompletionProposalKind, &str)] = &[
     (

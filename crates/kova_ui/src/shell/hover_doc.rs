@@ -11,6 +11,7 @@ use gpui::{
     Stateful, StatefulInteractiveElement as _, Styled as _, StyledText, UnderlineStyle, Window,
     canvas, div, px,
 };
+use kova_core::diagnostics::{DiagnosticSeverity, EditorDiagnostic};
 use kova_core::hover::{
     HoverDocOrigin, HoverDocTrigger, HoverJavadoc, HoverJumpTarget, HoverQuickDoc,
     HoverSignatureTokenKind, resolve_local_hover_doc,
@@ -28,7 +29,7 @@ use crate::document::{HoverDocOutcome, HoverDocRequest, HoverDocSink, StatusKind
 use crate::editor::hover_doc::{
     HOVER_DOC_DISMISS_DELAY_MS, HOVER_DOC_MAX_HEIGHT_PX, HOVER_DOC_MAX_WIDTH_PX,
     HOVER_DOC_MIN_WIDTH_PX, HoverKeyOutcome, HoverPopupState, classify_hover_doc_key,
-    compute_hover_popup_bounds, estimate_hover_doc_size,
+    compute_hover_popup_bounds, estimate_hover_card_size,
 };
 use crate::theme::{KovaTheme, hsla_from_rgba};
 
@@ -76,12 +77,14 @@ impl WorkspaceShell {
                     self.hover_doc_bounds.set(None);
                     self.hover_doc_card_hovered = false;
                     self.hover_doc_dismiss_epoch = self.hover_doc_dismiss_epoch.wrapping_add(1);
-                    self.hover_doc_popup.open(
+                    let diagnostics = self.active_diagnostics_in_range(&ident_range, cx);
+                    self.hover_doc_popup.open_with_diagnostics(
                         request_id,
                         trigger,
                         ident_range,
                         anchor_byte,
-                        doc,
+                        Some(doc),
+                        diagnostics,
                         is_final,
                     );
                 }
@@ -90,6 +93,32 @@ impl WorkspaceShell {
                 }
             }
             HoverDocOutcome::Empty { is_final } => {
+                // No documentation: still show a diagnostic-only tooltip over error spans.
+                if !matches_open
+                    && !self.has_blocking_hover_overlay()
+                    && self.hover_doc_origin_is_active()
+                    && let Some(range) = self.pending_hover_doc_range.clone()
+                {
+                    let diagnostics = self.active_diagnostics_in_range(&range, cx);
+                    if !diagnostics.is_empty() {
+                        let trigger = self
+                            .pending_hover_doc_trigger
+                            .unwrap_or(HoverDocTrigger::MouseHover);
+                        let anchor_byte = self.pending_hover_doc_anchor_byte.unwrap_or(range.start);
+                        self.hover_doc_bounds.set(None);
+                        self.hover_doc_card_hovered = false;
+                        self.hover_doc_dismiss_epoch = self.hover_doc_dismiss_epoch.wrapping_add(1);
+                        self.hover_doc_popup.open_with_diagnostics(
+                            request_id,
+                            trigger,
+                            range,
+                            anchor_byte,
+                            None,
+                            diagnostics,
+                            is_final,
+                        );
+                    }
+                }
                 if is_final && self.pending_hover_doc_request_id == Some(request_id) {
                     self.clear_pending_hover_doc_request();
                 }
@@ -117,6 +146,7 @@ impl WorkspaceShell {
             self.close_hover_doc(cx);
             return;
         };
+        self.pending_hover_doc_range = Some(query.ident_range.clone());
         if self
             .hover_doc_popup
             .should_toggle_close_for_shortcut(&query.ident_range)
@@ -159,6 +189,7 @@ impl WorkspaceShell {
         if self.hover_doc_card_hovered || self.hover_doc_popup.is_menu_open() {
             return;
         }
+        self.pending_hover_doc_range = Some(ident_range.clone());
         self.dispatch_hover_doc_request(HoverDocTrigger::MouseHover, byte, ident_range.start, cx);
     }
 
@@ -249,6 +280,7 @@ impl WorkspaceShell {
     }
 
     fn clear_pending_hover_doc_request(&mut self) {
+        self.pending_hover_doc_range = None;
         self.pending_hover_doc_request_id = None;
         self.pending_hover_doc_trigger = None;
         self.pending_hover_doc_anchor_byte = None;
@@ -431,14 +463,18 @@ impl WorkspaceShell {
         reason = "single cohesive GPUI element tree for the Quick Documentation card"
     )]
     pub(super) fn render_hover_doc_overlay(&self, cx: &Context<'_, Self>) -> Option<Stateful<Div>> {
-        let doc = self.hover_doc_popup.doc()?;
+        let doc = self.hover_doc_popup.doc();
+        let diagnostics = self.hover_doc_popup.diagnostics();
+        if doc.is_none() && diagnostics.is_empty() {
+            return None;
+        }
         let anchor_byte = self.hover_doc_popup.anchor_byte()?;
         let editor = self.active_editor()?.read(cx);
         let caret = editor
             .caret_window_rect_at(anchor_byte)
             .or_else(|| editor.primary_caret_window_rect())?;
 
-        let (est_w, est_h) = estimate_hover_doc_size(doc);
+        let (est_w, est_h) = estimate_hover_card_size(doc, diagnostics);
         let bounds = compute_hover_popup_bounds(caret, est_w, est_h, self.viewport_px);
 
         let theme = cx.global::<KovaTheme>();
@@ -492,6 +528,17 @@ impl WorkspaceShell {
                 .absolute()
                 .size_full(),
             );
+
+        // Section 0: Diagnostic banner (`KOVA-076`), rendered above the documentation.
+        if !diagnostics.is_empty() {
+            card = card.child(render_diagnostic_banner(diagnostics, theme));
+            if doc.is_some() {
+                card = card.child(div().h(px(1.0)).w_full().bg(border_subtle));
+            }
+        }
+        let Some(doc) = doc else {
+            return Some(card);
+        };
 
         // Section 1: Package / Container breadcrumb.
         if let Some(pkg) = doc.package_or_container.as_ref().filter(|s| !s.is_empty()) {
@@ -1004,4 +1051,58 @@ fn render_more_dots_icon(color: Hsla) -> AnyElement {
             paint_rounded_rect(window, (ox, oy), (6.0, y - 0.9, 1.8, 1.8), 0.9, color);
         }
     })
+}
+
+/// Renders the `Error` / `Warning` badges, messages and source/code of the hovered diagnostics.
+fn render_diagnostic_banner(diagnostics: &[EditorDiagnostic], theme: &KovaTheme) -> Div {
+    let text_secondary = hsla_from_rgba(theme.text().secondary);
+    let editor_fg = hsla_from_rgba(theme.editor().foreground);
+    let mut banner = div().w_full().flex().flex_col().gap(px(4.0));
+    for diagnostic in diagnostics {
+        let (label, color) = match diagnostic.severity {
+            DiagnosticSeverity::Error => ("Error", theme.editor().diagnostic_error),
+            DiagnosticSeverity::Warning => ("Warning", theme.editor().diagnostic_warning),
+            DiagnosticSeverity::Info => ("Info", theme.editor().diagnostic_warning),
+        };
+        let color = hsla_from_rgba(color);
+        let source = diagnostic.code.as_ref().map_or_else(
+            || diagnostic.source.label().to_owned(),
+            |code| format!("{} {code}", diagnostic.source.label()),
+        );
+        banner = banner.child(
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(5.0))
+                        .rounded(px(3.0))
+                        .border_1()
+                        .border_color(color)
+                        .text_color(color)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.5))
+                        .text_color(editor_fg)
+                        .child(SharedString::from(diagnostic.message.clone())),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .text_color(text_secondary)
+                        .child(SharedString::from(source)),
+                ),
+        );
+    }
+    banner
 }

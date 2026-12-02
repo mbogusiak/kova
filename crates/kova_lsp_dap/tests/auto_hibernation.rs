@@ -531,6 +531,14 @@ async fn wake_coalescing_replays_buffers_and_refreshes_diagnostics() {
         project_id: id.clone(),
         restored_documents: 1,
     }));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        SessionEvent::DiagnosticsUpdated {
+            project_id,
+            uri: event_uri,
+            ..
+        } if project_id == &id && event_uri == uri.as_str()
+    )));
     assert_eq!(
         events
             .iter()

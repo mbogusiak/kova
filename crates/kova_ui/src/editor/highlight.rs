@@ -9,6 +9,7 @@
 use std::ops::Range;
 
 use gpui::{Font, FontStyle, FontWeight, TextRun, UnderlineStyle, px};
+use kova_core::diagnostics::{DiagnosticSeverity, EditorDiagnostic};
 use kova_syntax::HighlightSpan;
 use kova_theme::{RgbaColor, SyntaxStyle, SyntaxTokens};
 
@@ -21,6 +22,8 @@ pub struct StyledSegment {
     pub byte_range: Range<usize>,
     /// Resolved style of the segment (`default_fg` without decorations when unhighlighted).
     pub style: SyntaxStyle,
+    /// Optional wavy diagnostic underline color overlaid on this segment (`KOVA-076`).
+    pub wavy_underline: Option<RgbaColor>,
 }
 
 /// Returns the largest character boundary of `text` that is `<= byte` (MSRV-safe
@@ -30,6 +33,32 @@ pub fn floor_char_boundary(text: &str, byte: usize) -> usize {
     let mut idx = byte.min(text.len());
     while idx > 0 && !text.is_char_boundary(idx) {
         idx -= 1;
+    }
+    idx
+}
+
+/// Returns the smallest character boundary of `text` that is `>= byte`.
+#[must_use]
+pub fn ceil_char_boundary(text: &str, byte: usize) -> usize {
+    let mut idx = byte.min(text.len());
+    while idx < text.len() && !text.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn prev_char_boundary(text: &str, byte: usize) -> usize {
+    let mut idx = byte.min(text.len()).saturating_sub(1);
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn next_char_boundary(text: &str, byte: usize) -> usize {
+    let mut idx = byte.min(text.len()).saturating_add(1).min(text.len());
+    while idx < text.len() && !text.is_char_boundary(idx) {
+        idx += 1;
     }
     idx
 }
@@ -85,28 +114,35 @@ pub fn segment_line_styles(
             continue;
         }
         if start > cursor {
-            segments.push(StyledSegment {
-                byte_range: cursor..start,
-                style: default_style,
-            });
+            push_merged(&mut segments, cursor..start, default_style, None);
         }
         let style = *tokens.style(span.kind);
-        push_merged(&mut segments, start..end, style);
+        push_merged(&mut segments, start..end, style, None);
         cursor = end;
         if cursor >= win_end {
             break;
         }
     }
     if cursor < win_end {
-        push_merged(&mut segments, cursor..win_end, default_style);
+        push_merged(&mut segments, cursor..win_end, default_style, None);
     }
     segments
 }
 
-/// Appends `range` with `style`, extending the previous segment when both share a style.
-fn push_merged(segments: &mut Vec<StyledSegment>, range: Range<usize>, style: SyntaxStyle) {
+/// Appends `range` with `style`, extending the previous segment when both share a style and
+/// wavy underline decoration.
+fn push_merged(
+    segments: &mut Vec<StyledSegment>,
+    range: Range<usize>,
+    style: SyntaxStyle,
+    wavy_underline: Option<RgbaColor>,
+) {
+    if range.is_empty() {
+        return;
+    }
     if let Some(last) = segments.last_mut()
         && last.style == style
+        && last.wavy_underline == wavy_underline
         && last.byte_range.end == range.start
     {
         last.byte_range.end = range.end;
@@ -115,10 +151,142 @@ fn push_merged(segments: &mut Vec<StyledSegment>, range: Range<usize>, style: Sy
     segments.push(StyledSegment {
         byte_range: range,
         style,
+        wavy_underline,
     });
 }
 
-/// Maps styled segments onto GPUI [`TextRun`]s (bold / italic / underline honoured).
+/// Overlays compilation and unresolved-symbol diagnostic styles onto `segments` for one visible
+/// line (`KOVA-076`).
+///
+/// * `UnresolvedSymbol` / `Both`: overrides foreground color with `error_color` (or
+///   `warning_color` for warnings/info).
+/// * `SyntaxOrType` / `Both`: sets `wavy_underline` (`wavy: true` in [`build_line_text_runs`]).
+/// * Zero-width or EOL-anchored missing-token diagnostics on non-empty lines highlight the
+///   adjacent character so `;` / `()` errors remain visible.
+///
+/// Preserves the contiguous char-boundary tiling invariant of `segments`.
+#[must_use]
+pub fn apply_diagnostic_styles(
+    line_str: &str,
+    line_start_byte: usize,
+    mut segments: Vec<StyledSegment>,
+    diagnostics: &[EditorDiagnostic],
+    error_color: RgbaColor,
+    warning_color: RgbaColor,
+) -> Vec<StyledSegment> {
+    if diagnostics.is_empty() || segments.is_empty() || line_str.is_empty() {
+        return segments;
+    }
+    let Some(win_start) = segments.first().map(|s| s.byte_range.start) else {
+        return segments;
+    };
+    let Some(win_end) = segments.last().map(|s| s.byte_range.end) else {
+        return segments;
+    };
+    let line_end_byte = line_start_byte.saturating_add(line_str.len());
+
+    for diag in diagnostics {
+        let Some(local_range) =
+            diagnostic_local_range_on_line(line_str, line_start_byte, line_end_byte, diag)
+        else {
+            continue;
+        };
+        let ov_start = local_range.start.max(win_start);
+        let ov_end = local_range.end.min(win_end);
+        if ov_start >= ov_end {
+            continue;
+        }
+        let color = match diag.severity {
+            DiagnosticSeverity::Error => error_color,
+            DiagnosticSeverity::Warning | DiagnosticSeverity::Info => warning_color,
+        };
+        let mut updated = Vec::with_capacity(segments.len() + 2);
+        for seg in segments {
+            let s_start = seg.byte_range.start;
+            let s_end = seg.byte_range.end;
+            if s_end <= ov_start || s_start >= ov_end {
+                push_merged(&mut updated, s_start..s_end, seg.style, seg.wavy_underline);
+                continue;
+            }
+            if s_start < ov_start {
+                push_merged(
+                    &mut updated,
+                    s_start..ov_start,
+                    seg.style,
+                    seg.wavy_underline,
+                );
+            }
+            let mid_start = s_start.max(ov_start);
+            let mid_end = s_end.min(ov_end);
+            let mut style = seg.style;
+            if diag.kind.has_foreground_override() {
+                style.fg = color;
+            }
+            let wavy = if diag.kind.has_wavy_underline() {
+                // Preserve an already-applied error underline over a warning underline.
+                match seg.wavy_underline {
+                    Some(existing) if existing == error_color => Some(existing),
+                    _ => Some(color),
+                }
+            } else {
+                seg.wavy_underline
+            };
+            push_merged(&mut updated, mid_start..mid_end, style, wavy);
+            if mid_end < s_end {
+                push_merged(&mut updated, mid_end..s_end, seg.style, seg.wavy_underline);
+            }
+        }
+        segments = updated;
+    }
+
+    segments
+}
+
+fn diagnostic_local_range_on_line(
+    line_str: &str,
+    line_start_byte: usize,
+    line_end_byte: usize,
+    diag: &EditorDiagnostic,
+) -> Option<Range<usize>> {
+    // Handle empty range or EOL/newline anchor (e.g. missing `;` right at `\n` or EOF).
+    if diag.range.is_empty()
+        || (diag.range.start >= line_end_byte && diag.range.start <= line_end_byte + 1)
+    {
+        if diag.range.start < line_start_byte || diag.range.start > line_end_byte + 1 {
+            return None;
+        }
+        // Only anchor if diagnostic sits on this line's boundary.
+        if diag.range.start > line_end_byte && diag.range.end > line_end_byte + 1 {
+            return None;
+        }
+        let rel = floor_char_boundary(line_str, diag.range.start.saturating_sub(line_start_byte));
+        let (a_start, a_end) = if rel > 0 {
+            (prev_char_boundary(line_str, rel), rel)
+        } else {
+            (0, next_char_boundary(line_str, 0))
+        };
+        return (a_start < a_end).then_some(a_start..a_end);
+    }
+
+    if diag.range.end <= line_start_byte || diag.range.start >= line_end_byte {
+        return None;
+    }
+    let raw_start = diag.range.start.saturating_sub(line_start_byte);
+    let raw_end = diag
+        .range
+        .end
+        .saturating_sub(line_start_byte)
+        .min(line_str.len());
+    let local_start = floor_char_boundary(line_str, raw_start);
+    let mut local_end = ceil_char_boundary(line_str, raw_end);
+    if local_end <= local_start {
+        local_end = next_char_boundary(line_str, local_start);
+    }
+    (local_start < local_end).then_some(local_start..local_end)
+}
+
+/// Maps styled segments onto GPUI [`TextRun`]s (bold / italic / underline / wavy diagnostic
+/// underline honoured).
 ///
 /// Run lengths sum to the total length of `segments`, so the result can be passed directly to
 /// `shape_line` for the text slice the segments were computed over.
@@ -136,16 +304,25 @@ pub fn build_line_text_runs(segments: &[StyledSegment], base_font: &Font) -> Vec
             if style.italic {
                 font.style = FontStyle::Italic;
             }
+            let underline = if let Some(wavy_color) = segment.wavy_underline {
+                Some(UnderlineStyle {
+                    thickness: px(1.2),
+                    color: Some(hsla_from_rgba(wavy_color)),
+                    wavy: true,
+                })
+            } else {
+                style.underline.then_some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(color),
+                    wavy: false,
+                })
+            };
             TextRun {
                 len: segment.byte_range.len(),
                 font,
                 color,
                 background_color: None,
-                underline: style.underline.then_some(UnderlineStyle {
-                    thickness: px(1.0),
-                    color: Some(color),
-                    wavy: false,
-                }),
+                underline,
                 strikethrough: None,
             }
         })

@@ -7,6 +7,7 @@
 
 use std::ops::Range;
 
+use kova_core::diagnostics::EditorDiagnostic;
 use kova_core::hover::{HoverDocTrigger, HoverQuickDoc, HoverSymbolKind};
 
 use crate::editor::completion::{CaretWindowRect, PopupBounds};
@@ -63,18 +64,20 @@ pub enum HoverPopupState {
         /// Hovered identifier UTF-8 byte range in the active buffer.
         ident_range: Range<usize>,
     },
-    /// Card is open with resolved documentation.
+    /// Card is open with resolved documentation and/or diagnostics.
     Open {
         /// Request ID that populated (or is still refining) this card.
         request_id: u64,
         /// How this card was opened (`MouseHover` or `Shortcut`).
         trigger: HoverDocTrigger,
-        /// Identifier UTF-8 byte range in the active buffer.
+        /// Identifier or diagnostic UTF-8 byte range in the active buffer.
         ident_range: Range<usize>,
         /// Anchor byte offset inside the active buffer (usually `ident_range.start`).
         anchor_byte: usize,
-        /// Resolved documentation payload.
-        doc: HoverQuickDoc,
+        /// Resolved documentation payload, if available.
+        doc: Option<HoverQuickDoc>,
+        /// Diagnostics touching the hovered span (`KOVA-076`), rendered at the top of the card.
+        diagnostics: Vec<EditorDiagnostic>,
         /// Whether the footer `⋮` action menu is expanded.
         menu_open: bool,
         /// Whether asynchronous LSP enrichment has finished (or was not applicable).
@@ -119,12 +122,40 @@ impl HoverPopupState {
         doc: HoverQuickDoc,
         is_final: bool,
     ) {
+        self.open_with_diagnostics(
+            request_id,
+            trigger,
+            ident_range,
+            anchor_byte,
+            Some(doc),
+            Vec::new(),
+            is_final,
+        );
+    }
+
+    /// Opens (or replaces) the floating hover card with optional Quick Documentation and
+    /// diagnostic messages (`KOVA-076`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors all HoverPopupState::Open fields cleanly without an intermediate builder"
+    )]
+    pub fn open_with_diagnostics(
+        &mut self,
+        request_id: u64,
+        trigger: HoverDocTrigger,
+        ident_range: Range<usize>,
+        anchor_byte: usize,
+        doc: Option<HoverQuickDoc>,
+        diagnostics: Vec<EditorDiagnostic>,
+        is_final: bool,
+    ) {
         *self = Self::Open {
             request_id,
             trigger,
             ident_range,
             anchor_byte,
             doc,
+            diagnostics,
             menu_open: false,
             is_final,
         };
@@ -135,7 +166,7 @@ impl HoverPopupState {
     pub fn merge_lsp(&mut self, request_id: u64, incoming: HoverQuickDoc, is_final: bool) -> bool {
         let Self::Open {
             request_id: open_id,
-            doc,
+            doc: doc_slot,
             is_final: open_final,
             ..
         } = self
@@ -145,6 +176,11 @@ impl HoverPopupState {
         if *open_id != request_id {
             return false;
         }
+        let Some(doc) = doc_slot.as_mut() else {
+            *doc_slot = Some(incoming);
+            *open_final = is_final;
+            return true;
+        };
         if let Some(incoming_javadoc) = incoming.javadoc
             && !incoming_javadoc.is_empty()
         {
@@ -221,8 +257,17 @@ impl HoverPopupState {
     #[must_use]
     pub const fn doc(&self) -> Option<&HoverQuickDoc> {
         match self {
-            Self::Open { doc, .. } => Some(doc),
+            Self::Open { doc, .. } => doc.as_ref(),
             Self::Closed | Self::PendingHover { .. } => None,
+        }
+    }
+
+    /// Returns the diagnostics attached to the open hover card (`KOVA-076`).
+    #[must_use]
+    pub fn diagnostics(&self) -> &[EditorDiagnostic] {
+        match self {
+            Self::Open { diagnostics, .. } => diagnostics,
+            Self::Closed | Self::PendingHover { .. } => &[],
         }
     }
 
@@ -292,6 +337,37 @@ fn should_upgrade_signature(existing: &HoverQuickDoc, incoming_sig: &str) -> boo
         return true;
     }
     false
+}
+
+/// Estimates the hover card size for optional Quick Documentation plus a diagnostic banner
+/// (`KOVA-076`).
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "diagnostic counts and message lengths are small"
+)]
+pub fn estimate_hover_card_size(
+    doc: Option<&HoverQuickDoc>,
+    diagnostics: &[EditorDiagnostic],
+) -> (f32, f32) {
+    let (doc_w, doc_h) = doc.map_or((0.0, 0.0), estimate_hover_doc_size);
+    if diagnostics.is_empty() {
+        return (doc_w, doc_h);
+    }
+    let longest = diagnostics
+        .iter()
+        .map(|d| d.message.chars().count())
+        .max()
+        .unwrap_or(0);
+    let diag_w =
+        ((longest as f32) * 7.2 + 120.0).clamp(HOVER_DOC_MIN_WIDTH_PX, HOVER_DOC_MAX_WIDTH_PX);
+    let diag_h = (diagnostics.len() as f32) * 24.0 + 20.0;
+    let height = if doc.is_some() {
+        doc_h + diag_h + 9.0
+    } else {
+        diag_h
+    };
+    (doc_w.max(diag_w), height.min(HOVER_DOC_MAX_HEIGHT_PX))
 }
 
 /// Estimates an initial `(width, height)` in logical pixels for `doc` so

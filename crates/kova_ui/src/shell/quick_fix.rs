@@ -12,7 +12,6 @@ use kova_core::quick_fix::{QuickFixItem, QuickFixKind, QuickFixPreview, QuickFix
 
 use super::WorkspaceShell;
 use crate::controls::ControlPalette;
-use crate::dock::ProblemEntry;
 use crate::dock::project_icons::{pt, vector_icon};
 use crate::document::{
     QuickFixExecuteOutcome, QuickFixExecuteRequest, QuickFixExecuteSink, QuickFixOutcome,
@@ -408,43 +407,6 @@ impl WorkspaceShell {
             for editor in state.editors.values() {
                 if editor.read(cx).shared_buffer().same_document(document) {
                     let diags = diagnostics.to_vec();
-                    editor.update(cx, |ed, cx| ed.set_diagnostics(diags, cx));
-                }
-            }
-        }
-    }
-
-    pub(super) fn sync_editor_diagnostics_from_problems(
-        &self,
-        document: &crate::editor::SharedBuffer,
-        problems: &[ProblemEntry],
-        cx: &mut Context<'_, Self>,
-    ) {
-        let snap = document.snapshot();
-        let mut diagnostics = Vec::with_capacity(problems.len());
-        for prob in problems {
-            let row = prob.line.saturating_sub(1);
-            if row >= snap.len_lines() {
-                continue;
-            }
-            let line_start = snap.rope().line_to_byte(row);
-            let line_len = snap.line_len_bytes(row).unwrap_or(0);
-            let col_offset = prob.col.saturating_sub(1).min(line_len);
-            let byte_start = snap.clamp_byte_to_char_boundary(line_start + col_offset);
-            let byte_end =
-                snap.clamp_byte_to_char_boundary((byte_start + 1).min(line_start + line_len));
-            diagnostics.push(EditorDiagnostic {
-                row,
-                byte_range: byte_start..byte_end.max(byte_start),
-                severity: prob.severity,
-                message: prob.message.clone(),
-                has_quick_fix: true,
-            });
-        }
-        for state in self.panes.values() {
-            for editor in state.editors.values() {
-                if editor.read(cx).shared_buffer().same_document(document) {
-                    let diags = diagnostics.clone();
                     editor.update(cx, |ed, cx| ed.set_diagnostics(diags, cx));
                 }
             }

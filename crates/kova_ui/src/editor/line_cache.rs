@@ -42,6 +42,7 @@ pub struct ShapedLineCache<V> {
     buffer_version: u64,
     theme_revision: u64,
     syntax_revision: u64,
+    diagnostics_revision: u64,
     font_size_bits: u32,
     entries: HashMap<LineCacheKey, V>,
     order: VecDeque<LineCacheKey>,
@@ -62,6 +63,7 @@ impl<V> ShapedLineCache<V> {
             buffer_version: u64::MAX,
             theme_revision: u64::MAX,
             syntax_revision: u64::MAX,
+            diagnostics_revision: u64::MAX,
             font_size_bits: 0,
             entries: HashMap::with_capacity(capacity.min(1024)),
             order: VecDeque::with_capacity(capacity.min(1024)),
@@ -87,7 +89,7 @@ impl<V> ShapedLineCache<V> {
     }
 
     /// Synchronizes the cache with the active
-    /// `(buffer_version, theme_revision, syntax_revision, font_size_px)`.
+    /// `(buffer_version, theme_revision, syntax_revision, diagnostics_revision, font_size_px)`.
     ///
     /// Clears all entries in $O(1)$ amortized time if any revision or the font size changed.
     /// Folding never calls this with new values: keys are buffer lines, so collapsing or
@@ -97,12 +99,14 @@ impl<V> ShapedLineCache<V> {
         buffer_version: u64,
         theme_revision: u64,
         syntax_revision: u64,
+        diagnostics_revision: u64,
         font_size_px: f32,
     ) {
         let font_bits = font_size_px.to_bits();
         if self.buffer_version != buffer_version
             || self.theme_revision != theme_revision
             || self.syntax_revision != syntax_revision
+            || self.diagnostics_revision != diagnostics_revision
             || self.font_size_bits != font_bits
         {
             self.entries.clear();
@@ -110,6 +114,7 @@ impl<V> ShapedLineCache<V> {
             self.buffer_version = buffer_version;
             self.theme_revision = theme_revision;
             self.syntax_revision = syntax_revision;
+            self.diagnostics_revision = diagnostics_revision;
             self.font_size_bits = font_bits;
         }
     }
@@ -154,7 +159,7 @@ mod tests {
     #[test]
     fn enforces_capacity_bound_during_long_scrolls() {
         let mut cache = ShapedLineCache::new(64);
-        cache.sync_context(1, 0, 0, 13.0);
+        cache.sync_context(1, 0, 0, 0, 13.0);
 
         for line in 0..1_000 {
             cache.insert(LineCacheKey::new(line, 0, 42), line);
@@ -169,31 +174,36 @@ mod tests {
     #[test]
     fn invalidates_on_buffer_theme_syntax_or_font_size_change() {
         let mut cache = ShapedLineCache::new(16);
-        cache.sync_context(1, 0, 0, 13.0);
+        cache.sync_context(1, 0, 0, 0, 13.0);
         cache.insert(LineCacheKey::new(0, 0, 10), "hello");
         assert_eq!(cache.len(), 1);
 
         // Same context retains entry.
-        cache.sync_context(1, 0, 0, 13.0);
+        cache.sync_context(1, 0, 0, 0, 13.0);
         assert_eq!(cache.get(LineCacheKey::new(0, 0, 10)), Some(&"hello"));
 
         // Buffer version bump clears cache.
-        cache.sync_context(2, 0, 0, 13.0);
+        cache.sync_context(2, 0, 0, 0, 13.0);
         assert!(cache.is_empty());
 
         cache.insert(LineCacheKey::new(0, 0, 10), "world");
         // Theme revision bump clears cache.
-        cache.sync_context(2, 1, 0, 13.0);
+        cache.sync_context(2, 1, 0, 0, 13.0);
         assert!(cache.is_empty());
 
         cache.insert(LineCacheKey::new(0, 0, 10), "fresh");
         // New syntax snapshot (fresh colours) clears cache.
-        cache.sync_context(2, 1, 1, 13.0);
+        cache.sync_context(2, 1, 1, 0, 13.0);
+        assert!(cache.is_empty());
+
+        cache.insert(LineCacheKey::new(0, 0, 10), "diags");
+        // Diagnostics revision bump clears cache.
+        cache.sync_context(2, 1, 1, 1, 13.0);
         assert!(cache.is_empty());
 
         cache.insert(LineCacheKey::new(0, 0, 10), "again");
         // Font size change clears cache.
-        cache.sync_context(2, 1, 1, 14.0);
+        cache.sync_context(2, 1, 1, 1, 14.0);
         assert!(cache.is_empty());
     }
 }
