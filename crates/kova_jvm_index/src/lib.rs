@@ -40,7 +40,8 @@ pub use indexer::{
 };
 pub use jdk_lookup::{
     JdkOnDemandIndex, JvmCompletionMember, LocatedClassBytes, SourceParamTableView,
-    is_completable_type_name, is_public_api_type_name, split_display_signature,
+    StaticMethodHit, is_completable_type_name, is_likely_static_utility_type,
+    is_public_api_type_name, split_display_signature, static_method_owner_priority,
 };
 pub use model::{
     JvmMemberEntry, JvmModifiers, JvmSourceOrigin, JvmSymbolKind, JvmTypeEntry, JvmVisibility,

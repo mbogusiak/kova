@@ -60,6 +60,7 @@ mod parameter_info;
 mod project;
 mod project_dropdown;
 mod project_panel;
+mod quick_fix;
 mod update_modal;
 
 use context_menu::ContextMenuState;
@@ -120,13 +121,14 @@ use crate::dock::{
 };
 use crate::document::{
     CompletionSink, DefinitionOutcome, DefinitionRequest, DefinitionSink, DefinitionTargetKind,
-    DocumentState, HoverDocSink, ParameterInfoSink, SAVE_PATH_REQUIRED_MESSAGE, SaveAction,
-    SaveSink, SaveTicket, StatusKind,
+    DocumentState, HoverDocSink, ParameterInfoSink, QuickFixExecuteSink, QuickFixSink,
+    SAVE_PATH_REQUIRED_MESSAGE, SaveAction, SaveSink, SaveTicket, StatusKind,
 };
 use crate::editor::actions::{Save, WORKSPACE_KEY_CONTEXT};
 use crate::editor::completion::CompletionPopupState;
 use crate::editor::hover_doc::HoverPopupState;
 use crate::editor::parameter_info::ParameterInfoState;
+use crate::editor::quick_fix::QuickFixPopupState;
 use crate::editor::syntax::{EditorSyntax, RunEntryPointRequested};
 use crate::editor::vim::VimKeyResult;
 use crate::editor::{EditorEvent, EditorView, SharedBuffer, is_go_to_def_modifiers};
@@ -719,6 +721,13 @@ pub struct WorkspaceShell {
     pending_parameter_info_request_id: Option<u64>,
     parameter_info_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     parameter_info_origin: Option<(PaneId, TabId)>,
+    /// Floating Quick Fix (`Alt+Enter`) popup state (`KOVA-081`).
+    quick_fix_popup: QuickFixPopupState,
+    quick_fix_sink: Option<QuickFixSink>,
+    quick_fix_execute_sink: Option<QuickFixExecuteSink>,
+    next_quick_fix_request_id: u64,
+    pending_quick_fix_request_id: Option<u64>,
+    quick_fix_origin: Option<(PaneId, TabId)>,
     /// Whether the cursor is currently hovering the left `Project` island (`KOVA-055`).
     project_dock_hovered: bool,
     /// Tool-window stripe rail button currently under the pointer (`KOVA-059`).
@@ -930,6 +939,12 @@ impl WorkspaceShell {
             pending_parameter_info_request_id: None,
             parameter_info_bounds: Rc::new(Cell::new(None)),
             parameter_info_origin: None,
+            quick_fix_popup: QuickFixPopupState::new(),
+            quick_fix_sink: None,
+            quick_fix_execute_sink: None,
+            next_quick_fix_request_id: 1,
+            pending_quick_fix_request_id: None,
+            quick_fix_origin: None,
             project_dock_hovered: false,
             hovered_stripe_tool: None,
             new_item_modal: NewProjectItemModal::default(),
@@ -1205,6 +1220,9 @@ impl WorkspaceShell {
                     this.syntax_engine = result.engine;
                 }
                 this.structure = result.structure;
+                if let Some(document) = document.as_ref() {
+                    this.sync_editor_diagnostics_from_problems(document, &result.problems, cx);
+                }
                 this.bottom_panel.set_problems(result.problems);
                 if let (Some(document), Some(syntax)) = (document.as_ref(), result.syntax) {
                     this.push_editor_syntax(document, Some(&syntax), cx);
@@ -1270,6 +1288,9 @@ impl WorkspaceShell {
                 if self.parameter_info_origin != Some((pane, tab)) {
                     self.close_parameter_info(cx);
                 }
+                if self.quick_fix_origin != Some((pane, tab)) {
+                    self.close_quick_fix_popup(cx);
+                }
                 if let Some(state) = self.panes.get_mut(&pane) {
                     state.tabs.select_tab(tab);
                 }
@@ -1279,6 +1300,7 @@ impl WorkspaceShell {
             }
             EditorEvent::Edited => {
                 self.close_hover_doc(cx);
+                self.close_quick_fix_popup(cx);
                 if self.completion_popup.is_open() {
                     if self.completion_origin == Some((pane, tab)) {
                         self.sync_completion_popup_after_edit(editor, cx);
@@ -1386,6 +1408,9 @@ impl WorkspaceShell {
             }
             EditorEvent::HoverDismissRequested => {
                 self.close_hover_doc(cx);
+            }
+            EditorEvent::QuickFixRequested { row: _, byte } => {
+                self.trigger_quick_fix(Some(*byte), cx);
             }
         }
     }
@@ -1678,6 +1703,9 @@ impl WorkspaceShell {
         problems: Vec<ProblemEntry>,
         cx: &mut Context<'_, Self>,
     ) {
+        if let Some(doc) = self.documents.get(Path::new(file)) {
+            self.sync_editor_diagnostics_from_problems(doc, &problems, cx);
+        }
         self.bottom_panel.set_build_problems(file, problems);
         cx.notify();
     }
@@ -3219,6 +3247,9 @@ impl WorkspaceShell {
                 return true;
             }
         }
+        if self.handle_quick_fix_key_capture(keystroke, window, cx) {
+            return true;
+        }
         if self.handle_hover_doc_key_capture(keystroke, cx) {
             return true;
         }
@@ -3430,6 +3461,12 @@ impl WorkspaceShell {
             }
             ShellAction::ParameterInfo => {
                 self.trigger_parameter_info_at_caret(cx);
+            }
+            ShellAction::ShowIntentions => {
+                self.trigger_quick_fix(None, cx);
+            }
+            ShellAction::RenameReference => {
+                self.rename_reference_at_caret(window, cx);
             }
             ShellAction::QuickDocumentation => {
                 self.close_parameter_info(cx);
@@ -8057,6 +8094,7 @@ impl Render for WorkspaceShell {
                 this.handle_context_menu_outside_click(event, cx);
                 this.handle_project_dropdown_outside_click(event, cx);
                 this.handle_completion_outside_click(event, window, cx);
+                this.handle_quick_fix_outside_click(event, window, cx);
                 this.handle_hover_doc_outside_click(event, cx);
                 this.handle_parameter_info_outside_click(event, cx);
                 this.handle_project_overlay_outside_click(event, window, cx);
@@ -8080,6 +8118,10 @@ impl WorkspaceShell {
             None => root,
         };
         let root = match self.render_parameter_info_overlay(cx) {
+            Some(overlay) => root.child(overlay),
+            None => root,
+        };
+        let root = match self.render_quick_fix_overlay(cx) {
             Some(overlay) => root.child(overlay),
             None => root,
         };

@@ -216,10 +216,65 @@ pub fn type_requires_import(
     !already && !has_conflicting_import(imports, simple, fqcn)
 }
 
-fn has_conflicting_import(imports: &[ImportEntry], simple: &str, fqcn: &str) -> bool {
-    imports
-        .iter()
-        .any(|imp| !imp.is_wildcard && imp.local_name() == Some(simple) && imp.path != fqcn)
+/// Returns `true` when `imports` already binds `simple` to a different non-static FQCN.
+#[must_use]
+pub fn has_conflicting_import(imports: &[ImportEntry], simple: &str, fqcn: &str) -> bool {
+    imports.iter().any(|imp| {
+        !imp.is_static && !imp.is_wildcard && imp.local_name() == Some(simple) && imp.path != fqcn
+    })
+}
+
+/// Returns `true` when importing static member `owner_fqcn.member` requires a new static import.
+#[must_use]
+pub fn static_import_requires_import(
+    lang: SourceLanguageKind,
+    imports: &[ImportEntry],
+    owner_fqcn: &str,
+    member: &str,
+) -> bool {
+    if !matches!(lang, SourceLanguageKind::Java | SourceLanguageKind::Kotlin)
+        || owner_fqcn.is_empty()
+        || member.is_empty()
+    {
+        return false;
+    }
+    let full = format!("{owner_fqcn}.{member}");
+    let already = imports.iter().any(|imp| {
+        let matches_target = imp.path == full
+            || (imp.is_wildcard
+                && imp.path.trim_end_matches(".*").trim_end_matches('*') == owner_fqcn);
+        if lang == SourceLanguageKind::Java {
+            imp.is_static && matches_target
+        } else {
+            matches_target
+        }
+    });
+    let conflict = imports.iter().any(|imp| {
+        let is_static_kind = lang != SourceLanguageKind::Java || imp.is_static;
+        is_static_kind && !imp.is_wildcard && imp.local_name() == Some(member) && imp.path != full
+    });
+    !already && !conflict
+}
+
+/// Computes the `import static <owner_fqcn>.<member>;` (Java) or `import <owner_fqcn>.<member>`
+/// (Kotlin) edit, or `None` when the static member is already imported or conflicts.
+#[must_use]
+pub fn static_import_edit_for_member(
+    source_text: &str,
+    lang: SourceLanguageKind,
+    owner_fqcn: &str,
+    member: &str,
+) -> Option<CompletionTextEdit> {
+    let (_, imports) = parse_package_and_imports(source_text, lang);
+    if !static_import_requires_import(lang, &imports, owner_fqcn, member) {
+        return None;
+    }
+    let stmt = match lang {
+        SourceLanguageKind::Java => format!("import static {owner_fqcn}.{member};"),
+        SourceLanguageKind::Kotlin => format!("import {owner_fqcn}.{member}"),
+        _ => return None,
+    };
+    Some(import_header_insertion_edit(source_text, &stmt, true))
 }
 
 /// Computes the auto-import edit for `fqcn` in `source_text`, or `None` when no import is needed.
@@ -248,8 +303,17 @@ fn import_edit_for_text(
         ""
     };
     let stmt = format!("import {fqcn}{semi}");
+    import_header_insertion_edit(source_text, &stmt, false)
+}
 
+/// Inserts `stmt` into the package/import header of `source_text`.
+fn import_header_insertion_edit(
+    source_text: &str,
+    stmt: &str,
+    prefer_static_group: bool,
+) -> CompletionTextEdit {
     let mut last_import: Option<usize> = None;
+    let mut last_static_import: Option<usize> = None;
     let mut package_line: Option<usize> = None;
     let mut lines: Vec<&str> = Vec::new();
     let mut in_block_comment = false;
@@ -271,6 +335,9 @@ fn import_edit_for_text(
         }
         if line.starts_with("package ") {
             package_line = Some(idx);
+        } else if line.starts_with("import static ") {
+            last_static_import = Some(idx);
+            last_import = Some(idx);
         } else if line.starts_with("import ") {
             last_import = Some(idx);
         } else {
@@ -301,9 +368,14 @@ fn import_edit_for_text(
         }
     };
 
-    match (last_import, package_line) {
-        (Some(line), _) => after_line(line, &stmt, false),
-        (None, Some(line)) => after_line(line, &stmt, true),
+    let anchor_import = if prefer_static_group {
+        last_static_import.or(last_import)
+    } else {
+        last_import
+    };
+    match (anchor_import, package_line) {
+        (Some(line), _) => after_line(line, stmt, false),
+        (None, Some(line)) => after_line(line, stmt, true),
         (None, None) => edit_at(0, 0, format!("{stmt}\n\n")),
     }
 }

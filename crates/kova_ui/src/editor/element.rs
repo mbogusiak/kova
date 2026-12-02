@@ -17,6 +17,7 @@ use kova_tools::git::LineChangeKind;
 use smallvec::SmallVec;
 
 use crate::debugger::BreakpointIcon;
+use crate::dock::ProblemSeverity;
 use crate::editor::highlight::{build_line_text_runs, segment_line_styles};
 use crate::editor::line_cache::LineCacheKey;
 use crate::editor::syntax::EditorSyntax;
@@ -46,14 +47,17 @@ struct GutterMarker {
     fold: Option<bool>,
     /// `▶` icon role when the row holds a runnable entry point.
     run: Option<GutterIconRole>,
+    /// Red Quick Fix lightbulb when `run` is absent and the row has a Quick Fix diagnostic.
+    quick_fix: bool,
     /// Whether the row holds a caret.
     active: bool,
     run_hitbox: Option<Hitbox>,
+    quick_fix_hitbox: Option<Hitbox>,
     fold_hitbox: Option<Hitbox>,
 }
 
 impl GutterMarker {
-    /// Returns the marker of buffer `row`, or `None` when it has no chevron and no `▶`.
+    /// Returns the marker of buffer `row`, or `None` when it has no chevron, no `▶`, and no lightbulb.
     fn for_row(
         editor: &EditorView,
         syntax: Option<&EditorSyntax>,
@@ -67,12 +71,15 @@ impl GutterMarker {
             syntax.is_some_and(|s| s.has_fold_at(row)).then_some(false)
         };
         let run = editor.entry_point_at(row).map(|e| e.icon_role);
-        (fold.is_some() || run.is_some()).then_some(Self {
+        let quick_fix = run.is_none() && editor.quick_fix_row(row).is_some();
+        (fold.is_some() || run.is_some() || quick_fix).then_some(Self {
             visual_row,
             fold,
             run,
+            quick_fix,
             active,
             run_hitbox: None,
+            quick_fix_hitbox: None,
             fold_hitbox: None,
         })
     }
@@ -101,6 +108,9 @@ fn insert_gutter_hitboxes(
         };
         if marker.run.is_some() {
             marker.run_hitbox = Some(window.insert_hitbox(slot(&run_slot), HitboxBehavior::Normal));
+        } else if marker.quick_fix {
+            marker.quick_fix_hitbox =
+                Some(window.insert_hitbox(slot(&run_slot), HitboxBehavior::Normal));
         }
         if marker.fold.is_some() {
             marker.fold_hitbox =
@@ -735,6 +745,30 @@ fn paint_gutter_markers(prepaint: &EditorPrepaintState, theme: &KovaTheme, windo
                     run_color,
                 );
             }
+        } else if marker.quick_fix {
+            let slot_x = f32::from(origin.x) + run_slot.start;
+            let hovered = marker
+                .quick_fix_hitbox
+                .as_ref()
+                .is_some_and(|hitbox| hitbox.is_hovered(window));
+            if let Some(hitbox) = marker.quick_fix_hitbox.as_ref() {
+                window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+            }
+            if hovered {
+                let side = GUTTER_RUN_SLOT_PX.min(lh);
+                let mut quad = fill(
+                    Bounds::new(
+                        point(px(slot_x), px(center_y - side / 2.0)),
+                        size(px(GUTTER_RUN_SLOT_PX), px(side)),
+                    ),
+                    hover_bg,
+                );
+                quad.corner_radii = px(GUTTER_HOVER_RADIUS_PX).into();
+                window.paint_quad(quad);
+            }
+            let cx = slot_x + GUTTER_RUN_SLOT_PX / 2.0;
+            let bulb_color = hsla_from_rgba(theme.editor().diagnostic_error);
+            paint_red_lightbulb(window, cx, center_y, bulb_color);
         }
 
         if let Some(collapsed) = marker.fold {
@@ -866,6 +900,40 @@ fn paint_run_triangle(window: &mut Window, x: f32, center_y: f32, side: f32, col
     if let Ok(path) = builder.build() {
         window.paint_path(path, color);
     }
+}
+
+/// Paints a crisp `IntelliJ`-style red Quick Fix lightbulb centered at `(cx, cy)` (`KOVA-081`).
+fn paint_red_lightbulb(window: &mut Window, cx: f32, cy: f32, color: Hsla) {
+    // Bulb dome (rounded octagon approximation) + base cap + dark exclamation stem.
+    let mut bulb = PathBuilder::fill();
+    bulb.move_to(point(px(cx), px(cy - 5.2)));
+    bulb.line_to(point(px(cx + 3.4), px(cy - 4.0)));
+    bulb.line_to(point(px(cx + 4.5), px(cy - 0.8)));
+    bulb.line_to(point(px(cx + 2.8), px(cy + 2.2)));
+    bulb.line_to(point(px(cx + 2.2), px(cy + 3.5)));
+    bulb.line_to(point(px(cx - 2.2), px(cy + 3.5)));
+    bulb.line_to(point(px(cx - 2.8), px(cy + 2.2)));
+    bulb.line_to(point(px(cx - 4.5), px(cy - 0.8)));
+    bulb.line_to(point(px(cx - 3.4), px(cy - 4.0)));
+    bulb.close();
+    if let Ok(path) = bulb.build() {
+        window.paint_path(path, color);
+    }
+    // Base screw cap
+    window.paint_quad(fill(
+        Bounds::new(point(px(cx - 1.8), px(cy + 4.0)), size(px(3.6), px(1.3))),
+        color,
+    ));
+    // Inner dark exclamation mark (`!`) for contrast, matching the reference screenshot.
+    let notch: Hsla = gpui::rgb(0x001E_1F22).into();
+    window.paint_quad(fill(
+        Bounds::new(point(px(cx - 0.65), px(cy - 3.0)), size(px(1.3), px(3.0))),
+        notch,
+    ));
+    window.paint_quad(fill(
+        Bounds::new(point(px(cx - 0.65), px(cy + 0.8)), size(px(1.3), px(1.2))),
+        notch,
+    ));
 }
 
 fn collect_git_markers(
@@ -1113,6 +1181,7 @@ struct Overlays {
     /// Glyphs redrawn above block carets in `text.inverse`, bold.
     caret_glyphs: Vec<(gpui::Point<Pixels>, ShapedLine)>,
     ime_underlines: Vec<Bounds<Pixels>>,
+    diagnostic_squiggles: Vec<(Bounds<Pixels>, ProblemSeverity)>,
     hover_link_underline: Option<Bounds<Pixels>>,
     hover_link_word_bounds: Option<Bounds<Pixels>>,
     caret_kind: CursorRenderKind,
@@ -1164,6 +1233,13 @@ fn paint_content(
     for &rect in &overlays.ime_underlines {
         window.paint_quad(fill(rect, ime_color));
     }
+    for &(rect, severity) in &overlays.diagnostic_squiggles {
+        let color = match severity {
+            ProblemSeverity::Error => hsla_from_rgba(theme.editor().diagnostic_error),
+            ProblemSeverity::Warning => hsla_from_rgba(theme.editor().diagnostic_warning),
+        };
+        paint_wavy_squiggle(window, rect, color);
+    }
     if let Some(rect) = overlays.hover_link_underline {
         let link_color = hsla_from_rgba(theme.borders().tab_indicator);
         window.paint_quad(fill(rect, link_color));
@@ -1179,6 +1255,30 @@ fn paint_content(
         for (origin, glyph) in &overlays.caret_glyphs {
             drop(glyph.paint(*origin, line_height, window, cx));
         }
+    }
+}
+
+/// Paints a crisp wavy underline (diagnostic squiggle) across `rect` (`KOVA-081`).
+fn paint_wavy_squiggle(window: &mut Window, rect: Bounds<Pixels>, color: Hsla) {
+    let x0 = f32::from(rect.origin.x);
+    let x1 = x0 + f32::from(rect.size.width).max(4.0);
+    let y_mid = f32::from(rect.origin.y) + f32::from(rect.size.height) * 0.5;
+    let step = 3.0_f32;
+    let amp = 1.1_f32;
+    let mut builder = PathBuilder::stroke(px(1.2));
+    builder.move_to(point(px(x0), px(y_mid + amp)));
+    let mut x = x0 + step;
+    let mut up = true;
+    while x < x1 {
+        let y = if up { y_mid - amp } else { y_mid + amp };
+        builder.line_to(point(px(x), px(y)));
+        up = !up;
+        x += step;
+    }
+    let y_end = if up { y_mid - amp } else { y_mid + amp };
+    builder.line_to(point(px(x1), px(y_end)));
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
     }
 }
 
@@ -1226,6 +1326,49 @@ fn span_x_range(
     (x2 > x1).then_some((x1, x2))
 }
 
+/// Pushes wavy-underline bounds for every diagnostic on a visible line (`KOVA-081`).
+fn collect_diagnostic_squiggles(
+    editor: &EditorView,
+    snapshot: &BufferSnapshot,
+    visible: &[VisibleShapedLine],
+    geom: OverlayGeometry,
+    out: &mut Overlays,
+) {
+    let lh = geom.line_height_px;
+    for diag in editor.diagnostics() {
+        for line in visible {
+            if line.row != diag.row {
+                continue;
+            }
+            let (x1, x2) =
+                if let Some((a, b)) = span_x_range(snapshot, line, &diag.byte_range, false, geom) {
+                    (a, b)
+                } else {
+                    // Zero-width or EOL diagnostic: underline at least one character cell.
+                    let line_start = snapshot.rope().line_to_byte(line.row);
+                    let local = diag.byte_range.start.saturating_sub(line_start);
+                    let x = x_for_line_byte(
+                        &line.shaped,
+                        line.byte_start,
+                        line.x_offset,
+                        local,
+                        geom.content_origin_x,
+                        geom.scroll_x,
+                    );
+                    (x, x + geom.char_advance)
+                };
+            let y = geom.row_y(line.visual_row);
+            out.diagnostic_squiggles.push((
+                Bounds::new(
+                    point(px(x1), px(y + lh - 3.5)),
+                    size(px((x2 - x1).max(geom.char_advance)), px(3.0)),
+                ),
+                diag.severity,
+            ));
+        }
+    }
+}
+
 fn compute_overlays(
     editor: &EditorView,
     snapshot: &BufferSnapshot,
@@ -1240,6 +1383,7 @@ fn compute_overlays(
         block_glyphs: Vec::new(),
         caret_glyphs: Vec::new(),
         ime_underlines: Vec::new(),
+        diagnostic_squiggles: Vec::new(),
         hover_link_underline: None,
         hover_link_word_bounds: None,
         caret_kind: editor.cursor_render_kind(),
@@ -1320,6 +1464,7 @@ fn compute_overlays(
             }
         }
     }
+    collect_diagnostic_squiggles(editor, snapshot, visible, geom, &mut out);
     if let Some(link) = editor.hovered_link()
         && let Some(line) = visible.iter().find(|l| l.row == link.row)
         && let Some((x1, x2)) = span_x_range(snapshot, line, &link.byte_range, false, geom)

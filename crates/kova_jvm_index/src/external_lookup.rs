@@ -14,14 +14,17 @@ use std::time::UNIX_EPOCH;
 use zip::ZipArchive;
 
 use crate::bytecode::{
-    DEFAULT_MAX_CLASS_BYTES, DEFAULT_TARGET_JAVA_VERSION, JvmTypeSummary, summarize_class_bytes,
+    BytecodeScanOptions, DEFAULT_MAX_CLASS_BYTES, DEFAULT_TARGET_JAVA_VERSION, JvmTypeSummary,
+    parse_class_bytes, summarize_class_bytes,
 };
 use crate::classpath::ClasspathOrigin;
 use crate::jdk_lookup::{
-    JdkOnDemandIndex, LocatedClassBytes, fqcn_entry_candidates, is_completable_type_name,
-    read_zip_entry_bounded,
+    JdkOnDemandIndex, LocatedClassBytes, StaticMethodHit, fqcn_entry_candidates,
+    is_completable_type_name, is_likely_static_utility_type, read_zip_entry_bounded,
+    split_display_signature, static_method_owner_priority,
 };
-use crate::model::is_ignored_internal_name;
+use crate::model::{JvmSourceOrigin, JvmSymbolKind, JvmVisibility, is_ignored_internal_name};
+use crate::snapshot::JvmIndexSnapshot;
 
 /// Default upper bound on `.jar` archives indexed by [`DependencyArchiveIndex`].
 pub const DEFAULT_MAX_DEPENDENCY_JARS: usize = 4_000;
@@ -100,6 +103,9 @@ struct DiscoveredJar {
     modified_unix_ns: u64,
 }
 
+/// Maximum dependency `.class` archives parsed per `find_static_methods` query when scanning large classpaths.
+const MAX_DEPENDENCY_STATIC_PROBES: usize = 80;
+
 /// Lazy, central-directory-only index mapping logical `.class` paths (`com/example/Foo.class`)
 /// to their winning `.jar` archive and entry name (`O(1)` lookup after initialization).
 #[derive(Debug, Default)]
@@ -108,6 +114,7 @@ pub struct DependencyArchiveIndex {
     entries: OnceLock<HashMap<String, ArchiveClassRef>>,
     type_names: OnceLock<Vec<String>>,
     summaries: RwLock<HashMap<String, Option<JvmTypeSummary>>>,
+    static_methods: RwLock<HashMap<String, Vec<StaticMethodHit>>>,
 }
 
 impl DependencyArchiveIndex {
@@ -175,6 +182,120 @@ impl DependencyArchiveIndex {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(fqcn.to_owned(), summary.clone());
         summary
+    }
+
+    /// Searches dependency `.jar` archives for public static methods named `method_name`,
+    /// prioritizing `org.apache.commons.*` and common utility classes (`KOVA-081`).
+    #[must_use]
+    pub fn find_static_methods(&self, method_name: &str, limit: usize) -> Vec<StaticMethodHit> {
+        if method_name.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let names = self.type_names();
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let candidates: Vec<&str> = if names.len() <= 256 {
+            names.iter().map(String::as_str).collect()
+        } else {
+            let mut prioritized: Vec<(u8, &str)> = names
+                .iter()
+                .filter_map(|fqcn| {
+                    let prio = if fqcn.starts_with("org.apache.commons.") {
+                        0
+                    } else if fqcn.starts_with("com.google.common.")
+                        || fqcn.starts_with("org.junit.")
+                        || fqcn.starts_with("org.assertj.")
+                        || fqcn.starts_with("org.mockito.")
+                    {
+                        1
+                    } else if is_likely_static_utility_type(fqcn) {
+                        2
+                    } else {
+                        return None;
+                    };
+                    Some((prio, fqcn.as_str()))
+                })
+                .collect();
+            prioritized.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+            prioritized.truncate(MAX_DEPENDENCY_STATIC_PROBES);
+            prioritized.into_iter().map(|(_, fqcn)| fqcn).collect()
+        };
+
+        let mut hits = Vec::new();
+        for fqcn in candidates {
+            for entry in self.static_methods_of_class(fqcn) {
+                if entry.method_name == method_name {
+                    hits.push(entry);
+                    break;
+                }
+            }
+        }
+        hits.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.owner_fqcn.cmp(&b.owner_fqcn))
+        });
+        hits.truncate(limit);
+        hits
+    }
+
+    fn static_methods_of_class(&self, fqcn: &str) -> Vec<StaticMethodHit> {
+        if let Some(cached) = self
+            .static_methods
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(fqcn)
+        {
+            return cached.clone();
+        }
+        let parsed = self
+            .locate_class_bytes(fqcn)
+            .and_then(|located| {
+                let opts = BytecodeScanOptions {
+                    include_members: true,
+                    include_private_members: false,
+                    include_package_private_classes: false,
+                    skip_anonymous_and_synthetic: true,
+                    ..BytecodeScanOptions::default()
+                };
+                let origin = JvmSourceOrigin::JarEntry {
+                    jar_path: located.archive_path,
+                    entry_name: located.entry_name,
+                };
+                parse_class_bytes(&located.bytes, origin, &opts)
+                    .ok()
+                    .flatten()
+            })
+            .map(|unit| {
+                let priority = static_method_owner_priority(&unit.ty.fqcn, false);
+                unit.members
+                    .into_iter()
+                    .filter(|m| {
+                        m.kind == JvmSymbolKind::Method
+                            && m.modifiers.is_static
+                            && m.modifiers.visibility == JvmVisibility::Public
+                    })
+                    .map(|m| {
+                        let (params_signature, return_type) =
+                            split_display_signature(m.kind, &m.display_signature);
+                        StaticMethodHit {
+                            owner_fqcn: unit.ty.fqcn.clone(),
+                            method_name: m.name,
+                            params_signature,
+                            return_type,
+                            priority,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        self.static_methods
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(fqcn.to_owned(), parsed.clone());
+        parsed
     }
 
     /// Returns the number of indexed `.class` entries, initializing the index if needed.
@@ -291,6 +412,41 @@ impl ExternalClassLocator {
             }
         }
         None
+    }
+
+    /// Searches `snapshot` (project types), JDK `.jmod`s, and dependency `.jar`s for public
+    /// static methods matching `method_name`, sorted by priority without duplicate owners.
+    #[must_use]
+    pub fn find_static_methods(
+        &self,
+        method_name: &str,
+        snapshot: Option<&JvmIndexSnapshot>,
+        limit: usize,
+    ) -> Vec<StaticMethodHit> {
+        if method_name.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let mut combined = self
+            .jdk_index
+            .find_static_methods(method_name, snapshot, limit);
+        let mut seen: HashSet<String> = combined.iter().map(|h| h.owner_fqcn.clone()).collect();
+        if self.dependency_index.is_warm() {
+            for hit in self
+                .dependency_index
+                .find_static_methods(method_name, limit)
+            {
+                if seen.insert(hit.owner_fqcn.clone()) {
+                    combined.push(hit);
+                }
+            }
+        }
+        combined.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.owner_fqcn.cmp(&b.owner_fqcn))
+        });
+        combined.truncate(limit);
+        combined
     }
 }
 
@@ -697,5 +853,90 @@ mod tests {
             .locate_candidates(&["javax.inject.Inject".to_owned()])
             .expect("dep inject");
         assert_eq!(inj.bytes, b"DEP_INJECT");
+    }
+
+    fn build_minimal_class(internal: &str, methods: &[(&str, &str, u16)]) -> Vec<u8> {
+        let mut cp: Vec<Vec<u8>> = Vec::new();
+        let utf8 = |cp: &mut Vec<Vec<u8>>, s: &str| -> u16 {
+            let mut e = vec![1];
+            e.extend_from_slice(&u16::try_from(s.len()).unwrap().to_be_bytes());
+            e.extend_from_slice(s.as_bytes());
+            cp.push(e);
+            u16::try_from(cp.len()).unwrap()
+        };
+        let cls = |cp: &mut Vec<Vec<u8>>, name: &str| -> u16 {
+            let idx = utf8(cp, name);
+            let mut e = vec![7];
+            e.extend_from_slice(&idx.to_be_bytes());
+            cp.push(e);
+            u16::try_from(cp.len()).unwrap()
+        };
+        let this_c = cls(&mut cp, internal);
+        let sup_c = cls(&mut cp, "java/lang/Object");
+        let ms: Vec<_> = methods
+            .iter()
+            .map(|(n, d, f)| (utf8(&mut cp, n), utf8(&mut cp, d), *f))
+            .collect();
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&61u16.to_be_bytes());
+        out.extend_from_slice(&u16::try_from(cp.len() + 1).unwrap().to_be_bytes());
+        for e in cp {
+            out.extend_from_slice(&e);
+        }
+        out.extend_from_slice(&0x0021u16.to_be_bytes());
+        out.extend_from_slice(&this_c.to_be_bytes());
+        out.extend_from_slice(&sup_c.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&u16::try_from(ms.len()).unwrap().to_be_bytes());
+        for (n, d, f) in ms {
+            out.extend_from_slice(&f.to_be_bytes());
+            out.extend_from_slice(&n.to_be_bytes());
+            out.extend_from_slice(&d.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+        }
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn dependency_index_finds_static_methods_and_prioritizes_apache_commons() {
+        let dir = TempDir::new().expect("tempdir");
+        let project = dir.path().join("proj");
+        write_test_archive(
+            &project.join("libs/commons-lang3.jar"),
+            &[
+                (
+                    "org/apache/commons/lang3/stream/Streams.class",
+                    &build_minimal_class(
+                        "org/apache/commons/lang3/stream/Streams",
+                        &[("nonNull", "(Ljava/lang/Object;)Z", 0x0009)],
+                    ),
+                ),
+                (
+                    "com/thirdparty/Checks.class",
+                    &build_minimal_class(
+                        "com/thirdparty/Checks",
+                        &[("nonNull", "(Ljava/lang/Object;)Z", 0x0009)],
+                    ),
+                ),
+            ],
+        );
+
+        let dep_idx = DependencyArchiveIndex::new(DependencyArchiveConfig {
+            project_root: Some(project),
+            ..DependencyArchiveConfig::default()
+        });
+        let hits = dep_idx.find_static_methods("nonNull", 10);
+        let owners: Vec<&str> = hits.iter().map(|h| h.owner_fqcn.as_str()).collect();
+        assert_eq!(
+            owners,
+            vec![
+                "org.apache.commons.lang3.stream.Streams",
+                "com.thirdparty.Checks",
+            ]
+        );
     }
 }

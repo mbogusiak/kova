@@ -277,6 +277,7 @@ impl WorkspaceShell {
             || self.ex_line.is_some()
             || self.debugger.evaluate_modal().is_some()
             || self.completion_popup.is_open()
+            || self.quick_fix_popup.is_open()
             || self.context_menu.is_some()
             || self.project_dropdown.is_some()
             || self.project_options_open
