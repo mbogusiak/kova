@@ -19,6 +19,7 @@ use gpui::{
     ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
     Window, div, px,
 };
+use kova_core::WorkspaceSession;
 use kova_core::project::project_display_name;
 use kova_theme::PluginVariant;
 
@@ -40,6 +41,10 @@ pub enum ProjectHostCommand {
     RemoveRecent(PathBuf),
     /// Open `root` in a separate workspace window, leaving the current window untouched.
     OpenNewWindow(PathBuf),
+    /// Load persisted [`WorkspaceSession`] and open tab files for `root` (`KOVA-078`).
+    LoadSession(PathBuf),
+    /// Persist [`WorkspaceSession`] atomically to the workspace cache directory (`KOVA-078`).
+    SaveSession(WorkspaceSession),
 }
 
 /// Callback delivering [`ProjectHostCommand`]s to the application host (`kova_app`).

@@ -19,19 +19,20 @@ pub mod test_runs;
 pub mod theme_watch;
 pub mod updater;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, AppContext as _, Application, AsyncApp, Bounds, TitlebarOptions,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowId, WindowOptions, point, px,
     size,
 };
+use kova_config::KovaPaths;
 use kova_ui::settings::{SettingsWriteRequest, SettingsWriteSink};
 use kova_ui::{
     KovaTheme, ProjectHostCommand, ProjectHostSink, SaveRequest, SaveSink, StartupMetrics,
@@ -211,6 +212,19 @@ pub enum AppEvent {
         /// Resolution outcome.
         outcome: Box<kova_ui::HoverDocOutcome>,
     },
+    /// Persisted workspace session and open tab buffers finished loading (`KOVA-078`).
+    SessionRestored {
+        /// Canonical project root for stale-reply verification.
+        root: PathBuf,
+        /// Sanitized workspace session.
+        session: kova_core::WorkspaceSession,
+        /// Tab buffers loaded concurrently on the `tokio` runtime.
+        loaded_tabs: Vec<kova_ui::RestoredSessionTab>,
+        /// Whether `session.expanded_dirs` came from an existing `session.json` file.
+        apply_expanded_dirs: bool,
+        /// Optional warning when `session.json` was corrupted and fell back to defaults.
+        warning: Option<String>,
+    },
 }
 
 /// Process-wide events independent of any single window's lifetime (`KOVA-054`).
@@ -222,6 +236,15 @@ pub enum ProcessEvent {
     ConfigUnavailable(String),
     /// The persisted `Recent Projects` list finished loading or updating.
     RecentProjects(Result<Vec<kova_core::RecentProject>, String>),
+    /// Startup resolution of the last opened project finished after the first frame (`KOVA-078`).
+    StartupProjectResolved {
+        /// Cleaned list of existing recent projects.
+        recent: Vec<kova_core::RecentProject>,
+        /// Existing recent project root to auto-open in the initial window, if any.
+        target_root: Option<PathBuf>,
+        /// Non-blocking warning if the previous recent project directory vanished.
+        missing_notice: Option<String>,
+    },
     /// A window requested a multi-window or `Recent Projects` host operation.
     ProjectHost(ProjectHostCommand),
     /// A window switched its bound project root (`KOVA-079`).
@@ -368,6 +391,246 @@ pub fn find_matching_window_id<Id: Copy>(
         .map(|(id, _)| id)
 }
 
+/// Outcome of resolving which project (if any) to open automatically on cold start (`KOVA-078`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupProjectResolution {
+    /// Cleaned list of existing recent projects, most recent first.
+    pub recent: Vec<kova_core::RecentProject>,
+    /// Most recent existing project root to auto-open, if any.
+    pub target_root: Option<PathBuf>,
+    /// Non-blocking warning when the latest recent project directory no longer exists.
+    pub missing_notice: Option<String>,
+}
+
+/// Resolves the startup project from [`kova_core::RecentProjectsStore`] and removes any
+/// entries whose directory no longer exists on disk (`KOVA-078`).
+#[must_use]
+pub fn resolve_startup_project(paths: &KovaPaths) -> StartupProjectResolution {
+    let mut store = kova_core::RecentProjectsStore::load(paths.clone());
+    let entries = store.entries();
+    let missing_head: Vec<kova_core::RecentProject> = entries
+        .iter()
+        .take_while(|entry| !entry.root.is_dir())
+        .cloned()
+        .collect();
+    for entry in &entries {
+        if !entry.root.is_dir() {
+            drop(store.remove(&entry.root));
+        }
+    }
+    let recent = store.menu_entries(usize::MAX);
+    let target_root = recent.first().map(|project| project.root.clone());
+    let missing_notice = match missing_head.as_slice() {
+        [] => None,
+        [only] => Some(match &target_root {
+            Some(fallback) => format!(
+                "Last project '{}' no longer exists and was removed; opened '{}'",
+                only.root.display(),
+                fallback.display()
+            ),
+            None => format!(
+                "Last project '{}' no longer exists and was removed from Recent Projects",
+                only.root.display()
+            ),
+        }),
+        many => Some(match &target_root {
+            Some(fallback) => format!(
+                "Last {} recent projects no longer exist and were removed; opened '{}'",
+                many.len(),
+                fallback.display()
+            ),
+            None => format!(
+                "Last {} recent projects no longer exist and were removed from Recent Projects",
+                many.len()
+            ),
+        }),
+    };
+    StartupProjectResolution {
+        recent,
+        target_root,
+        missing_notice,
+    }
+}
+
+/// Outcome of loading a [`kova_core::WorkspaceSession`] and its open tab buffers off-thread (`KOVA-078`).
+#[derive(Debug)]
+pub struct LoadedSessionPayload {
+    /// Canonical project root from [`kova_core::ProjectMetadata::inspect`].
+    pub root: PathBuf,
+    /// Restored and sanitized workspace session.
+    pub session: kova_core::WorkspaceSession,
+    /// Tab buffers loaded concurrently in original tab order.
+    pub loaded_tabs: Vec<kova_ui::RestoredSessionTab>,
+    /// Whether `session.expanded_dirs` came from an existing `session.json` file.
+    pub apply_expanded_dirs: bool,
+    /// Optional diagnostic warning if `session.json` was corrupted and fell back to defaults.
+    pub warning: Option<String>,
+}
+
+/// Loads and sanitizes the persisted session for `root` and reads all open tab files in parallel.
+///
+/// # Errors
+///
+/// Returns a human-readable error if `root` cannot be inspected as a valid project directory.
+pub async fn load_session_for_project(
+    paths: KovaPaths,
+    root: PathBuf,
+) -> Result<LoadedSessionPayload, String> {
+    let (metadata, session, apply_expanded_dirs, warning) =
+        tokio::task::spawn_blocking(move || {
+            let metadata = kova_core::ProjectMetadata::inspect(&root, &paths)
+                .map_err(|err| err.to_string())?;
+            let has_saved_session = metadata.cache_dir.join("session.json").is_file();
+            let (mut session, warning) =
+                kova_core::load_workspace_session_or_default(&paths, &metadata);
+            session.sanitize_against_project(&metadata.root);
+            let apply_expanded_dirs = has_saved_session && warning.is_none();
+            Ok::<_, String>((metadata, session, apply_expanded_dirs, warning))
+        })
+        .await
+        .map_err(|err| err.to_string())??;
+
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, tab) in session.open_tabs.iter().cloned().enumerate() {
+        let abs_path = metadata.root.join(&tab.rel_path);
+        set.spawn(async move {
+            let restored = match io::load_file_for_editor(&abs_path).await {
+                Ok(LoadedFile::Existing { buffer, .. }) => kova_ui::RestoredSessionTab {
+                    tab,
+                    buffer: Some(buffer),
+                    error: None,
+                },
+                Ok(LoadedFile::NewFile { .. }) => kova_ui::RestoredSessionTab {
+                    tab,
+                    buffer: None,
+                    error: None,
+                },
+                Err(err) => kova_ui::RestoredSessionTab {
+                    tab,
+                    buffer: None,
+                    error: Some(err.to_string()),
+                },
+            };
+            (idx, restored)
+        });
+    }
+
+    let mut ordered: Vec<Option<kova_ui::RestoredSessionTab>> = vec![None; session.open_tabs.len()];
+    while let Some(joined) = set.join_next().await {
+        if let Ok((idx, restored)) = joined
+            && let Some(slot) = ordered.get_mut(idx)
+        {
+            *slot = Some(restored);
+        }
+    }
+    let loaded_tabs = ordered.into_iter().flatten().collect();
+
+    Ok(LoadedSessionPayload {
+        root: metadata.root,
+        session,
+        loaded_tabs,
+        apply_expanded_dirs,
+        warning,
+    })
+}
+
+/// Sanitizes and atomically persists `session` under `paths`.
+///
+/// # Errors
+///
+/// Returns a human-readable error if project inspection or atomic file replacement fails.
+pub fn persist_workspace_session(
+    paths: &KovaPaths,
+    mut session: kova_core::WorkspaceSession,
+) -> Result<PathBuf, String> {
+    let metadata = kova_core::ProjectMetadata::inspect(&session.project_root, paths)
+        .map_err(|err| err.to_string())?;
+    session.project_root.clone_from(&metadata.root);
+    session.workspace_hash = metadata.workspace_hash;
+    session.sanitize_against_project(&metadata.root);
+    kova_core::save_workspace_session(paths, &session).map_err(|err| err.to_string())
+}
+
+enum SessionWriteCommand {
+    Save(kova_core::WorkspaceSession),
+    Flush(oneshot::Sender<()>),
+}
+
+/// Serialized background writer coalescing session saves per project root (`KOVA-078`).
+#[derive(Debug, Clone)]
+pub(crate) struct SessionWriteHandle {
+    tx: mpsc::UnboundedSender<SessionWriteCommand>,
+}
+
+impl SessionWriteHandle {
+    pub(crate) fn start(runtime: &Handle, config_dir_override: Option<PathBuf>) -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel::<SessionWriteCommand>();
+        runtime.spawn(async move {
+            while let Some(first) = rx.recv().await {
+                let mut latest_by_root: HashMap<PathBuf, kova_core::WorkspaceSession> =
+                    HashMap::new();
+                let mut flushes: Vec<oneshot::Sender<()>> = Vec::new();
+                match first {
+                    SessionWriteCommand::Save(session) => {
+                        latest_by_root.insert(session.project_root.clone(), session);
+                    }
+                    SessionWriteCommand::Flush(ack) => flushes.push(ack),
+                }
+                while let Ok(cmd) = rx.try_recv() {
+                    match cmd {
+                        SessionWriteCommand::Save(session) => {
+                            latest_by_root.insert(session.project_root.clone(), session);
+                        }
+                        SessionWriteCommand::Flush(ack) => flushes.push(ack),
+                    }
+                }
+                for (_, session) in latest_by_root {
+                    let config_dir = config_dir_override.clone();
+                    drop(
+                        tokio::task::spawn_blocking(move || {
+                            if let Ok(paths) = theme_watch::resolve_paths(config_dir.as_deref()) {
+                                drop(persist_workspace_session(&paths, session));
+                            }
+                        })
+                        .await,
+                    );
+                }
+                for ack in flushes {
+                    let _ = ack.send(());
+                }
+            }
+        });
+        Self { tx }
+    }
+
+    pub(crate) fn enqueue(&self, session: kova_core::WorkspaceSession) {
+        drop(self.tx.send(SessionWriteCommand::Save(session)));
+    }
+
+    pub(crate) fn flush_async(&self, runtime: &Handle) -> oneshot::Receiver<()> {
+        let (done_tx, done_rx) = oneshot::channel();
+        let (flush_tx, flush_rx) = oneshot::channel();
+        if self.tx.send(SessionWriteCommand::Flush(flush_tx)).is_err() {
+            let _ = done_tx.send(());
+            return done_rx;
+        }
+        runtime.spawn(async move {
+            drop(tokio::time::timeout(Duration::from_secs(2), flush_rx).await);
+            let _ = done_tx.send(());
+        });
+        done_rx
+    }
+
+    pub(crate) fn flush_blocking(&self, runtime: &Handle) {
+        let (flush_tx, flush_rx) = oneshot::channel();
+        if self.tx.send(SessionWriteCommand::Flush(flush_tx)).is_ok() {
+            drop(runtime.block_on(async move {
+                tokio::time::timeout(Duration::from_secs(2), flush_rx).await
+            }));
+        }
+    }
+}
+
 /// Process-wide GPUI global holding shared runtime, process channel, and open windows.
 pub(crate) struct AppHostState {
     pub(crate) runtime: Handle,
@@ -378,6 +641,10 @@ pub(crate) struct AppHostState {
     pub(crate) recent_projects: Vec<kova_core::RecentProject>,
     /// Whether `--probe-startup` / `KOVA_STARTUP_PROBE=1` was passed (`KOVA-072`).
     pub(crate) exit_after_first_frame: bool,
+    /// Optional `--config-dir` override from CLI (`KOVA-078`).
+    pub(crate) config_dir_override: Option<PathBuf>,
+    /// Serialized background writer for workspace sessions (`KOVA-078`).
+    pub(crate) session_writer: SessionWriteHandle,
     /// Process-wide self-update controller (`KOVA-072`).
     pub(crate) update_controller: updater::UpdateController,
 }
@@ -474,19 +741,62 @@ pub fn settings_write_sink(
     })
 }
 
-/// Starts the post-first-frame process-level background work (loading `Recent Projects` and
-/// watching `settings.toml`) plus any initial CLI file target. Never blocks the caller.
+/// Returns `true` when cold start without explicit CLI arguments should resolve and
+/// auto-open the most recent project (`KOVA-078`).
+#[must_use]
+pub const fn should_auto_open_startup_project(
+    request: &LaunchRequest,
+    exit_after_first_frame: bool,
+) -> bool {
+    !exit_after_first_frame && request.project_root.is_none() && request.target.is_none()
+}
+
+/// Starts the post-first-frame process-level background work (loading `Recent Projects`,
+/// resolving startup auto-open, and watching `settings.toml`) plus any initial CLI file target.
+/// Never blocks the caller.
 pub fn spawn_background_work(
     runtime: &Handle,
     request: LaunchRequest,
+    exit_after_first_frame: bool,
     process_events: &mpsc::UnboundedSender<ProcessEvent>,
     initial_window_events: &mpsc::UnboundedSender<AppEvent>,
 ) {
-    let recent = request.project_root.clone().map_or(
-        menus::RecentProjectsUpdate::Load,
-        menus::RecentProjectsUpdate::Record,
-    );
-    menus::spawn_recent_update(runtime, process_events, recent);
+    if should_auto_open_startup_project(&request, exit_after_first_frame) {
+        let process_events = process_events.clone();
+        let config_dir = request.config_dir_override.clone();
+        runtime.spawn(async move {
+            let outcome = tokio::task::spawn_blocking(move || {
+                let paths = theme_watch::resolve_paths(config_dir.as_deref())
+                    .map_err(|err| err.to_string())?;
+                Ok::<_, String>(resolve_startup_project(&paths))
+            })
+            .await
+            .unwrap_or_else(|err| Err(err.to_string()));
+            match outcome {
+                Ok(resolved) => {
+                    drop(process_events.send(ProcessEvent::StartupProjectResolved {
+                        recent: resolved.recent,
+                        target_root: resolved.target_root,
+                        missing_notice: resolved.missing_notice,
+                    }));
+                }
+                Err(message) => {
+                    drop(process_events.send(ProcessEvent::RecentProjects(Err(message))));
+                }
+            }
+        });
+    } else {
+        let recent = request.project_root.clone().map_or(
+            menus::RecentProjectsUpdate::Load,
+            menus::RecentProjectsUpdate::Record,
+        );
+        menus::spawn_recent_update_with_config(
+            runtime,
+            process_events,
+            recent,
+            request.config_dir_override.clone(),
+        );
+    }
 
     if let Some(target) = request.target {
         let events = initial_window_events.clone();
@@ -601,6 +911,21 @@ pub fn handle_app_event(
             request_id,
             outcome,
         } => shell.apply_hover_doc_result(request_id, *outcome, cx),
+        AppEvent::SessionRestored {
+            root,
+            session,
+            loaded_tabs,
+            apply_expanded_dirs,
+            warning,
+        } => shell.apply_restored_session(
+            &root,
+            session,
+            loaded_tabs,
+            apply_expanded_dirs,
+            warning,
+            window,
+            cx,
+        ),
     }
 }
 
@@ -680,6 +1005,11 @@ fn handle_process_event(event: ProcessEvent, cx: &mut App) {
             }
         }
         ProcessEvent::RecentProjects(Ok(recent)) => menus::broadcast_recent_projects(recent, cx),
+        ProcessEvent::StartupProjectResolved {
+            recent,
+            target_root,
+            missing_notice,
+        } => handle_startup_project_resolved(recent, target_root, missing_notice, &windows, cx),
         ProcessEvent::RecentProjects(Err(message)) => {
             if let Some((window, _)) = resolve_target_window(cx) {
                 drop(window.update(cx, |shell, _, cx| {
@@ -702,32 +1032,87 @@ fn handle_process_event(event: ProcessEvent, cx: &mut App) {
     }
 }
 
+fn handle_startup_project_resolved(
+    recent: Vec<kova_core::RecentProject>,
+    target_root: Option<PathBuf>,
+    missing_notice: Option<String>,
+    windows: &[WindowHandle<WorkspaceShell>],
+    cx: &mut App,
+) {
+    menus::broadcast_recent_projects(recent, cx);
+    if cx.global::<AppHostState>().exit_after_first_frame {
+        return;
+    }
+    let Some(window) = windows.first().copied() else {
+        return;
+    };
+    if let Some(notice) = &missing_notice {
+        drop(window.update(cx, |shell, _, cx| {
+            shell.set_notice(StatusKind::Warning, notice.clone(), cx);
+        }));
+    }
+    let Some(root) = target_root else {
+        return;
+    };
+    let should_auto_open = window
+        .read_with(cx, |shell, _| {
+            shell.project().root().is_none() && !shell.has_dirty_documents()
+        })
+        .unwrap_or(false);
+    if !should_auto_open {
+        return;
+    }
+    let outcome = window
+        .update(cx, |shell, window, cx| {
+            shell.request_open_project(root, window, cx)
+        })
+        .ok();
+    if matches!(
+        outcome,
+        Some(kova_ui::OpenProjectRequestOutcome::SwitchedImmediately)
+    ) && let Some(notice) = missing_notice
+    {
+        // `execute_project_switch` clears the notice, so keep the fallback warning visible.
+        drop(window.update(cx, |shell, _, cx| {
+            shell.set_notice(StatusKind::Warning, notice, cx);
+        }));
+    }
+}
+
 pub(crate) fn handle_project_host_command(command: ProjectHostCommand, cx: &mut App) {
-    let (runtime, process_tx) = {
+    let (runtime, process_tx, config_dir, session_writer) = {
         let host = cx.global::<AppHostState>();
-        (host.runtime.clone(), host.process_tx.clone())
+        (
+            host.runtime.clone(),
+            host.process_tx.clone(),
+            host.config_dir_override.clone(),
+            host.session_writer.clone(),
+        )
     };
     match command {
         ProjectHostCommand::RecordRecent(root) => {
-            menus::spawn_recent_update(
+            menus::spawn_recent_update_with_config(
                 &runtime,
                 &process_tx,
                 menus::RecentProjectsUpdate::Record(root),
+                config_dir,
             );
         }
         ProjectHostCommand::RemoveRecent(root) => {
-            menus::spawn_recent_update(
+            menus::spawn_recent_update_with_config(
                 &runtime,
                 &process_tx,
                 menus::RecentProjectsUpdate::Remove(root),
+                config_dir,
             );
         }
         ProjectHostCommand::OpenNewWindow(root) => {
             if !root.is_dir() {
-                menus::spawn_recent_update(
+                menus::spawn_recent_update_with_config(
                     &runtime,
                     &process_tx,
                     menus::RecentProjectsUpdate::Remove(root.clone()),
+                    config_dir,
                 );
                 if let Some((window, _)) = resolve_target_window(cx) {
                     drop(window.update(cx, |shell, _, cx| {
@@ -742,10 +1127,11 @@ pub(crate) fn handle_project_host_command(command: ProjectHostCommand, cx: &mut 
             }
             if let Some(existing) = find_window_by_project_root(&root, cx) {
                 drop(existing.update(cx, |_, window, _| window.activate_window()));
-                menus::spawn_recent_update(
+                menus::spawn_recent_update_with_config(
                     &runtime,
                     &process_tx,
                     menus::RecentProjectsUpdate::Record(root),
+                    config_dir,
                 );
                 return;
             }
@@ -753,11 +1139,42 @@ pub(crate) fn handle_project_host_command(command: ProjectHostCommand, cx: &mut 
                 write_stderr(&format!("failed to open Kova window: {err}"));
                 return;
             }
-            menus::spawn_recent_update(
+            menus::spawn_recent_update_with_config(
                 &runtime,
                 &process_tx,
                 menus::RecentProjectsUpdate::Record(root),
+                config_dir,
             );
+        }
+        ProjectHostCommand::LoadSession(root) => {
+            let Some(window) = find_window_by_project_root(&root, cx) else {
+                return;
+            };
+            let Some(events_tx) = cx
+                .global::<AppHostState>()
+                .registry
+                .slot_for(window.window_id())
+                .map(|slot| slot.events_tx.clone())
+            else {
+                return;
+            };
+            runtime.spawn(async move {
+                let Ok(paths) = theme_watch::resolve_paths(config_dir.as_deref()) else {
+                    return;
+                };
+                if let Ok(payload) = load_session_for_project(paths, root).await {
+                    drop(events_tx.send(AppEvent::SessionRestored {
+                        root: payload.root,
+                        session: payload.session,
+                        loaded_tabs: payload.loaded_tabs,
+                        apply_expanded_dirs: payload.apply_expanded_dirs,
+                        warning: payload.warning,
+                    }));
+                }
+            });
+        }
+        ProjectHostCommand::SaveSession(session) => {
+            session_writer.enqueue(session);
         }
     }
 }
@@ -783,10 +1200,15 @@ async fn pump_window_events(
     .ok();
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal process event loop wiring channels and startup probe flag"
+)]
 async fn pump_process_events(
     first_frame: oneshot::Receiver<()>,
     runtime: Handle,
     request: LaunchRequest,
+    exit_after_first_frame: bool,
     process_tx: mpsc::UnboundedSender<ProcessEvent>,
     mut process_rx: mpsc::UnboundedReceiver<ProcessEvent>,
     initial_window_events: mpsc::UnboundedSender<AppEvent>,
@@ -795,7 +1217,13 @@ async fn pump_process_events(
     if first_frame.await.is_err() {
         return;
     }
-    spawn_background_work(&runtime, request, &process_tx, &initial_window_events);
+    spawn_background_work(
+        &runtime,
+        request,
+        exit_after_first_frame,
+        &process_tx,
+        &initial_window_events,
+    );
     drop(process_tx);
     drop(initial_window_events);
     while let Some(event) = process_rx.recv().await {
@@ -820,6 +1248,26 @@ fn window_project_host_sink(
         }
         drop(process_tx.send(ProcessEvent::ProjectHost(cmd)));
     })
+}
+
+fn attach_session_close_hook(
+    window: &gpui::Window,
+    shell_view: gpui::Entity<WorkspaceShell>,
+    cx: &App,
+) {
+    window.on_window_should_close(cx, move |_, cx| {
+        let session = {
+            let shell = shell_view.read(cx);
+            shell
+                .can_persist_session()
+                .then(|| shell.snapshot_session(cx))
+                .flatten()
+        };
+        if let Some(session) = session {
+            cx.global::<AppHostState>().session_writer.enqueue(session);
+        }
+        true
+    });
 }
 
 /// Opens a new [`WorkspaceShell`] window bound to `project_root` with its own sinks and event
@@ -854,9 +1302,9 @@ pub fn open_workspace_window(
         .clone();
     let initial_project_root = project_root.clone();
     let window = cx
-        .open_window(default_window_options(cx), move |_, cx| {
+        .open_window(default_window_options(cx), move |window, cx| {
             cx.activate(true);
-            cx.new(move |cx| {
+            let view = cx.new(move |cx| {
                 let mut shell = WorkspaceShell::new(Instant::now(), cx);
                 install_shell_sinks(
                     &mut shell,
@@ -871,7 +1319,9 @@ pub fn open_workspace_window(
                     Some(root) => shell.with_project_root(root),
                     None => shell,
                 }
-            })
+            });
+            attach_session_close_hook(window, view.clone(), cx);
+            view
         })
         .map_err(|err| err.to_string())?;
 
@@ -911,6 +1361,9 @@ pub fn run_cli(
         }
     };
     let runtime_handle = runtime.handle().clone();
+    let session_writer =
+        SessionWriteHandle::start(&runtime_handle, request.config_dir_override.clone());
+    let session_writer_for_app = session_writer.clone();
     let (process_tx, process_rx) = mpsc::unbounded_channel::<ProcessEvent>();
     let (events_tx, events_rx) = mpsc::unbounded_channel::<AppEvent>();
     let (first_frame_tx, first_frame_rx) = oneshot::channel::<()>();
@@ -925,6 +1378,7 @@ pub fn run_cli(
     let open_failed_for_app = Arc::clone(&open_failed);
 
     let project_root = request.project_root.clone();
+    let runtime_for_flush = runtime_handle.clone();
 
     Application::new().run(move |cx: &mut App| {
         launch_initial_app(
@@ -933,6 +1387,7 @@ pub fn run_cli(
             options,
             request,
             runtime_handle,
+            session_writer_for_app,
             process_tx,
             process_rx,
             events_tx,
@@ -946,8 +1401,12 @@ pub fn run_cli(
         );
     });
 
+    if !options.exit_after_first_frame {
+        session_writer.flush_blocking(&runtime_for_flush);
+    }
+
     // Background tasks are cancelled; pending writes finish on their own blocking threads.
-    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    runtime.shutdown_timeout(Duration::from_secs(2));
 
     finalize_launch(
         options,
@@ -962,6 +1421,8 @@ fn init_app_globals(
     runtime_handle: &Handle,
     process_tx: &mpsc::UnboundedSender<ProcessEvent>,
     options: AppLaunchOptions,
+    config_dir_override: Option<PathBuf>,
+    session_writer: SessionWriteHandle,
 ) {
     cx.set_global(KovaTheme::islands_dark());
     kova_ui::editor::actions::bind_default_keys(cx);
@@ -973,6 +1434,8 @@ fn init_app_globals(
         registry: WindowRegistry::new(),
         recent_projects: Vec::new(),
         exit_after_first_frame: options.exit_after_first_frame,
+        config_dir_override,
+        session_writer,
         update_controller: updater::UpdateController::new(),
     });
 
@@ -983,6 +1446,8 @@ fn init_app_globals(
         }
     })
     .detach();
+
+    register_app_quit_session_flush(cx);
 
     menus::install(cx);
 }
@@ -997,6 +1462,7 @@ fn launch_initial_app(
     options: AppLaunchOptions,
     request: LaunchRequest,
     runtime_handle: Handle,
+    session_writer: SessionWriteHandle,
     process_tx: mpsc::UnboundedSender<ProcessEvent>,
     process_rx: mpsc::UnboundedReceiver<ProcessEvent>,
     events_tx: mpsc::UnboundedSender<AppEvent>,
@@ -1008,7 +1474,14 @@ fn launch_initial_app(
     open_failed_for_app: &Arc<AtomicBool>,
     project_root: Option<PathBuf>,
 ) {
-    init_app_globals(cx, &runtime_handle, &process_tx, options);
+    init_app_globals(
+        cx,
+        &runtime_handle,
+        &process_tx,
+        options,
+        request.config_dir_override.clone(),
+        session_writer,
+    );
 
     let runtime_for_shell = runtime_handle.clone();
     let events_for_shell = events_tx.clone();
@@ -1021,9 +1494,9 @@ fn launch_initial_app(
     });
     let initial_project_root = project_root.clone();
 
-    let open_result = cx.open_window(default_window_options(cx), move |_, cx| {
+    let open_result = cx.open_window(default_window_options(cx), move |window, cx| {
         cx.activate(true);
-        cx.new(move |cx| {
+        let view = cx.new(move |cx| {
             let mut shell = WorkspaceShell::with_probe(
                 process_start,
                 options.exit_after_first_frame,
@@ -1049,7 +1522,9 @@ fn launch_initial_app(
                 Some(root) => shell.with_project_root(root),
                 None => shell,
             }
-        })
+        });
+        attach_session_close_hook(window, view.clone(), cx);
+        view
     });
 
     match open_result {
@@ -1070,6 +1545,7 @@ fn launch_initial_app(
                     first_frame_rx,
                     runtime_handle,
                     request,
+                    options.exit_after_first_frame,
                     process_tx,
                     process_rx,
                     events_tx,
@@ -1079,21 +1555,67 @@ fn launch_initial_app(
             })
             .detach();
         }
-        Err(err) => {
-            open_failed_for_app.store(true, Ordering::Release);
-            write_stderr(&format!("failed to open Kova window: {err}"));
-            #[cfg(target_os = "macos")]
-            {
-                #[allow(
-                    clippy::exit,
-                    reason = "NSApplication::terminate on macOS exits with 0 and never returns to run_with_options"
-                )]
-                std::process::exit(1);
-            }
-            #[cfg(not(target_os = "macos"))]
-            cx.quit();
-        }
+        Err(err) => report_open_window_failure(open_failed_for_app, &err, cx),
     }
+}
+
+fn report_open_window_failure(
+    open_failed_for_app: &AtomicBool,
+    err: &dyn std::fmt::Display,
+    _cx: &mut App,
+) {
+    open_failed_for_app.store(true, Ordering::Release);
+    write_stderr(&format!("failed to open Kova window: {err}"));
+    #[cfg(target_os = "macos")]
+    {
+        #[allow(
+            clippy::exit,
+            reason = "NSApplication::terminate on macOS exits with 0 and never returns to run_with_options"
+        )]
+        std::process::exit(1);
+    }
+    #[cfg(not(target_os = "macos"))]
+    _cx.quit();
+}
+
+fn register_app_quit_session_flush(cx: &mut App) {
+    cx.on_app_quit(|cx| {
+        let sessions: Vec<kova_core::WorkspaceSession> = {
+            let host = cx.global::<AppHostState>();
+            host.registry
+                .slots()
+                .iter()
+                .filter_map(|slot| {
+                    slot.window
+                        .read_with(cx, |shell, cx| {
+                            shell
+                                .can_persist_session()
+                                .then(|| shell.snapshot_session(cx))
+                                .flatten()
+                        })
+                        .ok()
+                        .flatten()
+                })
+                .collect()
+        };
+        let (runtime, writer, skip_flush) = {
+            let host = cx.global::<AppHostState>();
+            (
+                host.runtime.clone(),
+                host.session_writer.clone(),
+                host.exit_after_first_frame,
+            )
+        };
+        for session in sessions {
+            writer.enqueue(session);
+        }
+        async move {
+            if !skip_flush {
+                drop(writer.flush_async(&runtime).await);
+            }
+        }
+    })
+    .detach();
 }
 
 fn install_shell_sinks(
@@ -1215,20 +1737,33 @@ pub(crate) fn write_stderr(line: &str) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "test harness: failures must abort the test with context"
+    )]
+
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::process::ExitCode;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
-    use kova_config::{SettingUpdate, SettingsDocument};
+    use kova_config::{KovaPaths, SettingUpdate, SettingsDocument};
+    use kova_core::{
+        OpenTabState, RecentProjectsStore, SessionLayoutState, WorkspaceSession,
+        load_workspace_session_or_default,
+    };
     use kova_ui::StartupMetrics;
     use kova_ui::settings::SettingsWriteRequest;
     use tempfile::TempDir;
     use tokio::sync::mpsc;
 
     use super::{
-        AppEvent, AppLaunchOptions, CRATE_NAME, LaunchRequest, WindowRegistry, build_io_runtime,
-        finalize_launch, find_matching_window_id, settings_write_sink,
+        AppEvent, AppLaunchOptions, CRATE_NAME, LaunchRequest, SessionWriteHandle, WindowRegistry,
+        build_io_runtime, finalize_launch, find_matching_window_id, load_session_for_project,
+        persist_workspace_session, resolve_startup_project, settings_write_sink,
+        should_auto_open_startup_project,
     };
     use crate::cli::FileTarget;
 
@@ -1466,5 +2001,203 @@ mod tests {
             finalize_launch(probe_assert, false, Some(&over_budget), &printed),
             ExitCode::FAILURE
         );
+    }
+
+    fn isolated_paths(temp: &TempDir) -> KovaPaths {
+        KovaPaths::from_roots(
+            temp.path().join("config"),
+            temp.path().join("data"),
+            temp.path().join("cache"),
+        )
+        .expect("isolated temp paths are absolute")
+    }
+
+    #[test]
+    fn resolve_startup_project_handles_empty_valid_missing_head_and_total_fallback() {
+        let temp = TempDir::new().expect("tempdir");
+        let paths = isolated_paths(&temp);
+
+        // 1. Empty recent history -> None, no warning.
+        let empty = resolve_startup_project(&paths);
+        assert_eq!(empty.target_root, None);
+        assert_eq!(empty.missing_notice, None);
+        assert_eq!(empty.recent, Vec::new());
+
+        // 2. Valid most-recent entry -> opens recent[0] without warning.
+        let billing = temp.path().join("billing");
+        let orders = temp.path().join("orders");
+        std::fs::create_dir_all(&billing).expect("billing");
+        std::fs::create_dir_all(&orders).expect("orders");
+        let billing = billing.canonicalize().expect("canonical billing");
+        let orders = orders.canonicalize().expect("canonical orders");
+
+        let mut store = RecentProjectsStore::load(paths.clone());
+        store.record(&billing).expect("record billing");
+        store.record(&orders).expect("record orders");
+
+        let valid = resolve_startup_project(&paths);
+        assert_eq!(valid.target_root, Some(orders.clone()));
+        assert_eq!(valid.missing_notice, None);
+        assert_eq!(valid.recent.len(), 2);
+
+        // 3. Deleted recent[0] -> removes vanished entry, warns, and falls back to recent[1].
+        std::fs::remove_dir_all(&orders).expect("remove orders");
+        let fallback = resolve_startup_project(&paths);
+        assert_eq!(fallback.target_root, Some(billing.clone()));
+        assert!(fallback.missing_notice.is_some());
+        assert_eq!(fallback.recent.len(), 1);
+        assert_eq!(fallback.recent[0].root, billing);
+
+        let reloaded = RecentProjectsStore::load(paths.clone());
+        assert_eq!(reloaded.entries().len(), 1);
+        assert_eq!(reloaded.entries()[0].root, billing);
+
+        // 4. Deleted remaining entry -> removes it, warns, and stays unloaded (None).
+        std::fs::remove_dir_all(&billing).expect("remove billing");
+        let all_gone = resolve_startup_project(&paths);
+        assert_eq!(all_gone.target_root, None);
+        assert!(all_gone.missing_notice.is_some());
+        assert_eq!(all_gone.recent, Vec::new());
+        assert_eq!(RecentProjectsStore::load(paths).entries(), Vec::new());
+    }
+
+    #[test]
+    fn cli_arguments_and_probe_suppress_startup_auto_open() {
+        let dir = env!("CARGO_MANIFEST_DIR");
+        let file = FileTarget {
+            path: "/tmp/Example.java".into(),
+            line: Some(12),
+            column: Some(4),
+        };
+        let dir_target = FileTarget {
+            path: dir.into(),
+            line: None,
+            column: None,
+        };
+
+        assert!(should_auto_open_startup_project(
+            &LaunchRequest::default(),
+            false
+        ));
+        assert!(!should_auto_open_startup_project(
+            &LaunchRequest::default(),
+            true
+        ));
+        assert!(!should_auto_open_startup_project(
+            &LaunchRequest::from_cli(Some(file), None),
+            false
+        ));
+        assert!(!should_auto_open_startup_project(
+            &LaunchRequest::from_cli(Some(dir_target), None),
+            false
+        ));
+    }
+
+    #[test]
+    fn session_save_and_load_roundtrips_and_degrades_gracefully() {
+        let runtime = build_io_runtime().expect("runtime");
+        let omarchy = TempDir::new().expect("omarchy");
+        let project = TempDir::new().expect("project");
+        let paths = isolated_paths(&omarchy);
+
+        std::fs::create_dir_all(project.path().join("src")).expect("src dir");
+        std::fs::write(
+            project.path().join("src/Main.java"),
+            "class Main {\n    int x = 1;\n}\n",
+        )
+        .expect("Main.java");
+        std::fs::write(
+            project.path().join("src/Helper.java"),
+            "class Helper {\n    int y = 2;\n}\n",
+        )
+        .expect("Helper.java");
+
+        let mut session = WorkspaceSession::empty(project.path().to_path_buf(), String::new());
+        session.open_tabs = vec![
+            OpenTabState {
+                rel_path: PathBuf::from("src/Main.java"),
+                cursor_line: 1,
+                cursor_column: 8,
+                scroll_top_line: 0,
+                pinned: false,
+            },
+            OpenTabState {
+                rel_path: PathBuf::from("src/Helper.java"),
+                cursor_line: 0,
+                cursor_column: 6,
+                scroll_top_line: 0,
+                pinned: false,
+            },
+        ];
+        session.active_tab_index = Some(1);
+        session.expanded_dirs = BTreeSet::from([PathBuf::from("src")]);
+        session.recent_files = vec![
+            PathBuf::from("src/Helper.java"),
+            PathBuf::from("src/Main.java"),
+        ];
+        session.layout = SessionLayoutState {
+            focus_mode: false,
+            left_sidebar_visible: true,
+            active_left_tool: Some("commit".to_owned()),
+            bottom_panel_visible: true,
+            active_bottom_tool: Some("terminal".to_owned()),
+        };
+
+        let saved_path = persist_workspace_session(&paths, session).expect("persist");
+        assert!(saved_path.is_file());
+
+        let meta =
+            kova_core::ProjectMetadata::inspect(project.path(), &paths).expect("inspect metadata");
+        let (reloaded, warn) = load_workspace_session_or_default(&paths, &meta);
+        assert_eq!(warn, None);
+        assert_eq!(reloaded.open_tabs.len(), 2);
+        assert_eq!(reloaded.active_tab_index, Some(1));
+        assert_eq!(reloaded.layout.active_left_tool.as_deref(), Some("commit"));
+
+        let payload = runtime
+            .block_on(load_session_for_project(paths.clone(), meta.root.clone()))
+            .expect("load session");
+        assert_eq!(payload.warning, None);
+        assert!(payload.apply_expanded_dirs);
+        assert_eq!(payload.loaded_tabs.len(), 2);
+        assert_eq!(
+            payload.loaded_tabs[0].tab.rel_path,
+            PathBuf::from("src/Main.java")
+        );
+        assert!(payload.loaded_tabs[0].buffer.is_some());
+        assert!(payload.loaded_tabs[1].buffer.is_some());
+
+        // Delete one tab file on disk -> degrades cleanly to the remaining tab.
+        std::fs::remove_file(project.path().join("src/Helper.java")).expect("delete Helper.java");
+        let partial = runtime
+            .block_on(load_session_for_project(paths.clone(), meta.root.clone()))
+            .expect("load partial session");
+        assert_eq!(partial.warning, None);
+        assert_eq!(partial.loaded_tabs.len(), 1);
+        assert_eq!(
+            partial.loaded_tabs[0].tab.rel_path,
+            PathBuf::from("src/Main.java")
+        );
+
+        // Corrupt session.json -> degrades cleanly with warning and empty tabs.
+        std::fs::write(&saved_path, "{ broken json").expect("corrupt session");
+        let fallback = runtime
+            .block_on(load_session_for_project(paths, meta.root))
+            .expect("load corrupted fallback");
+        assert!(fallback.warning.is_some());
+        assert!(!fallback.apply_expanded_dirs);
+        assert_eq!(fallback.loaded_tabs.len(), 0);
+    }
+
+    #[test]
+    fn session_write_handle_flushes_cleanly() {
+        let runtime = build_io_runtime().expect("runtime");
+        let writer = SessionWriteHandle::start(runtime.handle(), None);
+        let ack = writer.flush_async(runtime.handle());
+        runtime
+            .block_on(async move { tokio::time::timeout(Duration::from_secs(2), ack).await })
+            .expect("flush async completes")
+            .expect("ack received");
+        writer.flush_blocking(runtime.handle());
     }
 }

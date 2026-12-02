@@ -4,6 +4,7 @@
 //! plus a cached index of the currently visible rows, so GPUI only materializes the rows
 //! inside the viewport (`O(viewport)`) and filtering never touches the filesystem.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -609,6 +610,53 @@ impl ProjectTreeModel {
         self.visible
             .iter()
             .position(|&idx| self.nodes.get(idx).is_some_and(|n| n.node_id == node_id))
+    }
+
+    /// Returns the project-relative paths of all currently expanded non-root directories.
+    #[must_use]
+    pub fn expanded_dir_paths(&self) -> BTreeSet<PathBuf> {
+        self.nodes
+            .iter()
+            .filter(|node| {
+                !node.is_root
+                    && !node.path.as_os_str().is_empty()
+                    && matches!(node.kind, ProjectNodeKind::Directory { expanded: true })
+            })
+            .map(|node| node.path.clone())
+            .collect()
+    }
+
+    /// Applies `expanded` directory paths to the tree, collapsing all other non-root directories.
+    pub fn apply_expanded_dirs(&mut self, expanded: &BTreeSet<PathBuf>) {
+        let selected_path = self.selected_node().map(|n| n.path.clone());
+        for node in &mut self.nodes {
+            if node.is_root {
+                continue;
+            }
+            if let ProjectNodeKind::Directory {
+                expanded: is_expanded,
+            } = &mut node.kind
+            {
+                *is_expanded = expanded.contains(&node.path);
+            }
+        }
+        self.rebuild_visible();
+        if let Some(path) = selected_path {
+            let mut cursor = Some(path.as_path());
+            while let Some(candidate) = cursor {
+                if let Some(row) = (0..self.visible.len()).find(|row| {
+                    self.visible_row(*row)
+                        .is_some_and(|n| n.path.as_path() == candidate)
+                }) {
+                    self.selected_index = row;
+                    return;
+                }
+                if candidate.as_os_str().is_empty() {
+                    break;
+                }
+                cursor = candidate.parent();
+            }
+        }
     }
 
     /// Expands every directory in the tree while preserving selection when visible.
@@ -1428,5 +1476,39 @@ mod tests {
         assert!(tree.is_test_directory(Path::new("src/test/groovy/com/kova")));
         assert!(!tree.is_test_directory(Path::new("src/main")));
         assert!(!tree.is_test_directory(Path::new("src/main/java")));
+    }
+
+    #[test]
+    fn expanded_dir_paths_and_apply_expanded_dirs_roundtrip() {
+        let mut tree = ProjectTreeModel::from_nodes(vec![
+            root_node("shop", "~/shop"),
+            dir(1, "src", 1, true),
+            dir(2, "src/main", 2, false),
+            file(3, "src/main/App.java", 3),
+            dir(4, "docs", 1, false),
+            file(5, "docs/README.md", 2),
+        ]);
+
+        let initial = tree.expanded_dir_paths();
+        assert_eq!(initial, BTreeSet::from([PathBuf::from("src")]));
+
+        let target = BTreeSet::from([PathBuf::from("docs")]);
+        tree.apply_expanded_dirs(&target);
+
+        assert_eq!(tree.expanded_dir_paths(), target);
+        let visible_paths: Vec<_> = tree
+            .visible_rows()
+            .into_iter()
+            .map(|n| n.path.clone())
+            .collect();
+        assert_eq!(
+            visible_paths,
+            vec![
+                PathBuf::from(""),
+                PathBuf::from("src"),
+                PathBuf::from("docs"),
+                PathBuf::from("docs/README.md"),
+            ]
+        );
     }
 }
