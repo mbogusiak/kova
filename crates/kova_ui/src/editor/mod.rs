@@ -240,6 +240,7 @@ pub struct EditorView {
     focus_handle: FocusHandle,
     syntax: Option<Arc<EditorSyntax>>,
     syntax_revision: u64,
+    sql_entry_points: Vec<EntryPoint>,
     fold_map: FoldMap,
     fold_pills: Vec<(Bounds<Pixels>, usize)>,
     debug_gutter: DebugGutter,
@@ -292,6 +293,7 @@ impl EditorView {
             focus_handle: cx.focus_handle(),
             syntax: None,
             syntax_revision: 0,
+            sql_entry_points: Vec::new(),
             fold_map: FoldMap::new(),
             fold_pills: Vec::new(),
             debug_gutter: DebugGutter::default(),
@@ -308,8 +310,11 @@ impl EditorView {
     }
 
     /// Sets the source language hint used for `Cmd+Hover` / `Cmd+Click` identifier checks.
-    pub const fn set_language_hint(&mut self, language: SourceLanguageKind) {
-        self.language_hint = language;
+    pub fn set_language_hint(&mut self, language: SourceLanguageKind) {
+        if self.language_hint != language {
+            self.language_hint = language;
+            self.refresh_sql_entry_points();
+        }
     }
 
     /// Returns the source language hint of this editor view.
@@ -387,8 +392,10 @@ impl EditorView {
         let next = if !self.hover_link.modifier_held
             || self.scrollbar_drag.is_some()
             || self.is_selecting()
-            || self.language_hint == SourceLanguageKind::Unknown
-        {
+            || matches!(
+                self.language_hint,
+                SourceLanguageKind::Unknown | SourceLanguageKind::Sql
+            ) {
             None
         } else if let Some(pos) = self.hover_link.last_position {
             let local_x = f32::from(pos.x) - f32::from(self.last_canvas_bounds.origin.x);
@@ -542,6 +549,9 @@ impl EditorView {
             self.ensure_primary_cursor_visible();
             if self.find_bar.is_open() {
                 self.find_bar.recompute(&snap, self.state.primary_head());
+            }
+            if self.language_hint == SourceLanguageKind::Sql {
+                self.refresh_sql_entry_points();
             }
             self.schedule_git_diff(cx);
             cx.notify();
@@ -705,7 +715,42 @@ impl EditorView {
         }
         self.syntax = syntax;
         self.syntax_revision = self.syntax_revision.wrapping_add(1);
+        if self.language_hint == SourceLanguageKind::Sql {
+            self.refresh_sql_entry_points();
+        }
         cx.notify();
+    }
+
+    /// Replaces the SQL gutter `▶` entry points (`KOVA-068`) without touching `syntax`.
+    pub fn set_sql_entry_points(
+        &mut self,
+        entry_points: Vec<EntryPoint>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.sql_entry_points = entry_points;
+        cx.notify();
+    }
+
+    /// Recomputes SQL gutter `▶` entry points from the current buffer when `language_hint == Sql`.
+    pub fn refresh_sql_entry_points(&mut self) {
+        if self.language_hint != SourceLanguageKind::Sql {
+            self.sql_entry_points.clear();
+            return;
+        }
+        let snapshot = self.state.snapshot();
+        let text = snapshot.text();
+        self.sql_entry_points = crate::database::console::sql_entry_points(&text);
+    }
+
+    /// Returns the gutter `▶` entry point anchored at `row`, checking both syntax and SQL statements.
+    pub(crate) fn entry_point_at(&self, row: usize) -> Option<&EntryPoint> {
+        self.syntax
+            .as_ref()
+            .and_then(|s| s.entry_point_at(row))
+            .or_else(|| {
+                let idx = self.sql_entry_points.partition_point(|e| e.line < row);
+                self.sql_entry_points.get(idx).filter(|e| e.line == row)
+            })
     }
 
     pub(crate) fn set_fold_pills(&mut self, pills: Vec<(Bounds<Pixels>, usize)>) {
@@ -1744,6 +1789,27 @@ impl EditorView {
         (row, byte, in_gutter)
     }
 
+    /// Inserts `text` at all active selections/carets and emits `EditorEvent::Edited`.
+    pub fn insert_text_at_caret(
+        &mut self,
+        text: &str,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.run_edit(window, cx, |state, _| state.insert_text(text));
+    }
+
+    /// Replaces the byte range `range` with `text` and emits `EditorEvent::Edited`.
+    pub fn replace_byte_range(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.run_edit(window, cx, |state, _| state.replace_byte_span(range, text));
+    }
+
     /// Finishes an input dispatch: auto-scroll (if the caret moved), latency sample, repaint.
     fn finish_input(
         &mut self,
@@ -1769,6 +1835,9 @@ impl EditorView {
             if self.find_bar.is_open() {
                 let snap = self.state.snapshot();
                 self.find_bar.recompute(&snap, self.state.primary_head());
+            }
+            if self.language_hint == SourceLanguageKind::Sql {
+                self.refresh_sql_entry_points();
             }
             self.schedule_git_diff(cx);
             cx.emit(EditorEvent::Edited);
@@ -2117,11 +2186,7 @@ impl EditorView {
         }
         match ViewportMetrics::gutter_slot_at(local_x, self.last_gutter_width_px) {
             GutterSlot::Run => {
-                let entry = self
-                    .syntax
-                    .as_ref()
-                    .and_then(|s| s.entry_point_at(row))
-                    .cloned();
+                let entry = self.entry_point_at(row).cloned();
                 entry.is_some_and(|entry| {
                     cx.emit(EditorEvent::RunEntryPoint(Box::new(entry)));
                     true
@@ -2345,6 +2410,9 @@ impl Render for EditorView {
             self.last_emitted_version = snap.version();
             if self.find_bar.is_open() {
                 self.find_bar.recompute(&snap, self.state.primary_head());
+            }
+            if self.language_hint == SourceLanguageKind::Sql {
+                self.refresh_sql_entry_points();
             }
             self.schedule_git_diff(cx);
         }

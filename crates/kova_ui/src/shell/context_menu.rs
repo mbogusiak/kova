@@ -431,6 +431,18 @@ fn append_editor_run_debug_items(
                 });
                 items.push(ContextMenuItem::Separator);
             }
+            EntryPointKind::SqlStatement => {
+                let summary = truncate_menu_label(&method.label, CONTEXT_MENU_MAX_NAME_CHARS);
+                items.push(ContextMenuItem::Action {
+                    id: "run-sql",
+                    icon: ContextMenuIcon::Run,
+                    label: format!("Execute '{summary}'"),
+                    shortcut: None,
+                    enabled: true,
+                    action: ContextMenuAction::RunEntryPoint(method.clone()),
+                });
+                items.push(ContextMenuItem::Separator);
+            }
             EntryPointKind::JvmTestClass => {}
         },
         (None, Some(cls)) => {

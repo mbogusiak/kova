@@ -120,6 +120,7 @@ fn double_shift_state_machine_triggers_across_contexts_and_platforms() {
                 leaf,
                 vim_enabled,
                 editor_read_only: false,
+                sql_console_active: false,
             };
             let t0 = Instant::now();
 
@@ -148,6 +149,7 @@ fn double_shift_never_triggers_for_shift_plus_letter_or_shortcut() {
         leaf: FocusContext::EditorText,
         vim_enabled: false,
         editor_read_only: false,
+        sql_console_active: false,
     };
 
     // Shift↓ -> KeyDown('A') -> Shift↑ -> Shift↓ -> Shift↑ must NOT trigger (only 1 clean tap).
@@ -435,6 +437,7 @@ fn typing_uppercase_sequences_with_shift_never_triggers_double_shift_and_filters
         leaf: FocusContext::SearchEverywhere,
         vim_enabled: false,
         editor_read_only: false,
+        sql_console_active: false,
     };
 
     let entries = case_search_entries();

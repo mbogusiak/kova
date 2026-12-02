@@ -197,6 +197,7 @@ impl RunEntryPointRequested {
             EntryPointKind::JvmTestMethod => format!("JUnit test: {}", self.symbol_name),
             EntryPointKind::JvmTestClass => format!("JUnit test class: {}", self.symbol_name),
             EntryPointKind::HttpRequest => format!("HTTP request: {}", self.label),
+            EntryPointKind::SqlStatement => format!("SQL statement: {}", self.label),
         };
         let location = self
             .file_path

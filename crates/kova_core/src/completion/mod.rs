@@ -429,6 +429,9 @@ pub fn should_auto_trigger_completion(
             false
         }
         ':' => {
+            if lang == SourceLanguageKind::Sql {
+                return false;
+            }
             if rel < 2 || !line[..rel].ends_with("::") || line[..rel].ends_with(":::") {
                 return false;
             }
@@ -546,6 +549,15 @@ fn is_inside_comment_or_string_or_block(
     abs_byte: usize,
     lang: SourceLanguageKind,
 ) -> bool {
+    if lang == SourceLanguageKind::Sql {
+        let slice_end = snapshot
+            .clamp_byte_to_char_boundary(abs_byte.saturating_add(1).min(snapshot.len_bytes()));
+        let prefix = snapshot
+            .slice_bytes(0..slice_end)
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        return crate::sql_console::is_inside_sql_comment_or_string(&prefix, abs_byte);
+    }
     if is_inside_comment_or_string(line, rel, lang) {
         return true;
     }
@@ -1200,5 +1212,63 @@ class Demo {
         let ranked = filter_and_rank_proposals(&items, "");
         let labels: Vec<&str> = ranked.iter().map(|r| r.proposal.label.as_str()).collect();
         assert_eq!(labels, vec!["alpha", "run", "wait", "oldMethod"]);
+    }
+
+    #[test]
+    fn sql_auto_trigger_handles_dot_identifiers_and_skips_comments_and_strings() {
+        let src = "SELECT u. FROM users u";
+        let snap = Buffer::from_text(src).snapshot();
+        let dot_cursor = src.find("u.").unwrap() + 2;
+        assert!(should_auto_trigger_completion(
+            &snap,
+            SourceLanguageKind::Sql,
+            dot_cursor,
+            '.'
+        ));
+
+        let ident_src = "se";
+        let ident_snap = Buffer::from_text(ident_src).snapshot();
+        assert!(should_auto_trigger_identifier_completion(
+            &ident_snap,
+            SourceLanguageKind::Sql,
+            ident_src.len()
+        ));
+
+        let str_src = "SELECT 'u.se";
+        let str_snap = Buffer::from_text(str_src).snapshot();
+        assert!(!should_auto_trigger_completion(
+            &str_snap,
+            SourceLanguageKind::Sql,
+            str_src.find("u.").unwrap() + 2,
+            '.'
+        ));
+        assert!(!should_auto_trigger_identifier_completion(
+            &str_snap,
+            SourceLanguageKind::Sql,
+            str_src.len()
+        ));
+
+        let cmt_src = "-- SELECT u.se";
+        let cmt_snap = Buffer::from_text(cmt_src).snapshot();
+        assert!(!should_auto_trigger_completion(
+            &cmt_snap,
+            SourceLanguageKind::Sql,
+            cmt_src.find("u.").unwrap() + 2,
+            '.'
+        ));
+        assert!(!should_auto_trigger_identifier_completion(
+            &cmt_snap,
+            SourceLanguageKind::Sql,
+            cmt_src.len()
+        ));
+
+        let num_src = "SELECT 3.";
+        let num_snap = Buffer::from_text(num_src).snapshot();
+        assert!(!should_auto_trigger_completion(
+            &num_snap,
+            SourceLanguageKind::Sql,
+            num_src.len(),
+            '.'
+        ));
     }
 }

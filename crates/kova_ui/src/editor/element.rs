@@ -66,9 +66,7 @@ impl GutterMarker {
         } else {
             syntax.is_some_and(|s| s.has_fold_at(row)).then_some(false)
         };
-        let run = syntax
-            .and_then(|s| s.entry_point_at(row))
-            .map(|e| e.icon_role);
+        let run = editor.entry_point_at(row).map(|e| e.icon_role);
         (fold.is_some() || run.is_some()).then_some(Self {
             visual_row,
             fold,

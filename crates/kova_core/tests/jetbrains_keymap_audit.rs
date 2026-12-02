@@ -216,6 +216,9 @@ const EXPECTED_REQUIRED_IDS: &[&str] = &[
     ids::WINDOW_RESIZE_RIGHT,
     ids::WINDOW_RESIZE_UP,
     ids::WINDOW_RESIZE_DOWN,
+    ids::DATABASE_EXECUTE_QUERY,
+    ids::DATABASE_CANCEL_QUERY,
+    ids::DATABASE_SHOW_HISTORY,
 ];
 
 #[test]
@@ -269,11 +272,19 @@ fn exhaustive_focus_context_matrix_is_unambiguous_on_both_platforms() {
                 .push(rule);
         }
 
+        let sql_state = ContextState::new().with_flag("sql_console_active", true);
+
         // Every rule in the preset must resolve cleanly to its exact target in its own root context.
         for rule in &layer.rules {
             let leaf = rule.root_context.unwrap_or(FocusContext::Global);
             let stack = FocusStack::from_leaf(leaf);
-            let dispatch = resolver.resolve_steps(rule.chord.steps(), &stack, &state);
+            let rule_state = match &rule.target {
+                BindingTarget::Action(id) if id.as_str() == ids::DATABASE_EXECUTE_QUERY => {
+                    &sql_state
+                }
+                _ => &state,
+            };
+            let dispatch = resolver.resolve_steps(rule.chord.steps(), &stack, rule_state);
             match &rule.target {
                 BindingTarget::Action(expected_id) => {
                     assert_eq!(
@@ -1256,5 +1267,52 @@ fn git_commit_is_bound_to_primary_k_on_both_platforms() {
         jetbrains_keymap_layer_ref(Platform::MacOs)
             .chord_for_action("no.such.action")
             .is_none()
+    );
+}
+
+#[test]
+fn database_execute_query_requires_sql_console_active() {
+    let mac = build_effective_keymap(Platform::MacOs, None).expect("macos");
+    let linux = build_effective_keymap(Platform::Linux, None).expect("linux");
+    let sql_state = ContextState::new().with_flag("sql_console_active", true);
+    let plain_state = ContextState::new();
+
+    assert_matches_action(
+        &mac,
+        "cmd+enter",
+        FocusContext::EditorText,
+        &sql_state,
+        ids::DATABASE_EXECUTE_QUERY,
+    );
+    assert_eq!(
+        dispatch_chord_str(&mac, "cmd+enter", FocusContext::EditorText, &plain_state),
+        KeyDispatch::NotMatched
+    );
+
+    assert_matches_action(
+        &linux,
+        "ctrl+enter",
+        FocusContext::EditorText,
+        &sql_state,
+        ids::DATABASE_EXECUTE_QUERY,
+    );
+    assert_eq!(
+        dispatch_chord_str(&linux, "ctrl+enter", FocusContext::EditorText, &plain_state),
+        KeyDispatch::NotMatched
+    );
+
+    assert_matches_action(
+        &mac,
+        "cmd+alt+e",
+        FocusContext::Workspace,
+        &plain_state,
+        ids::DATABASE_SHOW_HISTORY,
+    );
+    assert_matches_action(
+        &linux,
+        "ctrl+alt+e",
+        FocusContext::Workspace,
+        &plain_state,
+        ids::DATABASE_SHOW_HISTORY,
     );
 }

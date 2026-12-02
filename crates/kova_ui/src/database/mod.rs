@@ -1,10 +1,11 @@
-//! Native Database Client UI contracts, Explorer, Data Grid, and Exporters (`KOVA-067` & `KOVA-069` / Epic E12).
+//! Native Database Client UI contracts, Explorer, Query Console, Data Grid, and Exporters (`KOVA-067`, `KOVA-068`, `KOVA-069` / Epic E12).
 //!
-//! All domain models in [`explorer`], [`add_source_modal`], [`grid`], and [`export`]
+//! All domain models in [`explorer`], [`add_source_modal`], [`console`], [`grid`], and [`export`]
 //! are headless Rust structures decoupled from I/O drivers via
 //! [`DatabaseCommand`] / [`DatabaseCommandSink`] and [`DatabaseEvent`].
 
 pub mod add_source_modal;
+pub mod console;
 pub mod explorer;
 pub mod export;
 pub mod grid;
@@ -14,7 +15,10 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use kova_tools::db::{CellValue, DatabaseDialect, DbError, QueryResultSet};
+pub use kova_core::sql_console::{QueryConsoleId, SqlDialect, TransactionMode};
+use kova_tools::db::{
+    CellValue, DatabaseDialect, DbError, QueryResultSet, TransactionMode as ToolsTransactionMode,
+};
 
 pub use add_source_modal::{
     AddDataSourceModal, AddSourceField, AddSourceKeyOutcome, AddSourceTab, ModalMode,
@@ -49,10 +53,6 @@ impl DataSourceId {
     }
 }
 
-/// Unique identifier of a SQL query console tab (`KOVA-068`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct QueryConsoleId(pub u64);
-
 /// Supported SQL database engines selectable in the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DbEngine {
@@ -78,6 +78,17 @@ impl DbEngine {
             Self::PostgreSql => "PostgreSQL",
             Self::MySql => "MySQL",
             Self::MariaDb => "MariaDB",
+            Self::Sqlite => "SQLite",
+        }
+    }
+
+    /// Short compact tag for dropdown rows and console headers.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::PostgreSql => "PG",
+            Self::MySql => "MySQL",
+            Self::MariaDb => "Maria",
             Self::Sqlite => "SQLite",
         }
     }
@@ -165,6 +176,17 @@ impl DbEngine {
         }
     }
 
+    /// Converts to the headless SQL console/completion [`SqlDialect`].
+    #[must_use]
+    pub const fn to_sql_dialect(self) -> SqlDialect {
+        match self {
+            Self::PostgreSql => SqlDialect::PostgreSql,
+            Self::MySql => SqlDialect::MySql,
+            Self::MariaDb => SqlDialect::MariaDb,
+            Self::Sqlite => SqlDialect::Sqlite,
+        }
+    }
+
     /// Quotes an optional `schema` and `table` name according to the dialect.
     #[must_use]
     pub fn quote_qualified(self, schema: Option<&str>, table: &str) -> String {
@@ -200,6 +222,35 @@ impl From<DbEngine> for DatabaseDialect {
             DbEngine::MariaDb => Self::MariaDb,
             DbEngine::Sqlite => Self::Sqlite,
         }
+    }
+}
+
+impl From<SqlDialect> for DbEngine {
+    fn from(value: SqlDialect) -> Self {
+        match value {
+            SqlDialect::PostgreSql => Self::PostgreSql,
+            SqlDialect::MySql => Self::MySql,
+            SqlDialect::MariaDb => Self::MariaDb,
+            SqlDialect::Sqlite => Self::Sqlite,
+        }
+    }
+}
+
+/// Converts [`TransactionMode`] (`kova_core`) into [`kova_tools::db::TransactionMode`].
+#[must_use]
+pub const fn to_tools_tx_mode(mode: TransactionMode) -> ToolsTransactionMode {
+    match mode {
+        TransactionMode::Auto => ToolsTransactionMode::Auto,
+        TransactionMode::Manual => ToolsTransactionMode::Manual,
+    }
+}
+
+/// Converts [`kova_tools::db::TransactionMode`] into [`TransactionMode`] (`kova_core`).
+#[must_use]
+pub const fn from_tools_tx_mode(mode: ToolsTransactionMode) -> TransactionMode {
+    match mode {
+        ToolsTransactionMode::Auto => TransactionMode::Auto,
+        ToolsTransactionMode::Manual => TransactionMode::Manual,
     }
 }
 
@@ -1523,6 +1574,44 @@ pub enum DatabaseCommand {
         /// Optional default schema preselected for the console.
         default_schema: Option<String>,
     },
+    /// Execute a SQL query or statement batch from a Query Console (`KOVA-068`).
+    ExecuteSql {
+        /// Owning Query Console identifier.
+        console_id: QueryConsoleId,
+        /// Monotonic execution identifier used to correlate events and cancel requests.
+        execution_id: u64,
+        /// Target data source ID.
+        source_id: DataSourceId,
+        /// Active schema/database name at execution time.
+        schema: Option<String>,
+        /// SQL statement(s) to run.
+        sql: String,
+        /// Active transaction commit policy.
+        transaction_mode: TransactionMode,
+    },
+    /// Switch the transaction mode of a pinned Query Console session (`KOVA-068`).
+    SetTransactionMode {
+        /// Target Query Console identifier.
+        console_id: QueryConsoleId,
+        /// Target data source ID.
+        source_id: DataSourceId,
+        /// New transaction commit policy.
+        mode: TransactionMode,
+    },
+    /// Commit the open manual transaction on a Query Console session (`KOVA-068`).
+    CommitTransaction {
+        /// Target Query Console identifier.
+        console_id: QueryConsoleId,
+        /// Target data source ID.
+        source_id: DataSourceId,
+    },
+    /// Roll back the open manual transaction on a Query Console session (`KOVA-068`).
+    RollbackTransaction {
+        /// Target Query Console identifier.
+        console_id: QueryConsoleId,
+        /// Target data source ID.
+        source_id: DataSourceId,
+    },
     /// Requests a paginated, optionally sorted/filtered page of results for an active query.
     FetchPage {
         /// Query tab identifier.
@@ -1623,6 +1712,22 @@ pub enum DatabaseEvent {
         request_id: u64,
         /// Connection test outcome.
         outcome: Result<ConnectionTestSuccess, ConnectionTestError>,
+    },
+    /// Host request to open a new Query Console tab for `source_id` (`KOVA-068`).
+    OpenQueryConsoleRequested {
+        /// Target data source ID.
+        source_id: DataSourceId,
+        /// Optional initial schema.
+        default_schema: Option<String>,
+    },
+    /// Transaction mode or open-transaction flag changed on a pinned console session (`KOVA-068`).
+    TransactionStateChanged {
+        /// Target Query Console identifier.
+        console_id: QueryConsoleId,
+        /// Active transaction mode.
+        mode: TransactionMode,
+        /// Whether an uncommitted transaction is currently open.
+        in_transaction: bool,
     },
     /// Generated DDL script ready to open in a `.sql` editor tab.
     DdlGenerated {

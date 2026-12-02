@@ -27,6 +27,8 @@ pub enum EntryPointKind {
     JvmTestMethod,
     /// REST request in an `.http` file.
     HttpRequest,
+    /// Executable SQL statement in a Query Console or `.sql` file (`KOVA-068`).
+    SqlStatement,
 }
 
 /// Visual role of the gutter `▶` icon (`kova_theme::GutterTokens::run_icon`).
@@ -99,7 +101,7 @@ impl EntryPoint {
                     _ => self.id.clone(),
                 }
             }
-            EntryPointKind::HttpRequest => self.id.clone(),
+            EntryPointKind::HttpRequest | EntryPointKind::SqlStatement => self.id.clone(),
         }
     }
 }

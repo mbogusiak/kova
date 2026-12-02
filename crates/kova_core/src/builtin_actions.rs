@@ -256,6 +256,15 @@ pub mod ids {
     pub const WINDOW_RESIZE_UP: &str = "window.resize_up";
     /// Move the nearest split divider of the active pane down.
     pub const WINDOW_RESIZE_DOWN: &str = "window.resize_down";
+
+    // --- Database & Query Console (KOVA-068) ---
+
+    /// Execute selected SQL or the statement at caret in the active Query Console.
+    pub const DATABASE_EXECUTE_QUERY: &str = "database.execute_query";
+    /// Cancel the active SQL query execution in the active Query Console.
+    pub const DATABASE_CANCEL_QUERY: &str = "database.cancel_query";
+    /// Open or close the SQL Query History overlay.
+    pub const DATABASE_SHOW_HISTORY: &str = "database.show_history";
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1101,6 +1110,27 @@ const BUILTIN_SPECS: &[BuiltinActionSpec] = &[
         "Resize Split Down",
         ActionCategory::View,
         "Move the active split divider down",
+        WhenScope::Workspace,
+    ),
+    spec(
+        ids::DATABASE_EXECUTE_QUERY,
+        "Execute SQL Query",
+        ActionCategory::RunDebug,
+        "Execute the selected SQL or statement at caret in the active Query Console",
+        WhenScope::EditorText,
+    ),
+    spec(
+        ids::DATABASE_CANCEL_QUERY,
+        "Cancel SQL Query",
+        ActionCategory::RunDebug,
+        "Cancel the running SQL query in the active Query Console",
+        WhenScope::Workspace,
+    ),
+    spec(
+        ids::DATABASE_SHOW_HISTORY,
+        "SQL Query History",
+        ActionCategory::Navigation,
+        "Open or close the SQL Query History overlay",
         WhenScope::Workspace,
     ),
 ];

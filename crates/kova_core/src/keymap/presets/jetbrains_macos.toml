@@ -598,3 +598,18 @@ action = "window.split_right"
 context = "EditorVimNormal"
 key = "ctrl+w s"
 action = "window.split_down"
+
+# ==============================================================================
+# Database & Query Console (KOVA-068)
+# ==============================================================================
+
+[[bindings]]
+context = "EditorText"
+key = "cmd+enter"
+action = "database.execute_query"
+when = "sql_console_active"
+
+[[bindings]]
+context = "Workspace"
+key = "cmd+alt+e"
+action = "database.show_history"

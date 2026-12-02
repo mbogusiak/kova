@@ -12,9 +12,13 @@ use kova_core::completion::{
     CompletionTriggerKind, extract_completion_context, resolve_local_completion,
     should_auto_trigger_completion, should_auto_trigger_identifier_completion,
 };
+use kova_core::navigation::SourceLanguageKind;
+use kova_core::sql_console::{SqlSchemaCatalog, resolve_sql_completion};
 
 use super::WorkspaceShell;
 use crate::controls::ControlPalette;
+use crate::database::DataSourceId;
+use crate::database::console::build_sql_catalog;
 use crate::dock::project_icons::{
     paint_outlined_rounded_rect, paint_rounded_rect, pt, vector_icon,
 };
@@ -155,6 +159,20 @@ impl WorkspaceShell {
             .collect();
         let source_text = snapshot.text();
 
+        // SQL buffers (Query Consoles and `.sql` files) resolve locally against the bound
+        // `DatabaseExplorerModel` catalog before `completion_sink`, so the host JVM/LSP
+        // pipeline does not intercept SQL requests and return empty proposals.
+        if SourceLanguageKind::from_path(&source_path) == SourceLanguageKind::Sql {
+            let outcome = self.resolve_sql_completion_outcome(
+                &source_path,
+                &source_text,
+                cursor_byte,
+                trigger_kind,
+            );
+            self.apply_completion_result(request_id, outcome, cx);
+            return;
+        }
+
         if let Some(sink) = self.completion_sink.clone() {
             sink(CompletionRequest {
                 request_id,
@@ -198,6 +216,57 @@ impl WorkspaceShell {
         self.apply_completion_result(request_id, outcome, cx);
     }
 
+    pub(super) fn resolve_sql_completion_outcome(
+        &self,
+        source_path: &std::path::Path,
+        source_text: &str,
+        cursor_byte: usize,
+        trigger_kind: CompletionTriggerKind,
+    ) -> CompletionOutcome {
+        let catalog = if let Some(console) = self.query_consoles.get(source_path)
+            && let Some(source_id) = console.source_id.as_deref()
+        {
+            build_sql_catalog(
+                &self.db_explorer,
+                &DataSourceId(source_id.to_owned()),
+                console.schema.as_deref(),
+            )
+        } else if let Some(first_src) = self.db_explorer.sources().first() {
+            build_sql_catalog(
+                &self.db_explorer,
+                &first_src.summary.config.id,
+                first_src.summary.config.engine.default_schema(),
+            )
+        } else {
+            SqlSchemaCatalog::default()
+        };
+
+        let Some(result) = resolve_sql_completion(source_text, cursor_byte, &catalog, trigger_kind)
+        else {
+            return CompletionOutcome::Empty { is_final: true };
+        };
+        completion_outcome_from_sql_result(result)
+    }
+}
+
+fn completion_outcome_from_sql_result(
+    result: kova_core::sql_console::SqlCompletionResult,
+) -> CompletionOutcome {
+    if result.proposals.is_empty() {
+        CompletionOutcome::Empty { is_final: true }
+    } else {
+        CompletionOutcome::Ready {
+            anchor_byte: result.anchor_byte,
+            is_method_reference: false,
+            initial_prefix: result.prefix,
+            proposals: result.proposals,
+            is_final: true,
+            is_incomplete: false,
+        }
+    }
+}
+
+impl WorkspaceShell {
     pub(crate) fn close_completion_popup(&mut self, cx: &mut Context<'_, Self>) {
         if self.completion_popup.is_open()
             || self.pending_completion_request_id.is_some()
@@ -694,4 +763,90 @@ fn render_completion_row_content(
         );
 
     (left_el, right_el)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::{
+        ColumnMeta, ConnectionStatus, DataSourceConfig, DataSourceSummary, DatabaseEvent,
+        DatabaseExplorerModel, DbEngine, EnvironmentTag, LoadState, PasswordStorage, SchemaMeta,
+        SchemaObjects, SecretRef, SshTunnelConfig, SslConfig, TableMeta,
+    };
+
+    #[test]
+    fn sql_completion_catalog_bridge_resolves_alias_columns() {
+        let mut explorer = DatabaseExplorerModel::new();
+        let src_id = DataSourceId("pg-local".to_owned());
+        explorer.set_sources(vec![DataSourceSummary {
+            config: DataSourceConfig {
+                id: src_id.clone(),
+                name: "Local PG".to_owned(),
+                engine: DbEngine::PostgreSql,
+                host: Some("127.0.0.1".to_owned()),
+                port: Some(5432),
+                database: Some("app".to_owned()),
+                file_path: None,
+                username: Some("postgres".to_owned()),
+                environment: EnvironmentTag::Dev,
+                read_only: false,
+                ssl: SslConfig::default(),
+                ssh: SshTunnelConfig::default(),
+                password_storage: PasswordStorage::Prompt,
+                secret_ref: SecretRef::Prompt,
+            },
+            status: ConnectionStatus::Connected {
+                server_version: Some("16.4".to_owned()),
+            },
+        }]);
+        explorer.apply_event(DatabaseEvent::SchemasLoaded {
+            source_id: src_id.clone(),
+            schemas: vec![SchemaMeta {
+                name: "public".to_owned(),
+                objects_state: LoadState::Loaded(SchemaObjects {
+                    tables: vec![TableMeta {
+                        schema: "public".to_owned(),
+                        name: "users".to_owned(),
+                        estimated_rows: Some(10),
+                        columns_state: LoadState::Loaded(vec![ColumnMeta {
+                            name: "email".to_owned(),
+                            data_type: "text".to_owned(),
+                            nullable: false,
+                            default_expr: None,
+                            is_primary_key: false,
+                            foreign_key: None,
+                            ordinal_position: 1,
+                        }]),
+                    }],
+                    views: Vec::new(),
+                    indexes: Vec::new(),
+                    sequences: Vec::new(),
+                    functions: Vec::new(),
+                }),
+            }],
+        });
+
+        let catalog = build_sql_catalog(&explorer, &src_id, Some("public"));
+        let sql = "SELECT u.em FROM public.users u";
+        let cursor = "SELECT u.em".len();
+        let outcome = resolve_sql_completion(sql, cursor, &catalog, CompletionTriggerKind::Invoked)
+            .map_or(
+                CompletionOutcome::Empty { is_final: true },
+                completion_outcome_from_sql_result,
+            );
+
+        match outcome {
+            CompletionOutcome::Ready {
+                initial_prefix,
+                proposals,
+                ..
+            } => {
+                assert_eq!(initial_prefix, "em");
+                assert!(proposals.iter().any(|p| p.label == "email"));
+            }
+            other @ CompletionOutcome::Empty { .. } => {
+                panic!("expected Ready SQL completion outcome, got {other:?}")
+            }
+        }
+    }
 }

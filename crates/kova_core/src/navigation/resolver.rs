@@ -171,15 +171,20 @@ pub enum SourceLanguageKind {
     Kotlin,
     /// Rust (`.rs`).
     Rust,
+    /// SQL (`.sql`, `.ddl`, `.psql`, `.hql`, or virtual `kova-console://...` buffers).
+    Sql,
     /// Any other or unknown file type.
     #[default]
     Unknown,
 }
 
 impl SourceLanguageKind {
-    /// Detects the language from a file extension.
+    /// Detects the language from a file extension or virtual SQL console URI.
     #[must_use]
     pub fn from_path(path: &Path) -> Self {
+        if path.to_string_lossy().starts_with("kova-console://") {
+            return Self::Sql;
+        }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             return Self::Unknown;
         };
@@ -189,6 +194,12 @@ impl SourceLanguageKind {
             Self::Kotlin
         } else if ext.eq_ignore_ascii_case("rs") {
             Self::Rust
+        } else if ext.eq_ignore_ascii_case("sql")
+            || ext.eq_ignore_ascii_case("ddl")
+            || ext.eq_ignore_ascii_case("psql")
+            || ext.eq_ignore_ascii_case("hql")
+        {
+            Self::Sql
         } else {
             Self::Unknown
         }
@@ -199,7 +210,7 @@ impl SourceLanguageKind {
             Self::Java => JAVA_KEYWORDS.contains(&word),
             Self::Kotlin => KOTLIN_KEYWORDS.contains(&word),
             Self::Rust => RUST_KEYWORDS.contains(&word),
-            Self::Unknown => false,
+            Self::Sql | Self::Unknown => false,
         }
     }
 
@@ -210,6 +221,7 @@ impl SourceLanguageKind {
             // Kotlin projects commonly interop with Java classes.
             Self::Kotlin => matches!(other, Self::Kotlin | Self::Java),
             Self::Rust => other == Self::Rust,
+            Self::Sql => other == Self::Sql,
             Self::Unknown => false,
         }
     }
@@ -375,6 +387,9 @@ pub(crate) fn is_inside_comment_or_string(
     target_rel: usize,
     lang: SourceLanguageKind,
 ) -> bool {
+    if lang == SourceLanguageKind::Sql {
+        return crate::sql_console::is_inside_sql_comment_or_string(line, target_rel);
+    }
     let trimmed = line.trim_start();
     if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
         return true;
@@ -526,7 +541,7 @@ pub fn extract_symbol_query(
                 || trimmed.starts_with("mod ")
                 || trimmed.starts_with("pub mod ")
         }
-        SourceLanguageKind::Unknown => false,
+        SourceLanguageKind::Sql | SourceLanguageKind::Unknown => false,
     };
     let import_path = if is_import_or_use {
         extract_import_path_up_to(&line, local_end, language)
@@ -603,7 +618,7 @@ fn extract_import_path_up_to(
                 .or_else(|| s.strip_prefix("mod "))?
                 .trim_start()
         }
-        SourceLanguageKind::Unknown => return None,
+        SourceLanguageKind::Sql | SourceLanguageKind::Unknown => return None,
     };
     let cleaned = body.trim().trim_end_matches(';').replace(['{', '}'], "");
     let cleaned = cleaned.trim();
@@ -666,7 +681,7 @@ pub(crate) fn parse_package_and_imports(
                     }
                 }
             }
-            SourceLanguageKind::Unknown => {}
+            SourceLanguageKind::Sql | SourceLanguageKind::Unknown => {}
         }
     }
     (package_name, imports)
@@ -1566,7 +1581,7 @@ pub(crate) fn match_local_var_decl_in_line(
             }
             None
         }
-        SourceLanguageKind::Unknown => None,
+        SourceLanguageKind::Sql | SourceLanguageKind::Unknown => None,
     }
 }
 
@@ -1620,7 +1635,7 @@ pub(crate) fn match_param_decl_in_line(
                     }
                 }
             }
-            SourceLanguageKind::Unknown => {}
+            SourceLanguageKind::Sql | SourceLanguageKind::Unknown => {}
         }
     }
     None
@@ -1742,7 +1757,7 @@ pub(crate) fn infer_receiver_type(
                 SourceLanguageKind::Java => infer_java_receiver_type(trimmed, var_name),
                 SourceLanguageKind::Kotlin => infer_kotlin_receiver_type(trimmed, var_name),
                 SourceLanguageKind::Rust => infer_rust_receiver_type(trimmed, var_name),
-                SourceLanguageKind::Unknown => None,
+                SourceLanguageKind::Sql | SourceLanguageKind::Unknown => None,
             };
             if found.is_some() {
                 return found;
@@ -2021,7 +2036,7 @@ fn expected_import_suffixes(query: &SymbolQuery, target_type: Option<&str>) -> V
                 }
             }
         }
-        SourceLanguageKind::Unknown => {}
+        SourceLanguageKind::Sql | SourceLanguageKind::Unknown => {}
     }
     suffixes
 }
@@ -2134,7 +2149,7 @@ fn find_type_decl_in_text(
             "mod ",
             "macro_rules! ",
         ],
-        SourceLanguageKind::Unknown => &[],
+        SourceLanguageKind::Sql | SourceLanguageKind::Unknown => &[],
     };
 
     for (row_idx, line) in text.lines().enumerate() {
@@ -2194,7 +2209,7 @@ fn find_callable_in_text(
             SourceLanguageKind::Rust => find_keyword_decl_in_line(line, "fn ", name),
             SourceLanguageKind::Kotlin => find_keyword_decl_in_line(line, "fun ", name),
             SourceLanguageKind::Java => find_java_method_or_ctor_in_line(line, name),
-            SourceLanguageKind::Unknown => None,
+            SourceLanguageKind::Sql | SourceLanguageKind::Unknown => None,
         };
         if let Some(pos) = col_byte {
             let (line_no, col) = line_col_of_in_line(row_idx, line, pos);
@@ -2311,7 +2326,7 @@ fn find_field_or_const_in_text(
                     })
                     .map(|pos| line.len() - s.len() + pos)
             }
-            SourceLanguageKind::Unknown => None,
+            SourceLanguageKind::Sql | SourceLanguageKind::Unknown => None,
         };
         if let Some(pos) = col_byte {
             let (line_no, col) = line_col_of_in_line(row_idx, line, pos);
@@ -2360,7 +2375,7 @@ fn find_member_in_text(
                             .any(|kw| find_keyword_decl_in_line(line, kw, ty).is_some())
                             || trimmed.starts_with("impl") && trimmed.contains(ty)
                     }
-                    SourceLanguageKind::Unknown => false,
+                    SourceLanguageKind::Sql | SourceLanguageKind::Unknown => false,
                 };
                 if is_type_header {
                     inside_target_block = true;
@@ -2403,7 +2418,7 @@ fn find_callable_in_text_line(
         SourceLanguageKind::Rust => find_keyword_decl_in_line(line, "fn ", name),
         SourceLanguageKind::Kotlin => find_keyword_decl_in_line(line, "fun ", name),
         SourceLanguageKind::Java => find_java_method_or_ctor_in_line(line, name),
-        SourceLanguageKind::Unknown => None,
+        SourceLanguageKind::Sql | SourceLanguageKind::Unknown => None,
     }?;
     let (line_no, col) = line_col_of_in_line(row_idx, line, pos);
     Some(ResolvedLocation {
@@ -2452,7 +2467,7 @@ fn find_field_or_const_in_line(
                 })
                 .map(|p| line.len() - s.len() + p)
         }
-        SourceLanguageKind::Unknown => None,
+        SourceLanguageKind::Sql | SourceLanguageKind::Unknown => None,
     }?;
     let (line_no, col) = line_col_of_in_line(row_idx, line, pos);
     Some(ResolvedLocation {

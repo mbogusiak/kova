@@ -54,6 +54,7 @@ fn dispatch(
             leaf,
             vim_enabled,
             editor_read_only: false,
+            sql_console_active: false,
         },
         Instant::now(),
     )

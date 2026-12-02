@@ -1027,6 +1027,24 @@ impl EditorState {
         changed
     }
 
+    /// Replaces the byte range `range` with `text` and places the caret after `text`.
+    pub fn replace_byte_span(&mut self, range: Range<usize>, text: &str) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let snap = self.buffer.snapshot();
+        let len = snap.len_bytes();
+        let start = snap.clamp_byte_to_char_boundary(range.start.min(len));
+        let end = snap.clamp_byte_to_char_boundary(range.end.min(len));
+        let target = start.min(end)..start.max(end);
+        let edits = [TextEdit::new(target.clone(), text)];
+        let changed = self.record(&edits, EditOrigin::Typing);
+        let after = self.buffer.snapshot();
+        let caret = after.clamp_byte_to_char_boundary(target.start + text.len());
+        self.selections = SelectionSet::caret(caret);
+        changed
+    }
+
     /// Inserts composition text and marks it (`EntityInputHandler::replace_and_mark_text_in_range`).
     ///
     /// `selected_utf16` is relative to the start of `text`; without it the caret goes to the end.

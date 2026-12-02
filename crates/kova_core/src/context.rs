@@ -295,6 +295,8 @@ pub struct ContextState {
     pub search_open: bool,
     /// Whether Omarchy distraction-free focus mode is active.
     pub focus_mode: bool,
+    /// Whether an active SQL Query Console or attached SQL buffer has focus.
+    pub sql_console_active: bool,
     custom_flags: BTreeMap<String, bool>,
     attributes: BTreeMap<String, String>,
 }
@@ -364,6 +366,7 @@ impl ContextState {
             BuiltinFlag::HasDiagnostics => self.has_diagnostics = value,
             BuiltinFlag::SearchOpen => self.search_open = value,
             BuiltinFlag::FocusMode => self.focus_mode = value,
+            BuiltinFlag::SqlConsoleActive => self.sql_console_active = value,
         }
         true
     }
@@ -381,6 +384,7 @@ impl ContextState {
             BuiltinFlag::HasDiagnostics => self.has_diagnostics,
             BuiltinFlag::SearchOpen => self.search_open,
             BuiltinFlag::FocusMode => self.focus_mode,
+            BuiltinFlag::SqlConsoleActive => self.sql_console_active,
         }
     }
 }
@@ -398,6 +402,7 @@ enum BuiltinFlag {
     HasDiagnostics,
     SearchOpen,
     FocusMode,
+    SqlConsoleActive,
 }
 
 impl BuiltinFlag {
@@ -414,6 +419,7 @@ impl BuiltinFlag {
             "has_diagnostics" => Some(Self::HasDiagnostics),
             "search_open" => Some(Self::SearchOpen),
             "focus_mode" => Some(Self::FocusMode),
+            "sql_console_active" => Some(Self::SqlConsoleActive),
             _ => None,
         }
     }
@@ -431,6 +437,7 @@ impl BuiltinFlag {
             Self::HasDiagnostics => "has_diagnostics",
             Self::SearchOpen => "search_open",
             Self::FocusMode => "focus_mode",
+            Self::SqlConsoleActive => "sql_console_active",
         }
     }
 }

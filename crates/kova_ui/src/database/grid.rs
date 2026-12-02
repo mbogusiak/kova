@@ -2178,6 +2178,8 @@ impl DatabaseResultsModel {
             | DatabaseEvent::SchemaObjectsLoaded { .. }
             | DatabaseEvent::TableColumnsLoaded { .. }
             | DatabaseEvent::TestConnectionResult { .. }
+            | DatabaseEvent::OpenQueryConsoleRequested { .. }
+            | DatabaseEvent::TransactionStateChanged { .. }
             | DatabaseEvent::DdlGenerated { .. } => {}
         }
     }
