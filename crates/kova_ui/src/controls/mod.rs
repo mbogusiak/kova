@@ -203,6 +203,8 @@ pub struct TextInput {
     pub focused: bool,
     /// Whether the current text was rejected by validation.
     pub invalid: bool,
+    /// Whether the whole text is selected (`Cmd+A` / `Ctrl+A`).
+    pub selected: bool,
 }
 
 impl TextInput {
@@ -215,6 +217,7 @@ impl TextInput {
             placeholder: String::new(),
             focused: false,
             invalid: false,
+            selected: false,
         }
     }
 
@@ -228,6 +231,7 @@ impl TextInput {
             placeholder: String::new(),
             focused: true,
             invalid: false,
+            selected: state.is_all_selected(),
         }
     }
 
@@ -263,6 +267,16 @@ impl TextInput {
             content = content
                 .text_color(p.text_muted)
                 .child(SharedString::from(self.placeholder));
+        } else if self.selected && self.focused {
+            content = content.text_color(p.text).child(
+                div()
+                    .rounded(px(2.0))
+                    .bg(p.primary.subtle_bg)
+                    .child(SharedString::from(format!(
+                        "{}{}",
+                        self.before_caret, self.after_caret
+                    ))),
+            );
         } else {
             content = content
                 .text_color(p.text)
@@ -525,6 +539,8 @@ pub struct TextInputState {
     text: String,
     /// Caret position in characters.
     cursor_col: usize,
+    /// Whole text selected (`Cmd+A`); the next edit replaces it.
+    all_selected: bool,
 }
 
 impl TextInputState {
@@ -533,7 +549,11 @@ impl TextInputState {
     pub fn new(text: impl Into<String>) -> Self {
         let text = text.into();
         let cursor_col = text.chars().count();
-        Self { text, cursor_col }
+        Self {
+            text,
+            cursor_col,
+            all_selected: false,
+        }
     }
 
     /// Current text.
@@ -561,11 +581,60 @@ impl TextInputState {
             .map_or(self.text.len(), |(i, _)| i)
     }
 
-    /// Inserts typed text (control characters are dropped).
+    /// Whether the whole text is selected.
+    #[must_use]
+    pub const fn is_all_selected(&self) -> bool {
+        self.all_selected
+    }
+
+    /// Selects the whole text (`Cmd+A` / `Ctrl+A`); no-op on an empty field.
+    pub fn select_all(&mut self) -> TextInputEvent {
+        if self.text.is_empty() {
+            return TextInputEvent::Ignored;
+        }
+        self.all_selected = true;
+        self.cursor_col = self.text.chars().count();
+        TextInputEvent::Edited
+    }
+
+    /// Text a copy takes: the whole single-line text (the only selection is select-all).
+    #[must_use]
+    pub fn copy_text(&self) -> &str {
+        &self.text
+    }
+
+    /// Removes and returns the text a cut takes (the whole single-line text).
+    pub fn cut(&mut self) -> Option<String> {
+        if self.text.is_empty() {
+            return None;
+        }
+        let text = std::mem::take(&mut self.text);
+        self.cursor_col = 0;
+        self.all_selected = false;
+        Some(text)
+    }
+
+    /// Pastes clipboard text at the caret (replacing a selection). The field is single-line, so
+    /// surrounding whitespace is trimmed and line breaks / tabs inside become spaces.
+    pub fn paste(&mut self, text: &str) -> TextInputEvent {
+        let line = text
+            .trim()
+            .split(['\r', '\n', '\t'])
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.insert(&line)
+    }
+
+    /// Inserts typed text (control characters are dropped); replaces the selection if any.
     pub fn insert(&mut self, text: &str) -> TextInputEvent {
         let printable: String = text.chars().filter(|c| !c.is_control()).collect();
         if printable.is_empty() {
             return TextInputEvent::Ignored;
+        }
+        if std::mem::take(&mut self.all_selected) {
+            self.text.clear();
+            self.cursor_col = 0;
         }
         let at = self.byte_at(self.cursor_col);
         self.text.insert_str(at, &printable);
@@ -577,6 +646,25 @@ impl TextInputState {
     /// `home`, `end`).
     pub fn handle_named_key(&mut self, key: &str) -> TextInputEvent {
         let len = self.text.chars().count();
+        if self.all_selected {
+            match key {
+                "backspace" | "delete" => {
+                    self.clear();
+                    return TextInputEvent::Edited;
+                }
+                "left" | "home" => {
+                    self.all_selected = false;
+                    self.cursor_col = 0;
+                    return TextInputEvent::Edited;
+                }
+                "right" | "end" => {
+                    self.all_selected = false;
+                    self.cursor_col = len;
+                    return TextInputEvent::Edited;
+                }
+                _ => {}
+            }
+        }
         match key {
             "enter" => TextInputEvent::Submit,
             "escape" => TextInputEvent::Cancel,
@@ -617,6 +705,7 @@ impl TextInputState {
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor_col = 0;
+        self.all_selected = false;
     }
 }
 
@@ -642,6 +731,34 @@ mod tests {
         s.clear();
         assert_eq!(s.text(), "");
         assert_eq!(s.handle_named_key("backspace"), TextInputEvent::Ignored);
+    }
+
+    #[test]
+    fn text_input_state_select_all_paste_and_cut() {
+        let mut s = TextInputState::new("localhost");
+        assert_eq!(s.select_all(), TextInputEvent::Edited);
+        assert!(s.is_all_selected());
+        assert!(TextInput::editing(&s).selected);
+        assert_eq!(s.paste("  db.example.com\n"), TextInputEvent::Edited);
+        assert_eq!(s.text(), "db.example.com");
+        assert!(!s.is_all_selected());
+        s.handle_named_key("home");
+        assert_eq!(s.paste("a\r\nb\tc"), TextInputEvent::Edited);
+        assert_eq!(s.text(), "a b cdb.example.com");
+        assert_eq!(s.paste(" \n "), TextInputEvent::Ignored);
+        s.select_all();
+        assert_eq!(s.handle_named_key("left"), TextInputEvent::Edited);
+        assert!(!s.is_all_selected());
+        assert_eq!(s.cursor_col(), 0);
+        s.select_all();
+        assert_eq!(s.handle_named_key("backspace"), TextInputEvent::Edited);
+        assert_eq!(s.text(), "");
+        assert_eq!(s.select_all(), TextInputEvent::Ignored);
+        let mut s = TextInputState::new("orders");
+        assert_eq!(s.copy_text(), "orders");
+        assert_eq!(s.cut().as_deref(), Some("orders"));
+        assert_eq!((s.text(), s.cursor_col()), ("", 0));
+        assert_eq!(s.cut(), None);
     }
 
     #[test]
