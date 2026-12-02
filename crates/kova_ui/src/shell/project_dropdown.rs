@@ -319,8 +319,8 @@ impl WorkspaceShell {
         }
     }
 
-    /// Runs `action` from the dropdown: closes it and dispatches the matching process-level
-    /// action handled by the host (`kova_app::menus`).
+    /// Runs `action` from the dropdown: closes it and defers the matching process-level
+    /// action handled by the host (`kova_app::menus`) until after the shell borrow releases.
     pub fn activate_project_dropdown_action(
         &mut self,
         action: ProjectDropdownAction,
@@ -328,20 +328,11 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) {
         self.close_project_dropdown(cx);
-        match action {
-            ProjectDropdownAction::OpenRecent(path) => {
-                window.dispatch_action(Box::new(OpenRecentProject { path }), cx);
-            }
-            ProjectDropdownAction::OpenProject => {
-                window.dispatch_action(Box::new(OpenProject), cx);
-            }
-            ProjectDropdownAction::OpenInNewWindow => {
-                window.dispatch_action(Box::new(OpenProjectInNewWindow), cx);
-            }
-            ProjectDropdownAction::ClearRecent => {
-                window.dispatch_action(Box::new(ClearRecentProjects), cx);
-            }
-        }
+        let boxed_action = dropdown_action_to_gpui(action);
+        // Defer so `Entity<WorkspaceShell>` is no longer borrowed when the action runs.
+        window.defer(cx, move |window, cx| {
+            window.dispatch_action(boxed_action, cx);
+        });
     }
 
     /// Capture-phase key handler while the dropdown is open.
@@ -605,6 +596,16 @@ impl WorkspaceShell {
     }
 }
 
+/// Converts a [`ProjectDropdownAction`] into its boxed GPUI menu action.
+fn dropdown_action_to_gpui(action: ProjectDropdownAction) -> Box<dyn gpui::Action> {
+    match action {
+        ProjectDropdownAction::OpenRecent(path) => Box::new(OpenRecentProject { path }),
+        ProjectDropdownAction::OpenProject => Box::new(OpenProject),
+        ProjectDropdownAction::OpenInNewWindow => Box::new(OpenProjectInNewWindow),
+        ProjectDropdownAction::ClearRecent => Box::new(ClearRecentProjects),
+    }
+}
+
 /// Horizontal rule between the `Recent Projects` list and the actions.
 fn render_separator(p: Palette) -> Div {
     div()
@@ -806,5 +807,37 @@ mod tests {
         let far_right = Bounds::new(point(px(1300.0), px(9.0)), size(px(90.0), px(22.0)));
         let (x, _, w) = dropdown_origin(Some(far_right), (1400.0, 900.0));
         assert!(x + w <= 1400.0 - 8.0 + f32::EPSILON);
+    }
+
+    #[test]
+    fn dropdown_actions_map_to_matching_gpui_menu_actions() {
+        use crate::app_menu::{
+            ClearRecentProjects, OpenProject, OpenProjectInNewWindow, OpenRecentProject,
+        };
+
+        let target = PathBuf::from("/work/billing");
+        let open_recent =
+            super::dropdown_action_to_gpui(ProjectDropdownAction::OpenRecent(target.clone()));
+        let downcast = open_recent
+            .as_any()
+            .downcast_ref::<OpenRecentProject>()
+            .expect("OpenRecentProject");
+        assert_eq!(downcast.path, target);
+
+        assert!(
+            super::dropdown_action_to_gpui(ProjectDropdownAction::OpenProject)
+                .as_any()
+                .is::<OpenProject>()
+        );
+        assert!(
+            super::dropdown_action_to_gpui(ProjectDropdownAction::OpenInNewWindow)
+                .as_any()
+                .is::<OpenProjectInNewWindow>()
+        );
+        assert!(
+            super::dropdown_action_to_gpui(ProjectDropdownAction::ClearRecent)
+                .as_any()
+                .is::<ClearRecentProjects>()
+        );
     }
 }

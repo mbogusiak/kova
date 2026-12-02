@@ -2017,6 +2017,8 @@ impl WorkspaceShell {
             } else {
                 window.focus(&self.focus_handle);
             }
+        } else {
+            window.focus(&self.focus_handle);
         }
         cx.notify();
     }

@@ -224,6 +224,13 @@ pub enum ProcessEvent {
     RecentProjects(Result<Vec<kova_core::RecentProject>, String>),
     /// A window requested a multi-window or `Recent Projects` host operation.
     ProjectHost(ProjectHostCommand),
+    /// A window switched its bound project root (`KOVA-079`).
+    WindowProjectChanged {
+        /// Identifier of the window whose project root changed.
+        window_id: WindowId,
+        /// Newly bound project root.
+        root: PathBuf,
+    },
     /// A window or global menu requested a self-update host command (`KOVA-072`).
     UpdateHost(UpdateHostCommand),
     /// Background self-update worker progress or completion event (`KOVA-072`).
@@ -239,6 +246,8 @@ pub struct WindowSlot<Id, W, S> {
     pub window: W,
     /// Per-window event sender.
     pub events_tx: S,
+    /// Cached project root bound to this window (`KOVA-079`).
+    pub project_root: Option<PathBuf>,
 }
 
 /// Registry of live workspace windows used for active-window routing and broadcasts (`KOVA-054`).
@@ -260,14 +269,37 @@ impl<Id: Copy + Eq, W, S> WindowRegistry<Id, W, S> {
         Self { slots: Vec::new() }
     }
 
-    /// Registers `(id, window, events_tx)`, replacing any previous entry with the same `id`.
+    /// Registers `(id, window, events_tx)` with no cached project root, replacing any previous
+    /// entry with the same `id`.
     pub fn register(&mut self, id: Id, window: W, events_tx: S) {
+        self.register_with_root(id, window, events_tx, None);
+    }
+
+    /// Registers `(id, window, events_tx, project_root)`, replacing any previous entry with the
+    /// same `id`.
+    pub fn register_with_root(
+        &mut self,
+        id: Id,
+        window: W,
+        events_tx: S,
+        project_root: Option<PathBuf>,
+    ) {
         self.slots.retain(|slot| slot.id != id);
         self.slots.push(WindowSlot {
             id,
             window,
             events_tx,
+            project_root,
         });
+    }
+
+    /// Updates the cached project root of window `id` if it is registered.
+    pub fn set_project_root(&mut self, id: Id, project_root: Option<PathBuf>) -> bool {
+        let Some(slot) = self.slots.iter_mut().find(|slot| slot.id == id) else {
+            return false;
+        };
+        slot.project_root = project_root;
+        true
     }
 
     /// Removes the window with `id` if present.
@@ -573,26 +605,20 @@ pub fn handle_app_event(
 }
 
 /// Finds an existing open [`WorkspaceShell`] window bound to `root` (canonicalized).
+///
+/// Reads cached project roots from [`AppHostState::registry`] rather than calling
+/// `WindowHandle::read_with`, so it never panics when a window is on GPUI's update stack.
 pub(crate) fn find_window_by_project_root(
     root: &Path,
     cx: &mut App,
 ) -> Option<WindowHandle<WorkspaceShell>> {
     prune_closed_windows(cx);
-    let candidates: Vec<WindowHandle<WorkspaceShell>> = cx
+    let entries: Vec<(WindowHandle<WorkspaceShell>, Option<PathBuf>)> = cx
         .global::<AppHostState>()
         .registry
         .slots()
         .iter()
-        .map(|s| s.window)
-        .collect();
-    let entries: Vec<(WindowHandle<WorkspaceShell>, Option<PathBuf>)> = candidates
-        .into_iter()
-        .filter_map(|handle| {
-            handle
-                .read_with(cx, |shell, _| shell.project().root_owned())
-                .ok()
-                .map(|proj_root| (handle, proj_root))
-        })
+        .map(|slot| (slot.window, slot.project_root.clone()))
         .collect();
     find_matching_window_id(root, entries)
 }
@@ -666,6 +692,11 @@ fn handle_process_event(event: ProcessEvent, cx: &mut App) {
             }
         }
         ProcessEvent::ProjectHost(command) => handle_project_host_command(command, cx),
+        ProcessEvent::WindowProjectChanged { window_id, root } => {
+            cx.global_mut::<AppHostState>()
+                .registry
+                .set_project_root(window_id, Some(root));
+        }
         ProcessEvent::UpdateHost(command) => updater::handle_update_command(command, cx),
         ProcessEvent::UpdateWorker(worker_event) => updater::handle_worker_event(worker_event, cx),
     }
@@ -774,6 +805,23 @@ async fn pump_process_events(
     }
 }
 
+fn window_project_host_sink(
+    process_tx: mpsc::UnboundedSender<ProcessEvent>,
+    window_id: Arc<OnceLock<WindowId>>,
+) -> ProjectHostSink {
+    Arc::new(move |cmd| {
+        if let ProjectHostCommand::RecordRecent(ref root) = cmd
+            && let Some(&id) = window_id.get()
+        {
+            drop(process_tx.send(ProcessEvent::WindowProjectChanged {
+                window_id: id,
+                root: root.clone(),
+            }));
+        }
+        drop(process_tx.send(ProcessEvent::ProjectHost(cmd)));
+    })
+}
+
 /// Opens a new [`WorkspaceShell`] window bound to `project_root` with its own sinks and event
 /// pump (`KOVA-054`).
 ///
@@ -789,10 +837,9 @@ pub fn open_workspace_window(
         (host.runtime.clone(), host.process_tx.clone())
     };
     let (events_tx, events_rx) = mpsc::unbounded_channel::<AppEvent>();
-    let process_for_project = process_tx.clone();
-    let project_host_sink: ProjectHostSink = Arc::new(move |cmd| {
-        drop(process_for_project.send(ProcessEvent::ProjectHost(cmd)));
-    });
+    let source_window_id = Arc::new(OnceLock::new());
+    let project_host_sink =
+        window_project_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
     let update_host_sink: UpdateHostSink = Arc::new(move |cmd| {
         drop(process_tx.send(ProcessEvent::UpdateHost(cmd)));
     });
@@ -805,6 +852,7 @@ pub fn open_workspace_window(
         .update_controller
         .ui_state()
         .clone();
+    let initial_project_root = project_root.clone();
     let window = cx
         .open_window(default_window_options(cx), move |_, cx| {
             cx.activate(true);
@@ -827,9 +875,13 @@ pub fn open_workspace_window(
         })
         .map_err(|err| err.to_string())?;
 
-    cx.global_mut::<AppHostState>()
-        .registry
-        .register(window.window_id(), window, events_tx);
+    let _ = source_window_id.set(window.window_id());
+    cx.global_mut::<AppHostState>().registry.register_with_root(
+        window.window_id(),
+        window,
+        events_tx,
+        initial_project_root,
+    );
     cx.spawn(async move |cx| {
         pump_window_events(window, events_rx, cx).await;
     })
@@ -905,26 +957,11 @@ pub fn run_cli(
     )
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal startup wiring bundling channels and startup probe cells"
-)]
-fn launch_initial_app(
+fn init_app_globals(
     cx: &mut App,
-    process_start: Instant,
+    runtime_handle: &Handle,
+    process_tx: &mpsc::UnboundedSender<ProcessEvent>,
     options: AppLaunchOptions,
-    request: LaunchRequest,
-    runtime_handle: Handle,
-    process_tx: mpsc::UnboundedSender<ProcessEvent>,
-    process_rx: mpsc::UnboundedReceiver<ProcessEvent>,
-    events_tx: mpsc::UnboundedSender<AppEvent>,
-    events_rx: mpsc::UnboundedReceiver<AppEvent>,
-    first_frame_tx: oneshot::Sender<()>,
-    first_frame_rx: oneshot::Receiver<()>,
-    report_for_shell: Arc<OnceLock<StartupMetrics>>,
-    probe_printed_for_shell: Arc<AtomicBool>,
-    open_failed_for_app: &Arc<AtomicBool>,
-    project_root: Option<PathBuf>,
 ) {
     cx.set_global(KovaTheme::islands_dark());
     kova_ui::editor::actions::bind_default_keys(cx);
@@ -948,17 +985,41 @@ fn launch_initial_app(
     .detach();
 
     menus::install(cx);
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal startup wiring bundling channels and startup probe cells"
+)]
+fn launch_initial_app(
+    cx: &mut App,
+    process_start: Instant,
+    options: AppLaunchOptions,
+    request: LaunchRequest,
+    runtime_handle: Handle,
+    process_tx: mpsc::UnboundedSender<ProcessEvent>,
+    process_rx: mpsc::UnboundedReceiver<ProcessEvent>,
+    events_tx: mpsc::UnboundedSender<AppEvent>,
+    events_rx: mpsc::UnboundedReceiver<AppEvent>,
+    first_frame_tx: oneshot::Sender<()>,
+    first_frame_rx: oneshot::Receiver<()>,
+    report_for_shell: Arc<OnceLock<StartupMetrics>>,
+    probe_printed_for_shell: Arc<AtomicBool>,
+    open_failed_for_app: &Arc<AtomicBool>,
+    project_root: Option<PathBuf>,
+) {
+    init_app_globals(cx, &runtime_handle, &process_tx, options);
 
     let runtime_for_shell = runtime_handle.clone();
     let events_for_shell = events_tx.clone();
-    let process_for_shell = process_tx.clone();
-    let project_host_sink: ProjectHostSink = Arc::new(move |cmd| {
-        drop(process_for_shell.send(ProcessEvent::ProjectHost(cmd)));
-    });
+    let source_window_id = Arc::new(OnceLock::new());
+    let project_host_sink =
+        window_project_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
     let process_for_updates = process_tx.clone();
     let update_host_sink: UpdateHostSink = Arc::new(move |cmd| {
         drop(process_for_updates.send(ProcessEvent::UpdateHost(cmd)));
     });
+    let initial_project_root = project_root.clone();
 
     let open_result = cx.open_window(default_window_options(cx), move |_, cx| {
         cx.activate(true);
@@ -993,10 +1054,12 @@ fn launch_initial_app(
 
     match open_result {
         Ok(window) => {
-            cx.global_mut::<AppHostState>().registry.register(
+            let _ = source_window_id.set(window.window_id());
+            cx.global_mut::<AppHostState>().registry.register_with_root(
                 window.window_id(),
                 window,
                 events_tx.clone(),
+                initial_project_root,
             );
             cx.spawn(async move |cx| {
                 pump_window_events(window, events_rx, cx).await;
@@ -1144,7 +1207,7 @@ fn write_stdout(line: &str) {
     drop(stdout.flush());
 }
 
-fn write_stderr(line: &str) {
+pub(crate) fn write_stderr(line: &str) {
     let mut stderr = std::io::stderr().lock();
     drop(writeln!(stderr, "{line}"));
     drop(stderr.flush());
@@ -1244,6 +1307,54 @@ mod tests {
             find_matching_window_id(&PathBuf::from("/nonexistent/other"), windows),
             None
         );
+    }
+
+    #[test]
+    fn window_registry_tracks_project_roots_across_switches() {
+        let temp = TempDir::new().expect("tempdir");
+        let proj_a = temp.path().join("alpha");
+        let proj_b = temp.path().join("beta");
+        let proj_c = temp.path().join("gamma");
+        std::fs::create_dir(&proj_a).expect("alpha");
+        std::fs::create_dir(&proj_b).expect("beta");
+        std::fs::create_dir(&proj_c).expect("gamma");
+
+        let mut reg: WindowRegistry<u64, &'static str, mpsc::UnboundedSender<AppEvent>> =
+            WindowRegistry::new();
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        reg.register_with_root(1, "win-1", tx1, Some(proj_a.clone()));
+        reg.register_with_root(2, "win-2", tx2, None);
+
+        let entries = |r: &WindowRegistry<u64, &'static str, mpsc::UnboundedSender<AppEvent>>| {
+            r.slots()
+                .iter()
+                .map(|slot| (slot.window, slot.project_root.clone()))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            find_matching_window_id(&proj_a.join("."), entries(&reg)),
+            Some("win-1")
+        );
+        assert_eq!(find_matching_window_id(&proj_b, entries(&reg)), None);
+
+        // Simulate A -> B -> A -> C switches on window 1 and B on window 2 without reading windows.
+        assert!(reg.set_project_root(2, Some(proj_b.clone())));
+        assert_eq!(
+            find_matching_window_id(&proj_b, entries(&reg)),
+            Some("win-2")
+        );
+
+        assert!(reg.set_project_root(1, Some(proj_b.clone())));
+        assert!(reg.set_project_root(1, Some(proj_a.clone())));
+        assert!(reg.set_project_root(1, Some(proj_c.clone())));
+        assert_eq!(find_matching_window_id(&proj_a, entries(&reg)), None);
+        assert_eq!(
+            find_matching_window_id(&proj_c, entries(&reg)),
+            Some("win-1")
+        );
+        assert!(!reg.set_project_root(999, Some(proj_a)));
     }
 
     #[test]
