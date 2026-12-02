@@ -7,6 +7,7 @@ pub mod action;
 pub mod builtin_actions;
 pub mod completion;
 pub mod context;
+pub mod diagnostics;
 pub mod hover;
 pub mod keymap;
 pub mod markdown;
@@ -33,6 +34,11 @@ pub use completion::{
     should_auto_trigger_completion,
 };
 pub use context::{ContextExpr, ContextExprError, ContextState, FocusContext, FocusStack};
+pub use diagnostics::{
+    DEFAULT_MAX_LOCAL_DIAGNOSTICS, DiagnosticHighlightKind, DiagnosticSeverity, DiagnosticSource,
+    EditorDiagnostic, LocalAnalysisContext, NoopSymbolTypeResolver, SymbolTypeResolver,
+    analyze_local_diagnostics, diagnostic_ranges_overlap, merge_document_diagnostics,
+};
 pub use hover::{
     HoverDocOrigin, HoverDocTrigger, HoverJavadoc, HoverJumpTarget, HoverQuickDoc,
     HoverSignatureSpan, HoverSignatureTokenKind, HoverSymbolKind, LocalHoverDocResult,

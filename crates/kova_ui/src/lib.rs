@@ -55,9 +55,10 @@ pub use dock::{
 pub use document::{
     CompletionOutcome, CompletionRequest, CompletionSink, DefinitionOutcome, DefinitionRequest,
     DefinitionSink, DefinitionTargetKind, DocumentState, HoverDocOutcome, HoverDocRequest,
-    HoverDocSink, ParameterInfoOutcome, ParameterInfoRequest, ParameterInfoSink,
-    QuickFixExecuteOutcome, QuickFixExecuteRequest, QuickFixExecuteSink, QuickFixOutcome,
-    QuickFixRequest, QuickFixSink, SaveRequest, SaveSink, SaveStatus, SaveTicket, StatusKind,
+    HoverDocSink, LocalAnalysisRequest, LocalAnalysisSink, ParameterInfoOutcome,
+    ParameterInfoRequest, ParameterInfoSink, QuickFixExecuteOutcome, QuickFixExecuteRequest,
+    QuickFixExecuteSink, QuickFixOutcome, QuickFixRequest, QuickFixSink, SaveRequest, SaveSink,
+    SaveStatus, SaveTicket, StatusKind,
 };
 pub use editor::hover_doc::HoverPopupState;
 pub use editor::parameter_info::ParameterInfoState;

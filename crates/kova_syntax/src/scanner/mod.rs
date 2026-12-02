@@ -432,6 +432,9 @@ pub(crate) fn push_diagnostic(
         diagnostics.push(SyntaxDiagnostic {
             line: point.row,
             col: point.column,
+            end_line: point.row,
+            end_col: point.column,
+            byte_range: 0..0,
             message,
         });
     }

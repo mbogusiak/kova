@@ -31,6 +31,7 @@ use gpui::{
 };
 use kova_buffer::{Buffer, BufferSnapshot, BufferVersion, Motion, SelectionSet, TextEdit};
 use kova_core::completion::CompletionTextEdit;
+use kova_core::diagnostics::EditorDiagnostic;
 use kova_core::navigation::{SourceLanguageKind, navigable_identifier_at_byte};
 use kova_core::quick_fix::compose_quick_fix_edits;
 use kova_syntax::EntryPoint;
@@ -424,6 +425,77 @@ impl EditorView {
         let snap = self.state.snapshot();
         let range = navigable_identifier_at_byte(&snap, byte, self.language_hint)?;
         Some((byte, range))
+    }
+
+    /// Returns `(byte, span_range)` if `pos` is over a diagnostic span in the editor text area
+    /// (used to trigger error tooltips on non-identifier tokens such as `()` or missing `;`).
+    #[must_use]
+    pub fn diagnostic_hover_target_at_window_point(
+        &self,
+        pos: Point<Pixels>,
+    ) -> Option<(usize, Range<usize>)> {
+        if self.state.diagnostics().is_empty() {
+            return None;
+        }
+        let local_x = f32::from(pos.x) - f32::from(self.last_canvas_bounds.origin.x);
+        if !self.last_canvas_bounds.contains(&pos) || self.is_in_scrollbar_hit_zone(local_x) {
+            return None;
+        }
+        let (row, byte, in_gutter) = self.hit_test_point(pos);
+        if in_gutter {
+            return None;
+        }
+        let content_x = local_x - self.last_gutter_width_px + self.scroll_offset.x;
+        if let Some(line) = self.visible_shaped_lines.iter().find(|l| l.row == row)
+            && content_x
+                > line.x_offset + f32::from(line.shaped.width) + self.last_viewport.char_advance
+        {
+            return None;
+        }
+        let diags = self.state.diagnostics_at_byte(byte);
+        let narrowest = diags
+            .into_iter()
+            .min_by_key(|d| d.range.end.saturating_sub(d.range.start))?;
+        let range = if narrowest.range.is_empty() {
+            byte..byte.saturating_add(1)
+        } else {
+            narrowest.range.clone()
+        };
+        Some((byte, range))
+    }
+
+    /// Replaces the diagnostics shown inside this editor view and invalidates shaped line cache.
+    pub fn set_diagnostics(
+        &mut self,
+        diagnostics: Vec<EditorDiagnostic>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let before = self.state.diagnostics_revision();
+        self.state.set_diagnostics(diagnostics);
+        if self.state.diagnostics_revision() != before {
+            cx.notify();
+        }
+    }
+
+    /// Returns all active diagnostics for this editor view.
+    #[must_use]
+    pub fn diagnostics(&self) -> &[EditorDiagnostic] {
+        self.state.diagnostics()
+    }
+
+    /// Monotonic diagnostics revision for [`ShapedLineCache`].
+    #[must_use]
+    pub const fn diagnostics_revision(&self) -> u64 {
+        self.state.diagnostics_revision()
+    }
+
+    /// Computes normalized scrollbar diagnostic tick marks for `total_lines`.
+    #[must_use]
+    pub fn scrollbar_diagnostic_ticks(
+        &self,
+        total_lines: usize,
+    ) -> Vec<state::ScrollbarDiagnosticTick> {
+        self.state.scrollbar_diagnostic_ticks(total_lines)
     }
 
     fn recompute_hovered_link(&mut self) -> bool {
@@ -2386,7 +2458,10 @@ impl EditorView {
                 self.hover_doc_epoch = self.hover_doc_epoch.wrapping_add(1);
                 cx.emit(EditorEvent::HoverPointerLeft);
             }
-        } else if let Some((byte, range)) = self.ident_at_window_point(event.position) {
+        } else if let Some((byte, range)) = self
+            .ident_at_window_point(event.position)
+            .or_else(|| self.diagnostic_hover_target_at_window_point(event.position))
+        {
             if self.hover_doc_ident.as_ref() != Some(&range) {
                 if self.hover_doc_ident.is_some() {
                     cx.emit(EditorEvent::HoverPointerLeft);
@@ -2646,7 +2721,7 @@ mod tests {
 
         let mut scratch = String::with_capacity(128);
         let mut cache = ShapedLineCache::new(512);
-        cache.sync_context(snapshot.version().as_u64(), 0, 0, 13.0);
+        cache.sync_context(snapshot.version().as_u64(), 0, 0, 0, 13.0);
 
         for row in visible.clone() {
             scratch.clear();

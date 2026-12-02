@@ -17,13 +17,25 @@ use kova_buffer::{
     MultiCursorClipboard, Selection, SelectionSet, TextEdit, copy_selections, cut_selections,
     next_grapheme_boundary, paste, prev_grapheme_boundary,
 };
+use kova_core::diagnostics::{DiagnosticSeverity, EditorDiagnostic};
 use kova_core::navigation::SourceLanguageKind;
 
 use crate::editor::input::split_paste_for_cursors;
 use crate::editor::shared::SharedBuffer;
 use crate::editor::syntax::EditorSyntax;
 
-/// Headless editor model: buffer, history, selections, clipboard ring and IME marked range.
+/// Normalized vertical scrollbar tick mark representing diagnostics on a line (`KOVA-076`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollbarDiagnosticTick {
+    /// 1-based buffer line number.
+    pub line: usize,
+    /// Normalized vertical position in `0.0..=1.0` along the scrollbar track.
+    pub y_fraction: f32,
+    /// Highest diagnostic severity on `line`.
+    pub severity: DiagnosticSeverity,
+}
+
+/// Headless editor model: buffer, history, selections, clipboard ring, IME range, and diagnostics.
 #[derive(Debug)]
 pub struct EditorState {
     buffer: SharedBuffer,
@@ -36,6 +48,8 @@ pub struct EditorState {
     read_only: bool,
     selection_stack: Vec<(BufferVersion, Selection)>,
     occurrence_stack: Vec<(BufferVersion, SelectionSet)>,
+    diagnostics: Vec<EditorDiagnostic>,
+    diagnostics_revision: u64,
 }
 
 impl EditorState {
@@ -59,7 +73,107 @@ impl EditorState {
             read_only: false,
             selection_stack: Vec::new(),
             occurrence_stack: Vec::new(),
+            diagnostics: Vec::new(),
+            diagnostics_revision: 0,
         }
+    }
+
+    /// Replaces the active diagnostics for this buffer, sorting by `range.start` and bumping
+    /// [`Self::diagnostics_revision`].
+    pub fn set_diagnostics(&mut self, mut diagnostics: Vec<EditorDiagnostic>) {
+        diagnostics.sort_by(|a, b| {
+            a.range
+                .start
+                .cmp(&b.range.start)
+                .then_with(|| a.range.end.cmp(&b.range.end))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.col.cmp(&b.col))
+                .then_with(|| a.severity.cmp(&b.severity))
+        });
+        if self.diagnostics != diagnostics {
+            self.diagnostics = diagnostics;
+            self.diagnostics_revision = self.diagnostics_revision.wrapping_add(1);
+        }
+    }
+
+    /// Returns all active diagnostics sorted by byte range start.
+    #[must_use]
+    pub fn diagnostics(&self) -> &[EditorDiagnostic] {
+        &self.diagnostics
+    }
+
+    /// Monotonic counter incremented whenever [`Self::set_diagnostics`] updates diagnostics.
+    #[must_use]
+    pub const fn diagnostics_revision(&self) -> u64 {
+        self.diagnostics_revision
+    }
+
+    /// Returns all diagnostics covering or touching buffer offset `byte`.
+    #[must_use]
+    pub fn diagnostics_at_byte(&self, byte: usize) -> Vec<&EditorDiagnostic> {
+        self.diagnostics
+            .iter()
+            .filter(|d| {
+                if d.range.is_empty() {
+                    d.range.start == byte
+                } else {
+                    d.range.start <= byte && byte <= d.range.end
+                }
+            })
+            .collect()
+    }
+
+    /// Returns all diagnostics intersecting `range` (or anchored inside it).
+    #[must_use]
+    pub fn diagnostics_in_range(&self, range: &Range<usize>) -> Vec<&EditorDiagnostic> {
+        self.diagnostics
+            .iter()
+            .filter(|d| {
+                if d.range.is_empty() {
+                    d.range.start >= range.start && d.range.start <= range.end
+                } else {
+                    d.range.start < range.end && range.start < d.range.end
+                }
+            })
+            .collect()
+    }
+
+    /// Computes normalized scrollbar tick marks (`0.0..=1.0`) for `total_lines`, deduplicated per
+    /// line and retaining the highest severity on each line.
+    #[must_use]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "document line counts fit cleanly within f32 mantissa"
+    )]
+    pub fn scrollbar_diagnostic_ticks(&self, total_lines: usize) -> Vec<ScrollbarDiagnosticTick> {
+        if self.diagnostics.is_empty() {
+            return Vec::new();
+        }
+        let denom = total_lines.max(1) as f32;
+        let mut by_line: std::collections::BTreeMap<usize, DiagnosticSeverity> =
+            std::collections::BTreeMap::new();
+        for diag in &self.diagnostics {
+            let line = diag.line.max(1).min(total_lines.max(1));
+            by_line
+                .entry(line)
+                .and_modify(|existing| {
+                    if diag.severity < *existing {
+                        *existing = diag.severity;
+                    }
+                })
+                .or_insert(diag.severity);
+        }
+        by_line
+            .into_iter()
+            .map(|(line, severity)| {
+                let y_fraction = ((line.saturating_sub(1) as f32) / denom).clamp(0.0, 1.0);
+                ScrollbarDiagnosticTick {
+                    line,
+                    y_fraction,
+                    severity,
+                }
+            })
+            .collect()
     }
 
     /// Returns `true` when the buffer is read-only (mutations and history are blocked).

@@ -257,6 +257,18 @@ impl DiagnosticsStore {
             .unwrap_or_default()
     }
 
+    /// Document version and diagnostics of `uri` read atomically.
+    #[must_use]
+    pub fn diagnostics_and_version_for_uri(
+        &self,
+        uri: &str,
+    ) -> (Option<i32>, Vec<DiagnosticEntry>) {
+        self.read()
+            .get(uri)
+            .map(|doc| (doc.version, doc.entries.clone()))
+            .unwrap_or_default()
+    }
+
     /// Diagnostics of `uri` covering `pos` (input of *Quick Fix* `Alt+Enter`).
     #[must_use]
     pub fn diagnostics_at(&self, uri: &str, pos: Utf16Point) -> Vec<DiagnosticEntry> {
@@ -361,12 +373,12 @@ impl DiagnosticsStore {
     }
 
     /// Merges one document's diagnostics from a fresh server snapshot without disturbing other
-    /// restored documents.
-    pub(crate) fn merge_file_snapshot(&self, file: DiagnosticFileSnapshot) {
+    /// restored documents. Returns `true` when the store was updated.
+    pub(crate) fn merge_file_snapshot(&self, file: DiagnosticFileSnapshot) -> bool {
         let mut documents = self.write();
         let stored = documents.get(&file.uri).and_then(|doc| doc.version);
         if matches!((stored, file.version), (Some(current), Some(incoming)) if incoming < current) {
-            return;
+            return false;
         }
         documents.insert(
             file.uri,
@@ -375,6 +387,7 @@ impl DiagnosticsStore {
                 entries: file.diagnostics,
             },
         );
+        true
     }
 
     /// Forgets the diagnostics (and version) of `uri`.

@@ -346,6 +346,28 @@ pub struct QuickFixExecuteOutcome {
 /// Callback that executes a lazy LSP code action off the UI thread (`KOVA-081`).
 pub type QuickFixExecuteSink = Arc<dyn Fn(QuickFixExecuteRequest) + Send + Sync>;
 
+/// Request to run fast local semantic analysis on a Java/Kotlin buffer off the UI thread (`KOVA-076`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalAnalysisRequest {
+    /// Monotonic request identifier so stale async replies can be discarded.
+    pub request_id: u64,
+    /// Open workspace root directory, if any.
+    pub project_root: Option<PathBuf>,
+    /// Active document key (project-relative inside workspace, or absolute outside).
+    pub source_path: PathBuf,
+    /// Buffer revision (`BufferSnapshot::version().as_u64()`) that produced `source_text`.
+    pub revision: u64,
+    /// Full text snapshot of the analyzed document.
+    pub source_text: String,
+    /// In-memory contents of currently open buffers.
+    pub open_buffers: Vec<(PathBuf, String)>,
+    /// Project-relative paths from the workspace tree.
+    pub workspace_files: Vec<PathBuf>,
+}
+
+/// Callback that performs fast local semantic analysis off the UI thread (`KOVA-076`).
+pub type LocalAnalysisSink = Arc<dyn Fn(LocalAnalysisRequest) + Send + Sync>;
+
 /// Severity of the transient status-bar message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusKind {
