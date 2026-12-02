@@ -162,6 +162,14 @@ pub enum AddSourceKeyOutcome {
         /// Active `TestConnection` request ID to cancel, if one was running.
         cancel_test_id: Option<u64>,
     },
+    /// `Cmd+C` / `Cmd+X` (`Ctrl` on Linux/Windows): put `text` on the system clipboard.
+    CopyToClipboard {
+        /// Text of the focused field.
+        text: String,
+    },
+    /// `Cmd+V` / `Ctrl+V`: the host reads the system clipboard and calls
+    /// [`AddDataSourceModal::paste_text`].
+    PasteFromClipboard,
 }
 
 /// Headless state & validation controller for `+ Add Data Source` (`KOVA-067`).
@@ -740,12 +748,10 @@ impl AddDataSourceModal {
         }
 
         if mods.platform || mods.control {
-            if key == "backspace"
-                && !mods.alt
-                && let Some(state) = self.text_state_mut(self.focused_field)
+            if !mods.alt
+                && let Some(outcome) = self.handle_clipboard_key(key, mods.shift)
             {
-                state.clear();
-                self.on_field_mutated(self.focused_field);
+                return outcome;
             }
             return AddSourceKeyOutcome::Consumed;
         }
@@ -775,6 +781,55 @@ impl AddDataSourceModal {
         }
 
         self.handle_text_edit_key(keystroke)
+    }
+
+    /// Pastes clipboard `text` into the focused text field (replacing a select-all).
+    pub fn paste_text(&mut self, text: &str) {
+        let field = self.focused_field;
+        if let Some(state) = self.text_state_mut(field)
+            && state.paste(text) == TextInputEvent::Edited
+        {
+            self.on_field_mutated(field);
+        }
+    }
+
+    /// Whether `field` holds a secret that must never reach the clipboard.
+    const fn is_secret_field(field: AddSourceField) -> bool {
+        matches!(
+            field,
+            AddSourceField::Password | AddSourceField::SshPassphrase | AddSourceField::SshPassword
+        )
+    }
+
+    /// `Cmd`/`Ctrl` + `A`/`C`/`X`/`V`/`Backspace` on the focused text field; `None` for other keys
+    /// or when the focused control is not a text field.
+    fn handle_clipboard_key(&mut self, key: &str, shift: bool) -> Option<AddSourceKeyOutcome> {
+        let field = self.focused_field;
+        let secret = Self::is_secret_field(field);
+        let state = self.text_state_mut(field)?;
+        match (key, shift) {
+            ("backspace", _) => {
+                state.clear();
+                self.on_field_mutated(field);
+                Some(AddSourceKeyOutcome::Consumed)
+            }
+            ("a", false) => {
+                state.select_all();
+                Some(AddSourceKeyOutcome::Consumed)
+            }
+            ("c", false) if !secret && !state.text().is_empty() => {
+                Some(AddSourceKeyOutcome::CopyToClipboard {
+                    text: state.copy_text().to_owned(),
+                })
+            }
+            ("x", false) if !secret => {
+                let text = state.cut()?;
+                self.on_field_mutated(field);
+                Some(AddSourceKeyOutcome::CopyToClipboard { text })
+            }
+            ("v", false) => Some(AddSourceKeyOutcome::PasteFromClipboard),
+            _ => None,
+        }
     }
 
     fn handle_text_edit_key(&mut self, keystroke: &Keystroke) -> AddSourceKeyOutcome {
@@ -1097,6 +1152,7 @@ fn masked_text_input(
                 placeholder: String::new(),
                 focused: true,
                 invalid: false,
+                selected: state.is_all_selected(),
             }
         } else {
             let full_mask = format!("{before_mask}{after_mask}");
@@ -1199,6 +1255,18 @@ impl WorkspaceShell {
             }
             AddSourceKeyOutcome::Close { cancel_test_id } => {
                 self.close_add_data_source_modal(cancel_test_id, window, cx);
+            }
+            AddSourceKeyOutcome::CopyToClipboard { text } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                cx.notify();
+            }
+            AddSourceKeyOutcome::PasteFromClipboard => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && let Some(modal) = self.add_source_modal.as_mut()
+                {
+                    modal.paste_text(&text);
+                }
+                cx.notify();
             }
         }
         true
@@ -2471,6 +2539,127 @@ mod tests {
             modifiers: Modifiers::default(),
             key: name.to_owned(),
             key_char: None,
+        }
+    }
+
+    fn shortcut(name: &str, platform: bool) -> Keystroke {
+        Keystroke {
+            modifiers: Modifiers {
+                platform,
+                control: !platform,
+                ..Modifiers::default()
+            },
+            key: name.to_owned(),
+            key_char: Some(name.to_owned()),
+        }
+    }
+
+    fn text_of(modal: &AddDataSourceModal, field: AddSourceField) -> String {
+        modal.text_state(field).unwrap().text().to_owned()
+    }
+
+    #[test]
+    fn clipboard_shortcuts_paste_copy_cut_and_select_all_in_text_fields() {
+        // Both Cmd (macOS) and Ctrl (Linux/Windows) variants.
+        for platform in [true, false] {
+            let mut modal = AddDataSourceModal::new_create();
+            for field in [
+                AddSourceField::Name,
+                AddSourceField::Host,
+                AddSourceField::Port,
+                AddSourceField::Database,
+                AddSourceField::Username,
+                AddSourceField::Password,
+                AddSourceField::CaCert,
+                AddSourceField::SshHost,
+                AddSourceField::SshUser,
+                AddSourceField::SshKeyPath,
+                AddSourceField::SshPassphrase,
+            ] {
+                modal.focus_field(field);
+                assert_eq!(
+                    modal.handle_key(&shortcut("v", platform)),
+                    AddSourceKeyOutcome::PasteFromClipboard,
+                    "{field:?}"
+                );
+                modal.set_field_text(field, "");
+                modal.paste_text("pasted\n");
+                assert_eq!(text_of(&modal, field), "pasted", "{field:?}");
+            }
+
+            // Cmd+A then paste replaces the whole field (Port marks itself as user-edited).
+            modal.focus_field(AddSourceField::Port);
+            modal.set_field_text(AddSourceField::Port, "5432");
+            modal.port_touched = false;
+            assert_eq!(
+                modal.handle_key(&shortcut("a", platform)),
+                AddSourceKeyOutcome::Consumed
+            );
+            assert!(
+                modal
+                    .text_state(AddSourceField::Port)
+                    .unwrap()
+                    .is_all_selected()
+            );
+            modal.paste_text(" 15432 ");
+            assert_eq!(modal.port_text(), "15432");
+            assert!(modal.is_port_touched());
+
+            // Cmd+A then typing replaces the selection too.
+            modal.focus_field(AddSourceField::Host);
+            modal.set_field_text(AddSourceField::Host, "localhost");
+            modal.handle_key(&shortcut("a", platform));
+            let mut typed = key("d");
+            typed.key_char = Some("d".to_owned());
+            modal.handle_key(&typed);
+            assert_eq!(text_of(&modal, AddSourceField::Host), "d");
+
+            // Cmd+C copies, Cmd+X copies and clears.
+            modal.set_field_text(AddSourceField::Host, "db.internal");
+            assert_eq!(
+                modal.handle_key(&shortcut("c", platform)),
+                AddSourceKeyOutcome::CopyToClipboard {
+                    text: "db.internal".to_owned()
+                }
+            );
+            assert_eq!(text_of(&modal, AddSourceField::Host), "db.internal");
+            assert_eq!(
+                modal.handle_key(&shortcut("x", platform)),
+                AddSourceKeyOutcome::CopyToClipboard {
+                    text: "db.internal".to_owned()
+                }
+            );
+            assert_eq!(text_of(&modal, AddSourceField::Host), "");
+            assert_eq!(
+                modal.handle_key(&shortcut("c", platform)),
+                AddSourceKeyOutcome::Consumed,
+                "empty field copies nothing"
+            );
+
+            // Secrets never reach the clipboard and are not cut.
+            for field in [
+                AddSourceField::Password,
+                AddSourceField::SshPassphrase,
+                AddSourceField::SshPassword,
+            ] {
+                modal.focus_field(field);
+                modal.set_field_text(field, "s3cret");
+                for k in ["c", "x"] {
+                    assert_eq!(
+                        modal.handle_key(&shortcut(k, platform)),
+                        AddSourceKeyOutcome::Consumed,
+                        "{field:?} {k}"
+                    );
+                }
+                assert_eq!(text_of(&modal, field), "s3cret");
+            }
+
+            // Non-text controls ignore paste.
+            modal.focus_field(AddSourceField::ReadOnly);
+            assert_eq!(
+                modal.handle_key(&shortcut("v", platform)),
+                AddSourceKeyOutcome::Consumed
+            );
         }
     }
 
