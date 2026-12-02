@@ -486,6 +486,23 @@ action = "git.update_project"
 
 [[bindings]]
 context = "Workspace"
+key = "f7"
+action = "git.diff_next_change"
+when = "diff_viewer_active"
+
+[[bindings]]
+context = "Workspace"
+key = "shift+f7"
+action = "git.diff_prev_change"
+when = "diff_viewer_active"
+
+[[bindings]]
+context = "Workspace"
+key = "ctrl+alt+9"
+action = "git.log"
+
+[[bindings]]
+context = "Workspace"
 key = "ctrl+alt+shift+v"
 action = "vim.toggle"
 

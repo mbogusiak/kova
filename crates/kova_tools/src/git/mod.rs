@@ -13,17 +13,26 @@
 pub mod blame;
 pub mod branches;
 pub mod commit;
+pub mod conflict;
 pub mod diff;
 mod error;
+pub mod log;
 pub mod repo;
 
 pub use blame::{BlameInfo, FileBlame};
 pub use branches::{BranchInfo, BranchKind, BranchList, CheckoutResult, FetchSummary, PullSummary};
 pub use commit::{CommitSignature, CommitSummary};
+pub use conflict::{
+    ConflictBlock, ConflictChoice, ConflictStages, MergeHunk, MergeModel, MergeResultLine,
+    parse_conflicts,
+};
 pub use diff::{
-    DiffLine, DiffLineKind, GutterHunk, LineChangeKind, base_line_for, gutter_hunks, unified_lines,
+    DiffHunk, DiffLine, DiffLineKind, DiffTarget, FileDiff, GutterHunk, IntralineSpan,
+    LineChangeKind, SideBySideCell, SideBySideRow, UnifiedDiffRow, apply_hunk, base_line_for,
+    build_file_diff, gutter_hunks, intraline_diff, unified_lines,
 };
 pub use error::GitError;
+pub use log::{CommitFileChange, CommitLogEntry};
 pub use repo::{ChangeKind, FileStatus, GitRepository, HeadState};
 
 /// Result alias for Git operations.

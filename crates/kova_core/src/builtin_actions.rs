@@ -221,6 +221,14 @@ pub mod ids {
     pub const GIT_UPDATE_PROJECT: &str = "git.update_project";
     /// Rollback uncommitted changes in active selection or file.
     pub const GIT_ROLLBACK: &str = "git.rollback";
+    /// Jump to the next change/conflict hunk in an active Diff Viewer or Merge Resolver.
+    pub const GIT_DIFF_NEXT_CHANGE: &str = "git.diff_next_change";
+    /// Jump to the previous change/conflict hunk in an active Diff Viewer or Merge Resolver.
+    pub const GIT_DIFF_PREV_CHANGE: &str = "git.diff_prev_change";
+    /// Open or focus the Git Log commit history view.
+    pub const GIT_LOG: &str = "git.log";
+    /// Open the 3-way Merge Conflict Resolver for a conflicted file.
+    pub const GIT_RESOLVE_CONFLICTS: &str = "git.resolve_conflicts";
     /// Toggle modal Vim editing mode on or off.
     pub const VIM_TOGGLE: &str = "vim.toggle";
 
@@ -998,6 +1006,34 @@ const BUILTIN_SPECS: &[BuiltinActionSpec] = &[
         "Rollback",
         ActionCategory::Git,
         "Revert uncommitted changes in the current file or selection",
+        WhenScope::Workspace,
+    ),
+    spec(
+        ids::GIT_DIFF_NEXT_CHANGE,
+        "Next Change",
+        ActionCategory::Git,
+        "Jump to the next diff hunk or merge conflict",
+        WhenScope::Workspace,
+    ),
+    spec(
+        ids::GIT_DIFF_PREV_CHANGE,
+        "Previous Change",
+        ActionCategory::Git,
+        "Jump to the previous diff hunk or merge conflict",
+        WhenScope::Workspace,
+    ),
+    spec(
+        ids::GIT_LOG,
+        "Git Log",
+        ActionCategory::Git,
+        "Open or focus the Git commit log",
+        WhenScope::Workspace,
+    ),
+    spec(
+        ids::GIT_RESOLVE_CONFLICTS,
+        "Resolve Conflicts...",
+        ActionCategory::Git,
+        "Open the 3-way merge conflict resolver for the selected or active conflicted file",
         WhenScope::Workspace,
     ),
     spec(

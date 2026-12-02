@@ -1,11 +1,13 @@
 //! Index writes (`stage` / `unstage`) and `commit`, all through `gix`.
 
+use std::io::Write as _;
 use std::path::Path;
 
 use gix::bstr::{BStr, ByteSlice as _};
 use gix::index::entry::{Flags, Mode, Stat};
 use gix::object::tree::EntryKind;
 
+use super::diff::{apply_hunk, build_file_diff};
 use super::repo::GitRepository;
 use super::{GitError, GitResult};
 
@@ -82,6 +84,82 @@ impl GitRepository {
             Err(err) => return Err(err.into()),
         }
         write_index(&mut index)
+    }
+
+    /// Stages a single diff hunk (`hunk_idx`, 0-based in `IndexVsWorktree`) of `path` into
+    /// the Git index without staging the remaining working-tree hunks.
+    ///
+    /// # Errors
+    /// Fails when `path` is invalid, `hunk_idx` is out of bounds, or the index cannot be written.
+    pub fn stage_hunk(&self, path: impl AsRef<Path>, hunk_idx: usize) -> GitResult<()> {
+        let relative = self.relative_path(path)?;
+        let absolute = self.absolute_path(&relative);
+        let index_bytes = self.index_contents(&relative)?.unwrap_or_default();
+        let worktree_bytes = self.worktree_contents(&relative)?;
+        let base_text = String::from_utf8_lossy(&index_bytes);
+        let target_text = String::from_utf8_lossy(&worktree_bytes);
+
+        let diff = build_file_diff(&base_text, &target_text);
+        let hunk = diff.hunks.get(hunk_idx).ok_or(GitError::InvalidHunkIndex {
+            index: hunk_idx,
+            count: diff.hunks.len(),
+        })?;
+        let patched = apply_hunk(&base_text, &target_text, hunk, false);
+
+        let repo = self.local();
+        let mut index = owned_index(&repo)?;
+        let existing_mode = index
+            .entries()
+            .iter()
+            .find(|entry| entry.stage_raw() == 0 && entry.path(&index) == as_bstr(&relative))
+            .map(|entry| entry.mode);
+        let mode = existing_mode.unwrap_or_else(|| match std::fs::symlink_metadata(&absolute) {
+            Ok(meta) if is_executable(&meta) => Mode::FILE_EXECUTABLE,
+            _ => Mode::FILE,
+        });
+
+        remove_path(&mut index, &relative);
+        let deleted_whole_file = !absolute.exists() && patched.is_empty() && diff.hunks.len() == 1;
+        if !deleted_whole_file {
+            let id = repo
+                .write_blob(patched.as_bytes())
+                .map_err(GitError::gix)?
+                .detach();
+            // Only reuse filesystem stat when the staged blob exactly matches the worktree file.
+            let stat = if patched.as_bytes() == worktree_bytes.as_slice() {
+                gix::index::fs::Metadata::from_path_no_follow(&absolute)
+                    .ok()
+                    .and_then(|meta| Stat::from_fs(&meta).ok())
+                    .unwrap_or_default()
+            } else {
+                Stat::default()
+            };
+            index.dangerously_push_entry(stat, id, Flags::empty(), mode, as_bstr(&relative));
+            index.sort_entries();
+        }
+        write_index(&mut index)
+    }
+
+    /// Reverts a single diff hunk (`hunk_idx`, 0-based in `IndexVsWorktree`) in the working-tree
+    /// file back to its index (or empty) state using an atomic write.
+    ///
+    /// # Errors
+    /// Fails when `path` is invalid, `hunk_idx` is out of bounds, or the file cannot be written.
+    pub fn revert_hunk(&self, path: impl AsRef<Path>, hunk_idx: usize) -> GitResult<()> {
+        let relative = self.relative_path(path)?;
+        let absolute = self.absolute_path(&relative);
+        let index_bytes = self.index_contents(&relative)?.unwrap_or_default();
+        let worktree_bytes = self.worktree_contents(&relative)?;
+        let base_text = String::from_utf8_lossy(&index_bytes);
+        let target_text = String::from_utf8_lossy(&worktree_bytes);
+
+        let diff = build_file_diff(&base_text, &target_text);
+        let hunk = diff.hunks.get(hunk_idx).ok_or(GitError::InvalidHunkIndex {
+            index: hunk_idx,
+            count: diff.hunks.len(),
+        })?;
+        let reverted = apply_hunk(&base_text, &target_text, hunk, true);
+        write_atomic(&absolute, reverted.as_bytes())
     }
 
     /// Unstages `path` (`git restore --staged <path>`): the index entry is reset to the
@@ -214,8 +292,23 @@ fn configured(
         .map_err(GitError::gix)
 }
 
-fn as_bstr(relative: &str) -> &BStr {
+pub(crate) fn as_bstr(relative: &str) -> &BStr {
     relative.as_bytes().as_bstr()
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> GitResult<()> {
+    let parent = path.parent().ok_or_else(|| {
+        GitError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("`{}` has no parent directory", path.display()),
+        ))
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.flush()?;
+    temp.persist(path).map_err(|err| GitError::Io(err.error))?;
+    Ok(())
 }
 
 fn owned_index(repo: &gix::Repository) -> GitResult<gix::index::File> {
