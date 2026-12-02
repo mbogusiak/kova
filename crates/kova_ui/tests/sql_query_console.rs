@@ -194,12 +194,14 @@ fn keymap_gates_execute_query_on_sql_console_active_and_routes_history() {
             vim_enabled: false,
             editor_read_only: false,
             sql_console_active: true,
+            diff_viewer_active: false,
         };
         let java_ctx = DispatchContext {
             leaf: FocusContext::EditorText,
             vim_enabled: false,
             editor_read_only: false,
             sql_console_active: false,
+            diff_viewer_active: false,
         };
 
         assert_eq!(

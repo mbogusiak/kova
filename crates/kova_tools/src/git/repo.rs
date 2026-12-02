@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gix::bstr::{BString, ByteSlice as _};
 
-use super::diff::{DiffLine, GutterHunk, gutter_hunks, unified_lines};
+use super::diff::{
+    DiffLine, DiffTarget, FileDiff, GutterHunk, build_file_diff, gutter_hunks, unified_lines,
+};
 use super::{GitError, GitResult};
 
 /// State of `HEAD`.
@@ -306,6 +308,75 @@ impl GitRepository {
         }
         let object = entry.object().map_err(GitError::gix)?;
         Ok(Some(object.data.clone()))
+    }
+
+    /// Returns the content of `path` in the staging index (`stage == 0`), or `None` when the
+    /// path is absent from the index or only has unmerged conflict stages.
+    ///
+    /// # Errors
+    /// Fails when the path is invalid, the index cannot be read, or the blob is missing.
+    pub fn index_contents(&self, path: impl AsRef<Path>) -> GitResult<Option<Vec<u8>>> {
+        let relative = self.relative_path(path)?;
+        let repo = self.local();
+        let index = repo.index_or_empty().map_err(GitError::gix)?;
+        let target = relative.as_bytes().as_bstr();
+        let Some(entry) = index
+            .entries()
+            .iter()
+            .find(|entry| entry.stage_raw() == 0 && entry.path(&index) == target)
+        else {
+            return Ok(None);
+        };
+        let blob = repo.find_blob(entry.id).map_err(GitError::gix)?;
+        Ok(Some(blob.data.clone()))
+    }
+
+    /// Reads the working-tree file content for `path`, returning `Vec::new()` when missing.
+    ///
+    /// # Errors
+    /// Fails when `path` is outside the repository or cannot be read.
+    pub fn worktree_contents(&self, path: impl AsRef<Path>) -> GitResult<Vec<u8>> {
+        let relative = self.relative_path(path)?;
+        match std::fs::read(self.absolute_path(&relative)) {
+            Ok(bytes) => Ok(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Computes `(old_text, new_text, FileDiff)` for the requested [`DiffTarget`].
+    ///
+    /// # Errors
+    /// Fails when the path or commit cannot be resolved or objects/files cannot be read.
+    pub fn diff_for_target(
+        &self,
+        path: impl AsRef<Path>,
+        target: &DiffTarget,
+    ) -> GitResult<(String, String, FileDiff)> {
+        let (old_bytes, new_bytes) = match target {
+            DiffTarget::HeadVsWorktree => (
+                self.head_contents(&path)?.unwrap_or_default(),
+                self.worktree_contents(&path)?,
+            ),
+            DiffTarget::IndexVsWorktree => (
+                self.index_contents(&path)?.unwrap_or_default(),
+                self.worktree_contents(&path)?,
+            ),
+            DiffTarget::HeadVsIndex => (
+                self.head_contents(&path)?.unwrap_or_default(),
+                self.index_contents(&path)?.unwrap_or_default(),
+            ),
+            DiffTarget::CommitVsParent {
+                commit_id,
+                path: commit_path,
+            } => {
+                return self.commit_file_diff_with_texts(commit_id, commit_path);
+            }
+        };
+        let old_text = String::from_utf8_lossy(&old_bytes).into_owned();
+        let new_text = String::from_utf8_lossy(&new_bytes).into_owned();
+        let diff = build_file_diff(&old_text, &new_text);
+        Ok((old_text, new_text, diff))
     }
 
     /// Computes gutter hunks of the live `buffer_text` of `path` against `HEAD`.

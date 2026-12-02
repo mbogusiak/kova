@@ -297,6 +297,8 @@ pub struct ContextState {
     pub focus_mode: bool,
     /// Whether an active SQL Query Console or attached SQL buffer has focus.
     pub sql_console_active: bool,
+    /// Whether a Git Diff Viewer or 3-way Merge Resolver tab is currently active.
+    pub diff_viewer_active: bool,
     custom_flags: BTreeMap<String, bool>,
     attributes: BTreeMap<String, String>,
 }
@@ -367,6 +369,7 @@ impl ContextState {
             BuiltinFlag::SearchOpen => self.search_open = value,
             BuiltinFlag::FocusMode => self.focus_mode = value,
             BuiltinFlag::SqlConsoleActive => self.sql_console_active = value,
+            BuiltinFlag::DiffViewerActive => self.diff_viewer_active = value,
         }
         true
     }
@@ -385,6 +388,7 @@ impl ContextState {
             BuiltinFlag::SearchOpen => self.search_open,
             BuiltinFlag::FocusMode => self.focus_mode,
             BuiltinFlag::SqlConsoleActive => self.sql_console_active,
+            BuiltinFlag::DiffViewerActive => self.diff_viewer_active,
         }
     }
 }
@@ -403,6 +407,7 @@ enum BuiltinFlag {
     SearchOpen,
     FocusMode,
     SqlConsoleActive,
+    DiffViewerActive,
 }
 
 impl BuiltinFlag {
@@ -420,6 +425,7 @@ impl BuiltinFlag {
             "search_open" => Some(Self::SearchOpen),
             "focus_mode" => Some(Self::FocusMode),
             "sql_console_active" => Some(Self::SqlConsoleActive),
+            "diff_viewer_active" => Some(Self::DiffViewerActive),
             _ => None,
         }
     }
@@ -438,6 +444,7 @@ impl BuiltinFlag {
             Self::SearchOpen => "search_open",
             Self::FocusMode => "focus_mode",
             Self::SqlConsoleActive => "sql_console_active",
+            Self::DiffViewerActive => "diff_viewer_active",
         }
     }
 }

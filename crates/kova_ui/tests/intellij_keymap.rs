@@ -55,6 +55,7 @@ fn dispatch(
             vim_enabled,
             editor_read_only: false,
             sql_console_active: false,
+            diff_viewer_active: false,
         },
         Instant::now(),
     )

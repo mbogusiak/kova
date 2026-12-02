@@ -59,6 +59,17 @@ pub enum GitError {
     /// The operation was cancelled by its caller (superseded by a newer request).
     #[error("the Git operation was cancelled")]
     Cancelled,
+    /// Requested diff hunk index is out of bounds.
+    #[error("invalid diff hunk index {index} (only {count} hunk(s) present)")]
+    InvalidHunkIndex {
+        /// Requested 0-based hunk index.
+        index: usize,
+        /// Available hunk count.
+        count: usize,
+    },
+    /// Requested commit id could not be resolved in the repository.
+    #[error("commit `{0}` not found")]
+    CommitNotFound(String),
     /// File-system error.
     #[error(transparent)]
     Io(#[from] std::io::Error),

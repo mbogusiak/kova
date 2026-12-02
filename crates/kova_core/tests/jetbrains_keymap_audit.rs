@@ -200,6 +200,10 @@ const EXPECTED_REQUIRED_IDS: &[&str] = &[
     ids::GIT_PUSH,
     ids::GIT_UPDATE_PROJECT,
     ids::GIT_ROLLBACK,
+    ids::GIT_DIFF_NEXT_CHANGE,
+    ids::GIT_DIFF_PREV_CHANGE,
+    ids::GIT_LOG,
+    ids::GIT_RESOLVE_CONFLICTS,
     ids::VIM_TOGGLE,
     ids::VIEW_TOGGLE_TILING_MODE,
     ids::WINDOW_FOCUS_LEFT,
@@ -273,6 +277,7 @@ fn exhaustive_focus_context_matrix_is_unambiguous_on_both_platforms() {
         }
 
         let sql_state = ContextState::new().with_flag("sql_console_active", true);
+        let diff_state = ContextState::new().with_flag("diff_viewer_active", true);
 
         // Every rule in the preset must resolve cleanly to its exact target in its own root context.
         for rule in &layer.rules {
@@ -281,6 +286,12 @@ fn exhaustive_focus_context_matrix_is_unambiguous_on_both_platforms() {
             let rule_state = match &rule.target {
                 BindingTarget::Action(id) if id.as_str() == ids::DATABASE_EXECUTE_QUERY => {
                     &sql_state
+                }
+                BindingTarget::Action(id)
+                    if id.as_str() == ids::GIT_DIFF_NEXT_CHANGE
+                        || id.as_str() == ids::GIT_DIFF_PREV_CHANGE =>
+                {
+                    &diff_state
                 }
                 _ => &state,
             };
@@ -1314,5 +1325,51 @@ fn database_execute_query_requires_sql_console_active() {
         FocusContext::Workspace,
         &plain_state,
         ids::DATABASE_SHOW_HISTORY,
+    );
+}
+
+#[test]
+fn git_diff_navigation_overrides_step_into_only_when_diff_viewer_is_active() {
+    let mac = build_effective_keymap(Platform::MacOs, None).expect("macos");
+    let linux = build_effective_keymap(Platform::Linux, None).expect("linux");
+    let diff_state = ContextState::new().with_flag("diff_viewer_active", true);
+    let plain_state = ContextState::new();
+
+    for resolver in [&mac, &linux] {
+        assert_matches_action(
+            resolver,
+            "f7",
+            FocusContext::Workspace,
+            &plain_state,
+            ids::DEBUG_STEP_INTO,
+        );
+        assert_matches_action(
+            resolver,
+            "f7",
+            FocusContext::Workspace,
+            &diff_state,
+            ids::GIT_DIFF_NEXT_CHANGE,
+        );
+        assert_matches_action(
+            resolver,
+            "shift+f7",
+            FocusContext::Workspace,
+            &diff_state,
+            ids::GIT_DIFF_PREV_CHANGE,
+        );
+    }
+    assert_matches_action(
+        &mac,
+        "cmd+alt+9",
+        FocusContext::Workspace,
+        &plain_state,
+        ids::GIT_LOG,
+    );
+    assert_matches_action(
+        &linux,
+        "ctrl+alt+9",
+        FocusContext::Workspace,
+        &plain_state,
+        ids::GIT_LOG,
     );
 }

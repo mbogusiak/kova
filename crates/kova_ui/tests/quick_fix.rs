@@ -41,6 +41,7 @@ fn alt_enter_and_popup_keys_dispatch_correctly() {
             vim_enabled: false,
             editor_read_only: false,
             sql_console_active: false,
+            diff_viewer_active: false,
         };
         let stroke = shortcut_stroke(&ks("alt-enter")).expect("alt-enter stroke");
         assert_eq!(

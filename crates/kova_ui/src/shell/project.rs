@@ -511,7 +511,7 @@ impl WorkspaceShell {
             .get(&self.active_pane)
             .and_then(|pane| pane.tabs.active_tab())
             .and_then(|tab| tab.path.as_deref())
-            .filter(|path| is_safe_relative_path(path))
+            .filter(|path| is_safe_relative_path(path) && !crate::git::is_git_view_key(path))
             .map(Path::to_path_buf);
 
         let mut seen_tabs = HashSet::new();
@@ -527,7 +527,10 @@ impl WorkspaceShell {
                 let Some(rel_path) = tab.path.as_deref() else {
                     continue;
                 };
-                if !is_safe_relative_path(rel_path) || !seen_tabs.insert(rel_path.to_path_buf()) {
+                if !is_safe_relative_path(rel_path)
+                    || crate::git::is_git_view_key(rel_path)
+                    || !seen_tabs.insert(rel_path.to_path_buf())
+                {
                     continue;
                 }
                 let (cursor_line, cursor_column, scroll_top_line) =

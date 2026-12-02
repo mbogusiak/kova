@@ -99,8 +99,10 @@ pub enum CommitPanelEvent {
         /// Number of changed files in the working tree / index.
         changed_count: usize,
     },
-    /// User requested opening a changed file in the editor.
+    /// User requested opening a changed file in the editor (`F4`).
     OpenFile(String),
+    /// User requested the diff (or merge resolver) of a changed file (`Enter`, `KOVA-080`).
+    OpenDiff(String),
 }
 
 /// Keyboard focus target inside the Commit panel.
@@ -812,6 +814,13 @@ impl CommitPanel {
                 true
             }
             "enter" => {
+                if let Some(path) = self.model.selected_path().map(str::to_owned) {
+                    cx.emit(CommitPanelEvent::OpenDiff(path));
+                    return true;
+                }
+                false
+            }
+            "f4" => {
                 if let Some(path) = self.model.selected_path().map(str::to_owned) {
                     cx.emit(CommitPanelEvent::OpenFile(path));
                     return true;

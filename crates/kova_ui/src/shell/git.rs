@@ -16,6 +16,7 @@ use gpui::{
 use kova_theme::PluginVariant;
 use kova_tools::git::{ChangeKind, GitRepository, HeadState};
 
+use super::git_views::CommitDockTab;
 use super::{Palette, WorkspaceShell};
 use crate::controls::{Button, ControlPalette};
 use crate::dock::DockToolId;
@@ -89,6 +90,7 @@ impl WorkspaceShell {
         if let Some((popup, _)) = &self.branches_popup {
             popup.update(cx, |popup, cx| popup.attach_repo(repo, cx));
         }
+        self.attach_git_log_repo(cx);
         self.attach_open_editors_git(cx);
         cx.notify();
     }
@@ -119,7 +121,7 @@ impl WorkspaceShell {
     }
 
     /// Resolves the disk path of a document key (`doc_states` path or `project_root/key`).
-    fn disk_path_for_key(&self, key: &Path) -> Option<PathBuf> {
+    pub(super) fn disk_path_for_key(&self, key: &Path) -> Option<PathBuf> {
         if let Some(path) = self.doc_states.get(key).and_then(|d| d.path.as_ref()) {
             return Some(path.clone());
         }
@@ -156,7 +158,7 @@ impl WorkspaceShell {
         }
     }
 
-    fn refresh_open_editors_git(&self, cx: &mut Context<'_, Self>) {
+    pub(super) fn refresh_open_editors_git(&self, cx: &mut Context<'_, Self>) {
         for pane in self.panes.values() {
             for editor in pane.editors.values() {
                 editor.update(cx, EditorView::refresh_git_base);
@@ -215,6 +217,10 @@ impl WorkspaceShell {
             CommitPanelEvent::OpenFile(rel_path) => {
                 self.close_commit_panel(window, cx);
                 self.open_path(Path::new(rel_path), None, window, cx);
+            }
+            CommitPanelEvent::OpenDiff(rel_path) => {
+                self.close_commit_panel(window, cx);
+                self.open_changes_for(rel_path, window, cx);
             }
         }
     }
@@ -635,33 +641,38 @@ impl WorkspaceShell {
             "Commit… (Ctrl+K)"
         };
 
-        island
+        let island = island
             .child(Self::dock_header("Commit", detail, p))
-            .child(list)
-            .child(
-                div()
-                    .p(px(8.0))
-                    .border_t_1()
-                    .border_color(p.border_subtle)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        Button::ghost("Refresh", PluginVariant::Muted)
-                            .render("dock-git-refresh", &cp)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                let panel = this.ensure_commit_panel(window, cx);
-                                panel.update(cx, CommitPanel::refresh);
-                            })),
-                    )
-                    .child(
-                        Button::new(open_label, PluginVariant::Primary)
-                            .render("dock-git-commit-open", &cp)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.open_commit_panel(window, cx);
-                            })),
-                    ),
-            )
+            .child(self.render_commit_dock_tabs(p, cx));
+        if self.commit_dock_tab == CommitDockTab::Log
+            && let Some(log) = self.render_git_log_body()
+        {
+            return island.child(log);
+        }
+        island.child(list).child(
+            div()
+                .p(px(8.0))
+                .border_t_1()
+                .border_color(p.border_subtle)
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    Button::ghost("Refresh", PluginVariant::Muted)
+                        .render("dock-git-refresh", &cp)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            let panel = this.ensure_commit_panel(window, cx);
+                            panel.update(cx, CommitPanel::refresh);
+                        })),
+                )
+                .child(
+                    Button::new(open_label, PluginVariant::Primary)
+                        .render("dock-git-commit-open", &cp)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_commit_panel(window, cx);
+                        })),
+                ),
+        )
     }
 
     fn render_commit_dock_row(
@@ -702,7 +713,7 @@ impl WorkspaceShell {
             .hover(|s| s.bg(p.hover))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.open_path(Path::new(&rel), None, window, cx);
+                this.open_changes_for(&rel, window, cx);
             }))
             .child(
                 div()
