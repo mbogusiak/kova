@@ -63,6 +63,7 @@ mod project;
 mod project_dropdown;
 mod project_panel;
 mod quick_fix;
+mod refactor;
 mod update_modal;
 
 use context_menu::ContextMenuState;
@@ -131,6 +132,7 @@ use crate::editor::completion::CompletionPopupState;
 use crate::editor::hover_doc::HoverPopupState;
 use crate::editor::parameter_info::ParameterInfoState;
 use crate::editor::quick_fix::QuickFixPopupState;
+use crate::editor::refactor::RefactorPopupState;
 use crate::editor::syntax::{EditorSyntax, RunEntryPointRequested};
 use crate::editor::vim::VimKeyResult;
 use crate::editor::{EditorEvent, EditorView, SharedBuffer, is_go_to_def_modifiers};
@@ -807,6 +809,8 @@ pub struct WorkspaceShell {
     next_quick_fix_request_id: u64,
     pending_quick_fix_request_id: Option<u64>,
     quick_fix_origin: Option<(PaneId, TabId)>,
+    refactor_popup: RefactorPopupState,
+    refactor_origin: Option<(PaneId, TabId)>,
     /// Whether the cursor is currently hovering the left `Project` island (`KOVA-055`).
     project_dock_hovered: bool,
     /// Tool-window stripe rail button currently under the pointer (`KOVA-059`).
@@ -1038,6 +1042,8 @@ impl WorkspaceShell {
             next_quick_fix_request_id: 1,
             pending_quick_fix_request_id: None,
             quick_fix_origin: None,
+            refactor_popup: RefactorPopupState::new(),
+            refactor_origin: None,
             project_dock_hovered: false,
             hovered_stripe_tool: None,
             new_item_modal: NewProjectItemModal::default(),
@@ -1384,6 +1390,9 @@ impl WorkspaceShell {
                 if self.quick_fix_origin != Some((pane, tab)) {
                     self.close_quick_fix_popup(cx);
                 }
+                if self.refactor_origin != Some((pane, tab)) {
+                    self.close_refactor_popup(cx);
+                }
                 if let Some(state) = self.panes.get_mut(&pane) {
                     state.tabs.select_tab(tab);
                 }
@@ -1394,6 +1403,7 @@ impl WorkspaceShell {
             EditorEvent::Edited => {
                 self.close_hover_doc(cx);
                 self.close_quick_fix_popup(cx);
+                self.close_refactor_popup(cx);
                 if self.completion_popup.is_open() {
                     if self.completion_origin == Some((pane, tab)) {
                         self.sync_completion_popup_after_edit(editor, cx);
@@ -3444,6 +3454,9 @@ impl WorkspaceShell {
                 return true;
             }
         }
+        if self.handle_refactor_key_capture(keystroke, window, cx) {
+            return true;
+        }
         if self.handle_quick_fix_key_capture(keystroke, window, cx) {
             return true;
         }
@@ -3669,6 +3682,8 @@ impl WorkspaceShell {
             ShellAction::RenameReference => {
                 self.rename_reference_at_caret(window, cx);
             }
+            ShellAction::RefactorThis => self.trigger_refactor_this(cx),
+            ShellAction::Refactor(kind) => self.run_refactor(kind, window, cx),
             ShellAction::QuickDocumentation => {
                 self.close_parameter_info(cx);
                 self.trigger_quick_doc_at_caret(cx);
@@ -8337,6 +8352,7 @@ impl Render for WorkspaceShell {
                 this.handle_project_dropdown_outside_click(event, cx);
                 this.handle_completion_outside_click(event, window, cx);
                 this.handle_quick_fix_outside_click(event, window, cx);
+                this.handle_refactor_outside_click(event, cx);
                 this.handle_hover_doc_outside_click(event, cx);
                 this.handle_parameter_info_outside_click(event, cx);
                 this.handle_project_overlay_outside_click(event, window, cx);
@@ -8364,6 +8380,10 @@ impl WorkspaceShell {
             None => root,
         };
         let root = match self.render_quick_fix_overlay(cx) {
+            Some(overlay) => root.child(overlay),
+            None => root,
+        };
+        let root = match self.render_refactor_overlay(cx) {
             Some(overlay) => root.child(overlay),
             None => root,
         };

@@ -20,6 +20,7 @@ use std::time::Instant;
 
 use kova_core::builtin_actions::{builtin_action_registry_ref, ids};
 use kova_core::keymap::chord::DEFAULT_CHORD_TIMEOUT;
+use kova_core::refactor::RefactorKind;
 use kova_core::{
     ActionId, ContextState, FocusContext, FocusStack, KeyCode, KeyDispatch, KeyStep, KeyStroke,
     KeymapResolver, KeymapSession, ModifierTap, Modifiers, Platform, build_effective_keymap,
@@ -274,6 +275,10 @@ pub enum ShellAction {
     ShowIntentions,
     /// Rename symbol under caret or selected tree item (`Shift+F6`).
     RenameReference,
+    /// *Refactor This...* popup (`Ctrl+T` macOS / `Ctrl+Alt+Shift+T` Linux, `KOVA-084`).
+    RefactorThis,
+    /// Run one local refactoring directly (`Cmd/Ctrl+Alt+V/M/C/F/N`, `KOVA-084`).
+    Refactor(RefactorKind),
     /// Show Quick Documentation popup at caret (`F1` on macOS, `Ctrl+Q` on Linux/Windows).
     QuickDocumentation,
     /// Collapse foldable region at caret (`Cmd+-` / `Ctrl+-`).
@@ -444,8 +449,20 @@ impl ShellAction {
             ids::DATABASE_EXECUTE_QUERY => Self::DatabaseExecuteQuery,
             ids::DATABASE_CANCEL_QUERY => Self::DatabaseCancelQuery,
             ids::DATABASE_SHOW_HISTORY => Self::DatabaseShowHistory,
-            _ => return None,
+            other => return Self::refactor_from_action_id(other),
         })
+    }
+
+    /// Maps the refactoring actions (`KOVA-084`) onto shell commands.
+    fn refactor_from_action_id(action: &str) -> Option<Self> {
+        if action == ids::REFACTOR_REFACTOR_THIS {
+            return Some(Self::RefactorThis);
+        }
+        RefactorKind::MENU_ORDER
+            .into_iter()
+            .filter(|kind| *kind != RefactorKind::Rename)
+            .find(|kind| kind.action_id() == action)
+            .map(Self::Refactor)
     }
 }
 
@@ -1659,6 +1676,84 @@ mod tests {
             press(&mut linux, "ctrl-p", FocusContext::EditorText, false, now),
             DispatchOutcome::Action(ShellAction::ParameterInfo)
         );
+    }
+
+    #[test]
+    fn refactor_this_and_direct_refactor_shortcuts_dispatch_on_both_platforms() {
+        let now = Instant::now();
+        let cases = [
+            (
+                Platform::MacOs,
+                "ctrl-t",
+                [
+                    ("cmd-alt-v", RefactorKind::IntroduceVariable),
+                    ("cmd-alt-m", RefactorKind::ExtractMethod),
+                    ("cmd-alt-c", RefactorKind::IntroduceConstant),
+                    ("cmd-alt-f", RefactorKind::IntroduceField),
+                    ("cmd-alt-n", RefactorKind::Inline),
+                ],
+                "cmd-t",
+            ),
+            (
+                Platform::Linux,
+                "ctrl-alt-shift-t",
+                [
+                    ("ctrl-alt-v", RefactorKind::IntroduceVariable),
+                    ("ctrl-alt-m", RefactorKind::ExtractMethod),
+                    ("ctrl-alt-c", RefactorKind::IntroduceConstant),
+                    ("ctrl-alt-f", RefactorKind::IntroduceField),
+                    ("ctrl-alt-n", RefactorKind::Inline),
+                ],
+                "ctrl-t",
+            ),
+        ];
+        for (platform, refactor_this, direct, update_project) in cases {
+            let mut layer = KeyDispatchLayer::new(platform);
+            for (leaf, vim) in [
+                (FocusContext::EditorText, false),
+                (FocusContext::EditorVimNormal, true),
+            ] {
+                assert_eq!(
+                    press(&mut layer, refactor_this, leaf, vim, now),
+                    DispatchOutcome::Action(ShellAction::RefactorThis),
+                    "{platform:?} {refactor_this} in {leaf:?}"
+                );
+                assert_eq!(
+                    press(&mut layer, "shift-f6", leaf, vim, now),
+                    DispatchOutcome::Action(ShellAction::RenameReference),
+                    "{platform:?} shift+f6 in {leaf:?}"
+                );
+                for (key, kind) in direct {
+                    assert_eq!(
+                        press(&mut layer, key, leaf, vim, now),
+                        DispatchOutcome::Action(ShellAction::Refactor(kind)),
+                        "{platform:?} {key} in {leaf:?}"
+                    );
+                }
+            }
+            assert_ne!(
+                press(
+                    &mut layer,
+                    update_project,
+                    FocusContext::EditorText,
+                    false,
+                    now
+                ),
+                DispatchOutcome::Action(ShellAction::RefactorThis),
+                "{platform:?} {update_project} stays Update Project"
+            );
+            // Plain ASCII key chars are shortcuts, not text input.
+            let mut stroke = ks(direct[0].0);
+            stroke.key_char = Some("v".to_owned());
+            assert!(!is_text_composition(&stroke, platform), "{platform:?}");
+            let mut stroke = ks(refactor_this);
+            stroke.key_char = Some("t".to_owned());
+            assert!(!is_text_composition(&stroke, platform), "{platform:?}");
+        }
+        // Polish AltGr letters (`ć`, `ń`) keep typing on Linux instead of refactoring.
+        let mut altgr = ks("ctrl-alt-c");
+        altgr.key_char = Some("ć".to_owned());
+        assert!(is_text_composition(&altgr, Platform::Linux));
     }
 
     #[test]

@@ -506,6 +506,70 @@ impl EditorState {
         self.selections = SelectionSet::single(Selection::new(anchor, head));
     }
 
+    /// Plans `kind` on the current text and primary selection (`KOVA-084`). Purely local: never
+    /// waits for a language server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kova_core::refactor::RefactorError`] when the refactoring does not apply.
+    pub fn plan_refactor(
+        &self,
+        kind: kova_core::refactor::RefactorKind,
+        language: SourceLanguageKind,
+    ) -> Result<kova_core::refactor::RefactorPlan, kova_core::refactor::RefactorError> {
+        let text = self.buffer.snapshot().text();
+        kova_core::refactor::plan_refactor(
+            kind,
+            &kova_core::refactor::RefactorRequest {
+                text: &text,
+                selection: self.selections.primary().range(),
+                language,
+            },
+        )
+    }
+
+    /// Rows of the *Refactor This...* popup for the current text and primary selection.
+    #[must_use]
+    pub fn refactor_menu(
+        &self,
+        language: SourceLanguageKind,
+        platform: kova_core::Platform,
+    ) -> Vec<kova_core::refactor::RefactorMenuItem> {
+        let text = self.buffer.snapshot().text();
+        kova_core::refactor::refactor_menu(
+            &kova_core::refactor::RefactorRequest {
+                text: &text,
+                selection: self.selections.primary().range(),
+                language,
+            },
+            platform,
+        )
+    }
+
+    /// Applies a refactoring plan built from the current text as one
+    /// [`EditOrigin::Compound`] Undo step, then selects the plan's post-edit ranges (every
+    /// occurrence of a newly introduced name, ready for in-place renaming). Returns `true`
+    /// when the buffer changed.
+    pub fn apply_refactor_plan(&mut self, plan: &kova_core::refactor::RefactorPlan) -> bool {
+        if self.read_only || plan.edits.is_empty() {
+            return false;
+        }
+        self.sync_external_edits();
+        self.marked_range = None;
+        if !self.record(&plan.edits, EditOrigin::Compound) {
+            return false;
+        }
+        let snap = self.buffer.snapshot();
+        if !plan.selections.is_empty() {
+            let selections = plan
+                .selections
+                .iter()
+                .map(|r| Selection::new(r.start, r.end));
+            self.selections = SelectionSet::from_selections(selections, 0, &snap);
+        }
+        true
+    }
+
     /// Applies `edits` (ranges in pre-edit coordinates) as one undoable transaction.
     /// Returns `true` if the buffer changed.
     pub fn apply_edits(&mut self, edits: &[TextEdit], origin: EditOrigin) -> bool {

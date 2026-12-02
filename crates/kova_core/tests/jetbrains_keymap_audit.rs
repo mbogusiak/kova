@@ -162,6 +162,7 @@ const EXPECTED_REQUIRED_IDS: &[&str] = &[
     ids::EDITOR_FOLD_ALL,
     ids::EDITOR_UNFOLD_ALL,
     ids::REFACTOR_RENAME,
+    ids::REFACTOR_REFACTOR_THIS,
     ids::REFACTOR_EXTRACT_VARIABLE,
     ids::REFACTOR_EXTRACT_METHOD,
     ids::REFACTOR_EXTRACT_CONSTANT,
@@ -570,6 +571,13 @@ const MAC_FR2_CASES: &[(&str, FocusContext, &str)] = &[
         ids::EDITOR_UNFOLD_ALL,
     ),
     ("shift+f6", FocusContext::ProjectTree, ids::REFACTOR_RENAME),
+    ("shift+f6", FocusContext::EditorText, ids::REFACTOR_RENAME),
+    (
+        "ctrl+t",
+        FocusContext::EditorText,
+        ids::REFACTOR_REFACTOR_THIS,
+    ),
+    ("cmd+t", FocusContext::EditorText, ids::GIT_UPDATE_PROJECT),
     (
         "cmd+alt+v",
         FocusContext::EditorText,
@@ -875,6 +883,13 @@ const LINUX_FR2_CASES: &[(&str, FocusContext, &str)] = &[
         ids::EDITOR_UNFOLD_ALL,
     ),
     ("shift+f6", FocusContext::ProjectTree, ids::REFACTOR_RENAME),
+    ("shift+f6", FocusContext::EditorText, ids::REFACTOR_RENAME),
+    (
+        "ctrl+alt+shift+t",
+        FocusContext::EditorText,
+        ids::REFACTOR_REFACTOR_THIS,
+    ),
+    ("ctrl+t", FocusContext::EditorText, ids::GIT_UPDATE_PROJECT),
     (
         "ctrl+alt+v",
         FocusContext::EditorText,
