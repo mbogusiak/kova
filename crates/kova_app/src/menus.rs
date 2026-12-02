@@ -99,7 +99,11 @@ pub fn install(cx: &mut App) {
     });
 
     cx.on_action(|action: &OpenRecentProject, cx| {
-        open_project(action.path.clone(), None, cx);
+        let path = action.path.clone();
+        let preferred = cx.active_window().map(|w| w.window_id());
+        // `Window::dispatch_action` holds the active window on GPUI's update stack; defer
+        // until the stack unwinds so `open_project` can inspect and update windows safely.
+        cx.defer(move |cx| open_project(path, preferred, cx));
     });
 
     cx.on_action(|_: &ClearRecentProjects, cx| {
@@ -146,6 +150,37 @@ pub fn broadcast_recent_projects(recent: Vec<RecentProject>, cx: &mut App) {
     cx.global_mut::<AppHostState>().recent_projects = recent;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MenuOpenProjectRoute<W> {
+    MissingDirectory { target_window: Option<W> },
+    ActivateExisting { existing: W },
+    UpdateTargetWindow { target_window: W },
+    OpenNewWindow,
+}
+
+pub(crate) fn plan_menu_open_project<Id: Copy + Eq, W: Copy>(
+    root_is_dir: bool,
+    target_window: Option<(Id, W)>,
+    existing_window: Option<(Id, W)>,
+) -> MenuOpenProjectRoute<W> {
+    if !root_is_dir {
+        return MenuOpenProjectRoute::MissingDirectory {
+            target_window: target_window.map(|(_, w)| w),
+        };
+    }
+    if let Some((existing_id, existing)) = existing_window
+        && target_window.is_none_or(|(target_id, _)| target_id != existing_id)
+    {
+        return MenuOpenProjectRoute::ActivateExisting { existing };
+    }
+    match target_window {
+        Some((_, window)) => MenuOpenProjectRoute::UpdateTargetWindow {
+            target_window: window,
+        },
+        None => MenuOpenProjectRoute::OpenNewWindow,
+    }
+}
+
 /// Routes a project open request for `root` across open windows (`KOVA-054`).
 pub fn open_project(root: PathBuf, preferred_window: Option<WindowId>, cx: &mut App) {
     crate::prune_closed_windows(cx);
@@ -160,35 +195,58 @@ pub fn open_project(root: PathBuf, preferred_window: Option<WindowId>, cx: &mut 
         let host = cx.global::<AppHostState>();
         (host.runtime.clone(), host.process_tx.clone())
     };
+    let root_is_dir = root.is_dir();
+    let existing_window = root_is_dir
+        .then(|| crate::find_window_by_project_root(&root, cx))
+        .flatten();
 
-    if !root.is_dir() {
-        spawn_recent_update(
-            &runtime,
-            &process_tx,
-            RecentProjectsUpdate::Remove(root.clone()),
-        );
-        if let Some(window) = target_window {
-            drop(window.update(cx, |shell, window, cx| {
-                shell.request_open_project(root, window, cx);
-            }));
+    match plan_menu_open_project(
+        root_is_dir,
+        target_window.map(|w| (w.window_id(), w)),
+        existing_window.map(|w| (w.window_id(), w)),
+    ) {
+        MenuOpenProjectRoute::MissingDirectory { target_window } => {
+            spawn_recent_update(
+                &runtime,
+                &process_tx,
+                RecentProjectsUpdate::Remove(root.clone()),
+            );
+            if let Some(window) = target_window
+                && let Err(err) = window.update(cx, |shell, window, cx| {
+                    shell.request_open_project(root, window, cx);
+                })
+            {
+                crate::write_stderr(&format!(
+                    "failed to update window for missing project: {err}"
+                ));
+            }
         }
-        return;
-    }
-
-    if let Some(existing) = crate::find_window_by_project_root(&root, cx)
-        && target_window.is_none_or(|target| target.window_id() != existing.window_id())
-    {
-        drop(existing.update(cx, |_, window, _| window.activate_window()));
-        spawn_recent_update(&runtime, &process_tx, RecentProjectsUpdate::Record(root));
-        return;
-    }
-
-    if let Some(window) = target_window {
-        drop(window.update(cx, |shell, window, cx| {
-            shell.request_open_project(root, window, cx);
-        }));
-    } else if crate::open_workspace_window(Some(root.clone()), cx).is_ok() {
-        spawn_recent_update(&runtime, &process_tx, RecentProjectsUpdate::Record(root));
+        MenuOpenProjectRoute::ActivateExisting { existing } => {
+            if let Err(err) = existing.update(cx, |_, window, _| window.activate_window()) {
+                crate::write_stderr(&format!("failed to activate project window: {err}"));
+            }
+            spawn_recent_update(&runtime, &process_tx, RecentProjectsUpdate::Record(root));
+        }
+        MenuOpenProjectRoute::UpdateTargetWindow { target_window } => {
+            match target_window.update(cx, |shell, window, cx| {
+                shell.request_open_project(root, window, cx);
+                shell.project().root_owned()
+            }) {
+                Ok(updated_root) => {
+                    cx.global_mut::<AppHostState>()
+                        .registry
+                        .set_project_root(target_window.window_id(), updated_root);
+                }
+                Err(err) => {
+                    crate::write_stderr(&format!("failed to open project in target window: {err}"));
+                }
+            }
+        }
+        MenuOpenProjectRoute::OpenNewWindow => {
+            if crate::open_workspace_window(Some(root.clone()), cx).is_ok() {
+                spawn_recent_update(&runtime, &process_tx, RecentProjectsUpdate::Record(root));
+            }
+        }
     }
 }
 
@@ -328,7 +386,10 @@ mod tests {
 
     use kova_core::{MAX_RECENT_PROJECTS_IN_MENU, RecentProject};
 
-    use super::{RecentProjectsUpdate, apply_recent_update, menu_slice};
+    use super::{
+        MenuOpenProjectRoute, RecentProjectsUpdate, apply_recent_update, menu_slice,
+        plan_menu_open_project,
+    };
 
     fn paths(temp: &TempDir) -> KovaPaths {
         KovaPaths::from_roots(
@@ -397,5 +458,54 @@ mod tests {
         let temp = TempDir::new().expect("tempdir");
         let missing = temp.path().join("missing");
         assert!(apply_recent_update(paths(&temp), &RecentProjectsUpdate::Record(missing)).is_err());
+    }
+
+    #[test]
+    fn plan_menu_open_project_routes_all_cases() {
+        // Missing directory removes entry and notifies target window if any.
+        assert_eq!(
+            plan_menu_open_project(false, Some((1_u64, "w1")), Some((2_u64, "w2"))),
+            MenuOpenProjectRoute::MissingDirectory {
+                target_window: Some("w1")
+            }
+        );
+        assert_eq!(
+            plan_menu_open_project::<u64, &str>(false, None, None),
+            MenuOpenProjectRoute::MissingDirectory {
+                target_window: None
+            }
+        );
+
+        // Open in another window -> activate that window instead of replacing target window.
+        assert_eq!(
+            plan_menu_open_project(true, Some((1_u64, "w1")), Some((2_u64, "w2"))),
+            MenuOpenProjectRoute::ActivateExisting { existing: "w2" }
+        );
+        assert_eq!(
+            plan_menu_open_project(true, None, Some((2_u64, "w2"))),
+            MenuOpenProjectRoute::ActivateExisting { existing: "w2" }
+        );
+
+        // Already open in the current target window -> route to target window (`request_open_project`).
+        assert_eq!(
+            plan_menu_open_project(true, Some((1_u64, "w1")), Some((1_u64, "w1"))),
+            MenuOpenProjectRoute::UpdateTargetWindow {
+                target_window: "w1"
+            }
+        );
+
+        // Different project with an open window -> route to target window.
+        assert_eq!(
+            plan_menu_open_project(true, Some((1_u64, "w1")), None),
+            MenuOpenProjectRoute::UpdateTargetWindow {
+                target_window: "w1"
+            }
+        );
+
+        // No open windows -> open a new workspace window.
+        assert_eq!(
+            plan_menu_open_project::<u64, &str>(true, None, None),
+            MenuOpenProjectRoute::OpenNewWindow
+        );
     }
 }

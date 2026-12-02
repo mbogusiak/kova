@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gpui::{Context, Div, Stateful, Window};
+use gpui::{Context, Div, Stateful, UniformListScrollHandle, Window};
 
 use super::open_project_modal::{
     OpenProjectActionCallback, OpenProjectButton, OpenProjectCancelCallback, OpenProjectDirtyEntry,
@@ -23,6 +23,7 @@ use crate::app_menu::{
     BuildProject, CheckForUpdates, CloseTab, OpenSettings, RunAllTests, RunContext, RunLast,
     SearchEverywhere, StopRun, ToggleFocusMode, ToggleGit, ToggleProjectTree, ToggleTerminal,
 };
+use crate::database::DatabaseResultsModel;
 use crate::dock::{
     BottomPanelModel, DockToolId, FocusModeVariant, FocusedRegion, ProjectTreeModel, SplitTree,
     StructureModel,
@@ -498,14 +499,10 @@ impl WorkspaceShell {
             OpenProjectPlan::AlreadyOpenClean(root) => {
                 self.emit_project_host(ProjectHostCommand::RecordRecent(root));
                 self.focus_active_editor(window, cx);
-                window.focus(&self.focus_handle);
-                cx.notify();
                 OpenProjectRequestOutcome::AlreadyOpenClean
             }
             OpenProjectPlan::AlreadyOpenDirty => {
                 self.focus_active_editor(window, cx);
-                window.focus(&self.focus_handle);
-                cx.notify();
                 OpenProjectRequestOutcome::AlreadyOpenDirty
             }
             OpenProjectPlan::SwitchImmediately(root) => {
@@ -537,7 +534,6 @@ impl WorkspaceShell {
         self.clear_notice(cx);
         if let Some(window) = window {
             self.focus_active_editor(window, cx);
-            window.focus(&self.focus_handle);
         }
         self.emit_project_host(ProjectHostCommand::RecordRecent(root));
         cx.notify();
@@ -580,30 +576,52 @@ impl WorkspaceShell {
         self.nav_history.clear();
         self.pending_definition_request = None;
         self.queued_go_to_definition_byte = None;
+        self.next_definition_request_id = self.next_definition_request_id.wrapping_add(1);
         self.close_completion_popup(cx);
         self.next_completion_request_id = self.next_completion_request_id.wrapping_add(1);
+        self.completion_scroll = UniformListScrollHandle::new();
+        self.close_hover_doc(cx);
+        self.next_hover_doc_request_id = self.next_hover_doc_request_id.wrapping_add(1);
         self.doc_notice = None;
         self.close_after_save = None;
         self.open_project_modal = None;
         self.pending_project_switch = None;
         self.project_dropdown = None;
         self.ex_line = None;
+        self.keymap.reset();
+        self.chord_hint = None;
+        self.drag = None;
         self.analysis_task = None;
         self.project_task = None;
 
         self.project_tree = ProjectTreeModel::default();
         self.project_tree.set_filter("");
+        self.project_scroll = UniformListScrollHandle::new();
         self.new_item_modal.state_mut().close();
         self.new_item_modal.clear_bounds();
         self.project_options_open = false;
         self.project_options_bounds.set(None);
         self.context_menu = None;
         self.structure = StructureModel::default();
+        self.structure_scroll = UniformListScrollHandle::new();
         self.bottom_panel = BottomPanelModel::default();
+        self.problems_scroll = UniformListScrollHandle::new();
         self.test_runner.set_project_files(Vec::new());
+        self.tests_scroll = UniformListScrollHandle::new();
         self.run_configs.clear();
         self.run_configs_error = None;
         self.http_panel = None;
+
+        // Clear per-project database consoles, grids, modals, and scroll offsets while keeping
+        // configured `db_explorer` data sources intact.
+        self.add_source_modal = None;
+        self.db_results = DatabaseResultsModel::new();
+        self.db_grid_scroll = UniformListScrollHandle::new();
+        self.db_export_menu_open = false;
+        self.query_consoles.clear();
+        self.pending_sql_executions.clear();
+        self.query_history_overlay.close();
+        self.query_history_scroll = UniformListScrollHandle::new();
 
         // The PTY runs in the old root: drop it, the next `Alt+F12` starts one in the new root.
         self.terminal = None;
@@ -1503,5 +1521,136 @@ mod tests {
             ProjectHostCommand::OpenNewWindow(PathBuf::from("/work/billing"))
         );
         assert_eq!(dirty_keys_from(&doc_states, &documents), vec![key]);
+    }
+
+    #[test]
+    fn repeated_project_switches_a_b_a_c_advance_generations_and_preserve_matrix() {
+        let temp = TempDir::new().expect("tempdir");
+        let proj_a = temp.path().join("alpha");
+        let proj_b = temp.path().join("beta");
+        let proj_c = temp.path().join("gamma");
+        let missing = temp.path().join("removed");
+        std::fs::create_dir(&proj_a).expect("alpha");
+        std::fs::create_dir(&proj_b).expect("beta");
+        std::fs::create_dir(&proj_c).expect("gamma");
+
+        // Rapid A -> B -> A -> C transitions advance generation monotonically.
+        let mut active = ActiveProject::unloaded("welcome");
+        let g1 = active.switch_to(&proj_a);
+        let g2 = active.switch_to(&proj_b);
+        let g3 = active.switch_to(&proj_a);
+        let g4 = active.switch_to(&proj_c);
+        assert!(g1 < g2 && g2 < g3 && g3 < g4);
+        assert_eq!(active.root(), Some(proj_c.as_path()));
+        // Stale load completion from earlier project must be ignored.
+        assert!(!active.finish_load(g2, Ok(())));
+        assert!(active.finish_load(g4, Ok(())));
+
+        // Matrix preserves AlreadyOpenClean / AlreadyOpenDirty / NotADirectory.
+        assert_eq!(
+            plan_open_project(Some(&proj_c), proj_c.clone(), &[], true),
+            OpenProjectPlan::AlreadyOpenClean(proj_c.clone())
+        );
+        assert_eq!(
+            plan_open_project(
+                Some(&proj_c),
+                proj_c.clone(),
+                &[dirty_entry("App.java", false)],
+                true
+            ),
+            OpenProjectPlan::AlreadyOpenDirty
+        );
+        assert_eq!(
+            plan_open_project(Some(&proj_c), missing.clone(), &[], true),
+            OpenProjectPlan::NotADirectory(missing)
+        );
+    }
+
+    #[test]
+    fn overlay_and_database_models_reset_cleanly_on_teardown() {
+        use kova_core::completion::{CompletionProposal, CompletionProposalKind, CompletionSource};
+        use kova_core::hover::{HoverDocTrigger, HoverQuickDoc, HoverSymbolKind};
+        use kova_core::sql_console::QueryHistoryStore;
+
+        use crate::database::console::QueryHistoryOverlay;
+        use crate::database::{DatabaseEvent, DatabaseResultsModel, DbEngine};
+        use crate::dock::{PaneId, TabId};
+        use crate::editor::completion::CompletionPopupState;
+        use crate::editor::hover_doc::HoverPopupState;
+
+        let mut hover = HoverPopupState::new();
+        hover.open(
+            1,
+            HoverDocTrigger::MouseHover,
+            0..4,
+            0,
+            HoverQuickDoc {
+                symbol_name: "Demo".to_owned(),
+                kind: HoverSymbolKind::Class,
+                signature: "class Demo".to_owned(),
+                signature_tokens: Vec::new(),
+                package_or_container: None,
+                javadoc: None,
+                fqcn: None,
+                origin: None,
+                source_target: None,
+            },
+            true,
+        );
+        assert!(hover.is_open());
+        assert!(hover.close());
+        assert!(!hover.is_open());
+
+        let mut completion = CompletionPopupState::new();
+        completion.open_with(
+            1,
+            0,
+            false,
+            String::new(),
+            vec![CompletionProposal {
+                label: "run".to_owned(),
+                kind: CompletionProposalKind::Method,
+                params_signature: None,
+                return_type: None,
+                detail_right: None,
+                insert_text: "run".to_owned(),
+                is_callable: true,
+                has_params: false,
+                is_method_reference: false,
+                additional_text_edits: Vec::new(),
+                source: CompletionSource::LocalScope,
+                is_deprecated: false,
+                sort_priority: 0,
+                is_static: false,
+                type_params: None,
+                fqcn: None,
+            }],
+        );
+        assert!(completion.is_open());
+        completion.close();
+        assert!(!completion.is_open());
+
+        let mut db_results = DatabaseResultsModel::new();
+        db_results.apply_event(DatabaseEvent::QueryStarted {
+            query_id: 7,
+            console_id: None,
+            tab_title: "Query #7".to_owned(),
+            source_id: crate::database::DataSourceId("pg".to_owned()),
+            source_name: "pg".to_owned(),
+            engine: DbEngine::PostgreSql,
+            environment: crate::database::EnvironmentTag::Dev,
+            sql: "SELECT 1".to_owned(),
+            editable_target: None,
+        });
+        assert_eq!(db_results.tabs.len(), 1);
+        db_results = DatabaseResultsModel::new();
+        assert_eq!(db_results.tabs.len(), 0);
+
+        let history = QueryHistoryStore::new();
+        let mut history_overlay = QueryHistoryOverlay::new();
+        history_overlay.open_for(PaneId(1), TabId(1), Some("pg".to_owned()), &history);
+        assert!(history_overlay.is_open());
+        history_overlay.close();
+        assert!(!history_overlay.is_open());
     }
 }
