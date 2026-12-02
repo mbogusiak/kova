@@ -1,10 +1,13 @@
-//! Git presentation layer (KOVA-043, KOVA-060): gutter diff markers, inline blame, the
-//! `Cmd+K` commit panel, and the Git Branches popup. All `gix` work runs in `kova_tools` on
-//! the background executor.
+//! Git presentation layer (KOVA-043, KOVA-060, KOVA-080): gutter diff markers, inline blame,
+//! the `Cmd+K` commit panel, the Git Branches popup, the Diff Viewer, the 3-way Merge
+//! Resolver and the Git Log. All `gix` work runs in `kova_tools` on the background executor.
 
 pub mod branches_popup;
 pub mod commit_panel;
+pub mod diff_viewer;
 pub mod gutter;
+pub mod log_panel;
+pub mod merge_resolver;
 
 use gpui::{App, KeyBinding};
 use kova_core::builtin_actions::ids;
@@ -16,7 +19,23 @@ pub use branches_popup::{
     BranchesRow, UnsavedFilesCheck,
 };
 pub use commit_panel::{CheckState, CommitPanel, CommitPanelEvent, CommitPanelModel, StageOp};
+pub use diff_viewer::{
+    DIFF_TAB_PREFIX, DIFF_VIEWER_KEY_CONTEXT, DiffSource, DiffViewMode, DiffViewerEvent,
+    DiffViewerModel, DiffViewerView,
+};
 pub use gutter::EditorGitState;
+pub use log_panel::{GitLogEvent, GitLogModel, GitLogPanel};
+pub use merge_resolver::{
+    MERGE_TAB_PREFIX, MergeResolverEvent, MergeResolverModel, MergeResolverView, MergeRow,
+    merge_tab_key,
+};
+
+/// Whether `key` is a virtual tab key owned by a Diff Viewer or Merge Resolver tab.
+#[must_use]
+pub fn is_git_view_key(key: &std::path::Path) -> bool {
+    let key = key.to_string_lossy();
+    key.starts_with(DIFF_TAB_PREFIX) || key.starts_with(MERGE_TAB_PREFIX)
+}
 
 /// Key context set on the workspace shell root; workspace-wide bindings apply inside it.
 pub const WORKSPACE_KEY_CONTEXT: &str = "KovaWorkspace";

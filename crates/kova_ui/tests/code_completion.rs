@@ -446,6 +446,7 @@ fn esc_dismisses_popup_and_ctrl_space_keymap_dispatches() {
                     vim_enabled,
                     editor_read_only: false,
                     sql_console_active: false,
+                    diff_viewer_active: false,
                 },
                 now,
             );
@@ -458,6 +459,7 @@ fn esc_dismisses_popup_and_ctrl_space_keymap_dispatches() {
                 vim_enabled: false,
                 editor_read_only: true,
                 sql_console_active: false,
+                diff_viewer_active: false,
             },
             now,
         );

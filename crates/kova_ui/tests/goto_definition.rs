@@ -122,6 +122,7 @@ fn keymap_vim_gd_and_read_only_tab_contract_work_together() {
         vim_enabled: false,
         editor_read_only: true,
         sql_console_active: false,
+        diff_viewer_active: false,
     };
 
     assert_eq!(

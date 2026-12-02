@@ -38,6 +38,8 @@ pub const CHORD_TIMEOUT: std::time::Duration = DEFAULT_CHORD_TIMEOUT;
 pub const VIM_ENABLED_FLAG: &str = "vim_enabled";
 /// Context flag set while an active SQL Query Console or attached SQL buffer has focus.
 pub const SQL_CONSOLE_ACTIVE_FLAG: &str = "sql_console_active";
+/// Context flag set while a Git Diff Viewer or Merge Resolver tab is active (`KOVA-080`).
+pub const DIFF_VIEWER_ACTIVE_FLAG: &str = "diff_viewer_active";
 
 /// Maps a GPUI key name onto a headless [`KeyCode`].
 fn key_code(key: &str) -> Option<KeyCode> {
@@ -306,6 +308,14 @@ pub enum ShellAction {
     DatabaseCancelQuery,
     /// Open or close the SQL Query History overlay (`KOVA-068`).
     DatabaseShowHistory,
+    /// Jump to the next diff hunk / merge conflict in the active Git view (`F7`, `KOVA-080`).
+    DiffNextChange,
+    /// Jump to the previous diff hunk / merge conflict in the active Git view (`Shift+F7`).
+    DiffPrevChange,
+    /// Show the Git Log in the *Commit* dock (`git.log`, `KOVA-080`).
+    ShowGitLog,
+    /// Open the 3-way Merge Resolver for the active conflicted file (`KOVA-080`).
+    ResolveConflicts,
     /// JVM debugger command (`KOVA-041`).
     Debug(DebugShellAction),
 }
@@ -413,6 +423,10 @@ impl ShellAction {
             ids::APP_CHECK_FOR_UPDATES => Self::CheckForUpdates,
             ids::GIT_COMMIT => Self::ToggleCommitPanel,
             ids::GIT_BRANCHES => Self::ToggleBranchesPopup,
+            ids::GIT_DIFF_NEXT_CHANGE => Self::DiffNextChange,
+            ids::GIT_DIFF_PREV_CHANGE => Self::DiffPrevChange,
+            ids::GIT_LOG => Self::ShowGitLog,
+            ids::GIT_RESOLVE_CONFLICTS => Self::ResolveConflicts,
             ids::BUILD_BUILD_PROJECT => Self::BuildProject,
             ids::RUN_RUN_CONTEXT => Self::RunContext,
             ids::RUN_RUN_LAST => Self::RunLast,
@@ -439,7 +453,7 @@ impl ShellAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(
     clippy::struct_excessive_bools,
-    reason = "three independent boolean keymap context flags"
+    reason = "four independent boolean keymap context flags"
 )]
 pub struct DispatchContext {
     /// Innermost focus context (e.g. [`FocusContext::EditorVimNormal`]).
@@ -450,6 +464,8 @@ pub struct DispatchContext {
     pub editor_read_only: bool,
     /// Whether the active editor is a SQL Query Console (or attached SQL file).
     pub sql_console_active: bool,
+    /// Whether the active tab is a Git Diff Viewer or Merge Resolver (`KOVA-080`).
+    pub diff_viewer_active: bool,
 }
 
 /// Outcome of feeding one key to the [`KeyDispatchLayer`].
@@ -482,7 +498,7 @@ pub struct KeyDispatchLayer {
     epoch: u64,
     cached_leaf: FocusContext,
     cached_stack: FocusStack,
-    cached_states: [ContextState; 8],
+    cached_states: [ContextState; 16],
     prev_shift: bool,
     prev_capslock: bool,
 }
@@ -500,22 +516,14 @@ impl KeyDispatchLayer {
     /// Creates a dispatcher over an already composed resolver (preset + user `keymap.toml`).
     #[must_use]
     pub fn with_resolver(resolver: KeymapResolver) -> Self {
-        let build_state = |vim: bool, ro: bool, sql: bool| {
+        let build_state = |idx: usize| {
             ContextState::new()
-                .with_flag(VIM_ENABLED_FLAG, vim)
-                .with_flag("editor_read_only", ro)
-                .with_flag(SQL_CONSOLE_ACTIVE_FLAG, sql)
+                .with_flag(VIM_ENABLED_FLAG, idx & 0b1000 != 0)
+                .with_flag("editor_read_only", idx & 0b0100 != 0)
+                .with_flag(SQL_CONSOLE_ACTIVE_FLAG, idx & 0b0010 != 0)
+                .with_flag(DIFF_VIEWER_ACTIVE_FLAG, idx & 0b0001 != 0)
         };
-        let cached_states = [
-            build_state(false, false, false),
-            build_state(false, false, true),
-            build_state(false, true, false),
-            build_state(false, true, true),
-            build_state(true, false, false),
-            build_state(true, false, true),
-            build_state(true, true, false),
-            build_state(true, true, true),
-        ];
+        let cached_states = std::array::from_fn(build_state);
         Self {
             resolver,
             session: KeymapSession::new().with_chord_timeout(CHORD_TIMEOUT),
@@ -529,9 +537,10 @@ impl KeyDispatchLayer {
     }
 
     const fn state_index(ctx: DispatchContext) -> usize {
-        ((ctx.vim_enabled as usize) << 2)
-            | ((ctx.editor_read_only as usize) << 1)
-            | (ctx.sql_console_active as usize)
+        ((ctx.vim_enabled as usize) << 3)
+            | ((ctx.editor_read_only as usize) << 2)
+            | ((ctx.sql_console_active as usize) << 1)
+            | (ctx.diff_viewer_active as usize)
     }
 
     /// Target platform of the underlying resolver.
@@ -775,6 +784,7 @@ mod tests {
             vim_enabled,
             editor_read_only: false,
             sql_console_active: false,
+            diff_viewer_active: false,
         }
     }
 
@@ -1152,6 +1162,10 @@ mod tests {
             ids::TOOL_WINDOW_HIDE_ALL,
             ids::GIT_COMMIT,
             ids::GIT_BRANCHES,
+            ids::GIT_DIFF_NEXT_CHANGE,
+            ids::GIT_DIFF_PREV_CHANGE,
+            ids::GIT_LOG,
+            ids::GIT_RESOLVE_CONFLICTS,
             ids::NAVIGATION_GO_TO_DECLARATION,
             ids::NAVIGATION_BACK,
             ids::NAVIGATION_FORWARD,
@@ -1413,6 +1427,7 @@ mod tests {
             vim_enabled: false,
             editor_read_only: true,
             sql_console_active: false,
+            diff_viewer_active: false,
         };
         assert_eq!(
             mac.dispatch(shortcut_stroke(&ks("cmd-b")).unwrap(), ro_ctx, now),
@@ -1550,6 +1565,7 @@ mod tests {
             vim_enabled: false,
             editor_read_only: true,
             sql_console_active: false,
+            diff_viewer_active: false,
         };
         for shortcut in [
             "alt-up",
@@ -1695,12 +1711,14 @@ mod tests {
                 vim_enabled: false,
                 editor_read_only: false,
                 sql_console_active: true,
+                diff_viewer_active: false,
             };
             let non_sql_ctx = DispatchContext {
                 leaf: FocusContext::EditorText,
                 vim_enabled: false,
                 editor_read_only: false,
                 sql_console_active: false,
+                diff_viewer_active: false,
             };
 
             assert_eq!(

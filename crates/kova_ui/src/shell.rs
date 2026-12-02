@@ -55,6 +55,7 @@ mod database;
 mod debug;
 mod diagnostics;
 mod git;
+mod git_views;
 mod hover_doc;
 mod open_project_modal;
 mod parameter_info;
@@ -133,7 +134,9 @@ use crate::editor::quick_fix::QuickFixPopupState;
 use crate::editor::syntax::{EditorSyntax, RunEntryPointRequested};
 use crate::editor::vim::VimKeyResult;
 use crate::editor::{EditorEvent, EditorView, SharedBuffer, is_go_to_def_modifiers};
-use crate::git::{BranchesPopup, CommitPanel};
+use crate::git::{
+    BranchesPopup, CommitPanel, DiffViewerView, GitLogPanel, MergeResolverView, is_git_view_key,
+};
 use crate::http_runner::HttpResponseView;
 use crate::keymap::{
     CHORD_TIMEOUT, DispatchContext, DispatchOutcome, ExCommand, ExCommandLine, ExLineEvent,
@@ -162,6 +165,7 @@ use crate::test_runner::{
     TestRunRequest, TestRunSink, TestRunnerAction, TestRunnerColors, TestRunnerModel,
 };
 use crate::theme::{KovaTheme, hsla_from_rgba};
+use git_views::CommitDockTab;
 use kova_config::{
     KovaSettings, ProjectConfigDocument, RunConfigKind, RunConfiguration, SettingsDocument,
 };
@@ -455,6 +459,10 @@ struct PaneState {
     subscriptions: HashMap<TabId, Subscription>,
     markdown_modes: HashMap<TabId, MarkdownViewMode>,
     markdown_previews: HashMap<TabId, MarkdownPreviewEntry>,
+    /// Git Diff Viewer tabs (`KOVA-080`).
+    diff_views: HashMap<TabId, (Entity<DiffViewerView>, Subscription)>,
+    /// 3-way Merge Resolver tabs (`KOVA-080`).
+    merge_views: HashMap<TabId, (Entity<MergeResolverView>, Subscription)>,
 }
 
 impl PaneState {
@@ -465,6 +473,8 @@ impl PaneState {
             subscriptions: HashMap::new(),
             markdown_modes: HashMap::new(),
             markdown_previews: HashMap::new(),
+            diff_views: HashMap::new(),
+            merge_views: HashMap::new(),
         }
     }
 
@@ -503,6 +513,8 @@ impl PaneState {
         self.subscriptions.remove(&tab);
         self.markdown_modes.remove(&tab);
         self.markdown_previews.remove(&tab);
+        self.diff_views.remove(&tab);
+        self.merge_views.remove(&tab);
     }
 }
 
@@ -676,6 +688,10 @@ pub struct WorkspaceShell {
     branches_popup: Option<(Entity<BranchesPopup>, Subscription)>,
     /// Whether the *Git Branches* modal overlay is open.
     branches_popup_open: bool,
+    /// *Git Log* panel of the *Commit* dock and its subscription (`KOVA-080`).
+    git_log_panel: Option<(Entity<GitLogPanel>, Subscription)>,
+    /// Active `Changes | Log` tab of the *Commit* dock (`KOVA-080`).
+    commit_dock_tab: CommitDockTab,
     /// Background task reloading unmodified open files after a branch change (`KOVA-060`).
     branch_reload_task: Option<Task<()>>,
     /// *Search Everywhere* (`Shift+Shift`) modal overlay (`KOVA-050`).
@@ -917,6 +933,8 @@ impl WorkspaceShell {
             commit_panel_open: false,
             branches_popup: None,
             branches_popup_open: false,
+            git_log_panel: None,
+            commit_dock_tab: CommitDockTab::default(),
             branch_reload_task: None,
             search_everywhere: SearchEverywhereModal::new(cx.focus_handle()),
             find_in_files: FindInFilesModal::new(cx.focus_handle()),
@@ -2097,6 +2115,10 @@ impl WorkspaceShell {
     pub(crate) fn focus_active_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.dock_layout
             .focus(FocusedRegion::EditorPane(self.active_pane));
+        if self.focus_active_git_view(window, cx) {
+            cx.notify();
+            return;
+        }
         if let Some(pane) = self.panes.get(&self.active_pane) {
             if pane.active_markdown_mode() == Some(MarkdownViewMode::Preview)
                 && let Some(preview) = pane.active_markdown_preview()
@@ -2630,7 +2652,7 @@ impl WorkspaceShell {
 
     /// Recomputes the tab dirty marker of `key` in every pane from its saved revision.
     fn sync_dirty_flag(&mut self, key: &Path) {
-        if key.to_string_lossy().starts_with("kova-console://") {
+        if key.to_string_lossy().starts_with("kova-console://") || is_git_view_key(key) {
             return;
         }
         let dirty = match (self.doc_states.get(key), self.documents.get(key)) {
@@ -2803,6 +2825,9 @@ impl WorkspaceShell {
         let Some(key) = self.active_document_key() else {
             return;
         };
+        if is_git_view_key(&key) {
+            return;
+        }
         if self.read_only_docs.contains(&key) {
             self.doc_notice = Some((StatusKind::Warning, "Document is read-only".to_owned()));
             cx.notify();
@@ -3052,6 +3077,7 @@ impl WorkspaceShell {
                 vim_enabled: self.vim_enabled,
                 editor_read_only,
                 sql_console_active,
+                diff_viewer_active: self.git_view_active(),
             },
         )
     }
@@ -3102,6 +3128,7 @@ impl WorkspaceShell {
                 vim_enabled: self.vim_enabled,
                 editor_read_only: false,
                 sql_console_active: false,
+                diff_viewer_active: false,
             }
         } else {
             self.active_editor_and_dispatch_context(window, cx).1
@@ -3479,6 +3506,10 @@ impl WorkspaceShell {
             ShellAction::CheckForUpdates => self.trigger_check_for_updates(window, cx),
             ShellAction::ToggleCommitPanel => self.toggle_commit_panel(window, cx),
             ShellAction::ToggleBranchesPopup => self.toggle_branches_popup(window, cx),
+            ShellAction::DiffNextChange => self.git_view_navigate(true, cx),
+            ShellAction::DiffPrevChange => self.git_view_navigate(false, cx),
+            ShellAction::ShowGitLog => self.show_git_log(window, cx),
+            ShellAction::ResolveConflicts => self.resolve_conflicts_action(window, cx),
             ShellAction::GoToDefinition => self.go_to_definition_at(None, window, cx),
             ShellAction::CompleteBasic => {
                 self.trigger_completion(CompletionTriggerKind::Invoked, cx);
@@ -7371,90 +7402,96 @@ impl WorkspaceShell {
             Some((path.clone(), console))
         });
 
-        let content: AnyElement = match (
-            pane.active_editor(),
-            pane.active_markdown_mode(),
-            pane.active_markdown_preview(),
-        ) {
-            (Some(editor), Some(MarkdownViewMode::Split), Some(preview)) => div()
-                .flex_1()
-                .size_full()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .flex()
-                .flex_row()
-                .child(
-                    div()
-                        .w(relative(0.5))
-                        .h_full()
-                        .min_w(px(0.0))
-                        .min_h(px(0.0))
-                        .overflow_hidden()
-                        .child(editor.clone()),
-                )
-                .child(div().w(px(1.0)).h_full().flex_none().bg(p.border_subtle))
-                .child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .min_w(px(0.0))
-                        .min_h(px(0.0))
-                        .overflow_hidden()
-                        .child(preview.clone()),
-                )
-                .into_any_element(),
-            (_, Some(MarkdownViewMode::Preview), Some(preview)) => div()
-                .flex_1()
-                .w_full()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .overflow_hidden()
-                .child(preview.clone())
-                .into_any_element(),
-            (Some(editor), _, _) => {
-                if let (Some(tab_id), Some((console_path, console))) =
-                    (active_tab_id, active_console_pair)
-                {
-                    let header = render_console_header(
-                        pane_id,
-                        tab_id,
-                        console,
-                        &self.db_explorer,
-                        cx.global::<KovaTheme>(),
-                        move |action, shell, _window, cx| {
-                            shell.handle_console_header_action(&console_path, action, cx);
-                        },
-                        cx,
-                    );
-                    div()
-                        .flex_1()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .min_h(px(0.0))
-                        .flex()
-                        .flex_col()
-                        .child(header)
-                        .child(
-                            div()
-                                .flex_1()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .min_h(px(0.0))
-                                .child(editor.clone()),
-                        )
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex_1()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .min_h(px(0.0))
-                        .child(editor.clone())
+        let content: AnyElement = if let Some(view) = Self::render_git_view(pane) {
+            view
+        } else {
+            match (
+                pane.active_editor(),
+                pane.active_markdown_mode(),
+                pane.active_markdown_preview(),
+            ) {
+                (Some(editor), Some(MarkdownViewMode::Split), Some(preview)) => div()
+                    .flex_1()
+                    .size_full()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .child(
+                        div()
+                            .w(relative(0.5))
+                            .h_full()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .overflow_hidden()
+                            .child(editor.clone()),
+                    )
+                    .child(div().w(px(1.0)).h_full().flex_none().bg(p.border_subtle))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .overflow_hidden()
+                            .child(preview.clone()),
+                    )
+                    .into_any_element(),
+                (_, Some(MarkdownViewMode::Preview), Some(preview)) => div()
+                    .flex_1()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .child(preview.clone())
+                    .into_any_element(),
+                (Some(editor), _, _) => {
+                    if let (Some(tab_id), Some((console_path, console))) =
+                        (active_tab_id, active_console_pair)
+                    {
+                        let header = render_console_header(
+                            pane_id,
+                            tab_id,
+                            console,
+                            &self.db_explorer,
+                            cx.global::<KovaTheme>(),
+                            move |action, shell, _window, cx| {
+                                shell.handle_console_header_action(&console_path, action, cx);
+                            },
+                            cx,
+                        );
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(header)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .min_h(px(0.0))
+                                    .child(editor.clone()),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .child(editor.clone())
+                            .into_any_element()
+                    }
+                }
+                (None, _, _) => {
+                    placeholder("No open files — pick one in the Project dock (Alt+1).", p)
                         .into_any_element()
                 }
             }
-            (None, _, _) => placeholder("No open files — pick one in the Project dock (Alt+1).", p)
-                .into_any_element(),
         };
 
         base.child(tab_bar).child(content)
