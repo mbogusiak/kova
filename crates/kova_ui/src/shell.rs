@@ -823,6 +823,7 @@ pub struct WorkspaceShell {
     project_options_btn_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Floating right-click context menu overlay (`KOVA-063`).
     context_menu: Option<ContextMenuState>,
+    git_context_prompt: Option<context_menu::GitPromptState>,
     /// Automatically reveal the active editor file in the `Project` tree when switching tabs.
     always_select_opened_file: bool,
     /// Draw vertical indent guide lines inside the `Project` tree (off by default).
@@ -1051,6 +1052,7 @@ impl WorkspaceShell {
             project_options_bounds: Rc::new(Cell::new(None)),
             project_options_btn_bounds: Rc::new(Cell::new(None)),
             context_menu: None,
+            git_context_prompt: None,
             always_select_opened_file: false,
             show_indent_guides: false,
             db_explorer: DatabaseExplorerModel::new(),
@@ -3383,6 +3385,9 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) -> bool {
         if self.handle_project_dropdown_key(keystroke, window, cx) {
+            return true;
+        }
+        if self.handle_git_prompt_key(keystroke, window, cx) {
             return true;
         }
         if self.handle_context_menu_key(keystroke, window, cx) {
@@ -8392,6 +8397,10 @@ impl WorkspaceShell {
             None => root,
         };
         let root = match self.render_context_menu_overlay(p, cx) {
+            Some(overlay) => root.child(overlay),
+            None => root,
+        };
+        let root = match self.render_git_prompt_overlay(p, cx) {
             Some(overlay) => root.child(overlay),
             None => root,
         };

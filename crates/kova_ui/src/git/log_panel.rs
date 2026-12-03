@@ -146,6 +146,8 @@ pub enum GitLogEvent {
 pub struct GitLogPanel {
     model: GitLogModel,
     repo: Option<Arc<GitRepository>>,
+    filter_path: Option<String>,
+    filter_selection: Option<String>,
     scroll: UniformListScrollHandle,
     epoch: u64,
     load_task: Option<Task<()>>,
@@ -170,6 +172,8 @@ impl GitLogPanel {
         Self {
             model: GitLogModel::new(),
             repo: None,
+            filter_path: None,
+            filter_selection: None,
             scroll: UniformListScrollHandle::new(),
             epoch: 0,
             load_task: None,
@@ -190,6 +194,19 @@ impl GitLogPanel {
         self.refresh(cx);
     }
 
+    /// Filters the Log tab to a file and optional selected text, then reloads it.
+    pub fn set_path_filter(
+        &mut self,
+        path: Option<String>,
+        selection: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.filter_path = path;
+        self.filter_selection = selection;
+        self.model = GitLogModel::new();
+        self.refresh(cx);
+    }
+
     /// Reloads the first page of history.
     pub fn refresh(&mut self, cx: &mut Context<'_, Self>) {
         self.load_page(0, cx);
@@ -203,9 +220,15 @@ impl GitLogPanel {
         self.model.begin_load();
         self.epoch = self.epoch.wrapping_add(1);
         let epoch = self.epoch;
-        let job = cx
-            .background_executor()
-            .spawn(async move { repo.commit_log(LOG_PAGE_SIZE, offset) });
+        let filter_path = self.filter_path.clone();
+        let filter_selection = self.filter_selection.clone();
+        let job = cx.background_executor().spawn(async move {
+            if let Some(path) = filter_path {
+                repo.commit_log_for_path(&path, filter_selection.as_deref(), LOG_PAGE_SIZE, offset)
+            } else {
+                repo.commit_log(LOG_PAGE_SIZE, offset)
+            }
+        });
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ignored = this.update(cx, |panel, cx| {

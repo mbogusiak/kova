@@ -677,6 +677,12 @@ impl BranchesPopup {
         cx.notify();
     }
 
+    /// Switches the open popup directly to its new-branch input.
+    pub fn enter_new_branch(&mut self, cx: &mut Context<'_, Self>) {
+        self.model.enter_new_branch_mode();
+        cx.notify();
+    }
+
     /// Closes the popup and drops transient state.
     pub fn close(&mut self, cx: &mut Context<'_, Self>) {
         self.refresh_epoch = self.refresh_epoch.wrapping_add(1);
