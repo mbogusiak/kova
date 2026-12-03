@@ -14,6 +14,7 @@ pub mod blame;
 pub mod branches;
 pub mod commit;
 pub mod conflict;
+pub mod context_ops;
 pub mod diff;
 mod error;
 pub mod log;
@@ -26,6 +27,7 @@ pub use conflict::{
     ConflictBlock, ConflictChoice, ConflictStages, MergeHunk, MergeModel, MergeResultLine,
     parse_conflicts,
 };
+pub use context_ops::GitContextOperation;
 pub use diff::{
     DiffHunk, DiffLine, DiffLineKind, DiffTarget, FileDiff, GutterHunk, IntralineSpan,
     LineChangeKind, SideBySideCell, SideBySideRow, UnifiedDiffRow, apply_hunk, base_line_for,

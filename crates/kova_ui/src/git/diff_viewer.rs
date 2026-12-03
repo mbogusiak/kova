@@ -57,6 +57,15 @@ impl DiffViewMode {
 /// What a [`DiffViewerModel`] compares.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DiffSource {
+    /// A named revision against the current working-tree file (read-only).
+    Revision {
+        /// Repository-relative path.
+        path: String,
+        /// Full commit ID.
+        revision: String,
+        /// Short display label.
+        label: String,
+    },
     /// Unstaged changes of `path`: the index entry against the working-tree file.
     LocalChanges {
         /// Repository-relative path.
@@ -83,7 +92,10 @@ impl DiffSource {
     #[must_use]
     pub fn path(&self) -> &str {
         match self {
-            Self::LocalChanges { path } | Self::Staged { path } | Self::Commit { path, .. } => path,
+            Self::LocalChanges { path }
+            | Self::Staged { path }
+            | Self::Commit { path, .. }
+            | Self::Revision { path, .. } => path,
         }
     }
 
@@ -91,6 +103,9 @@ impl DiffSource {
     #[must_use]
     pub fn target(&self) -> DiffTarget {
         match self {
+            Self::Revision { revision, .. } => DiffTarget::RevisionVsWorktree {
+                revision: revision.clone(),
+            },
             Self::LocalChanges { .. } => DiffTarget::IndexVsWorktree,
             Self::Staged { .. } => DiffTarget::HeadVsIndex,
             Self::Commit {
@@ -106,6 +121,7 @@ impl DiffSource {
     #[must_use]
     pub fn revisions_label(&self) -> String {
         match self {
+            Self::Revision { label, .. } => format!("{label} ↔ Working Tree"),
             Self::LocalChanges { .. } => "Index ↔ Working Tree".to_owned(),
             Self::Staged { .. } => "HEAD ↔ Index".to_owned(),
             Self::Commit { short_id, .. } => format!("{short_id}^ ↔ {short_id}"),
@@ -122,6 +138,9 @@ impl DiffSource {
     #[must_use]
     pub fn tab_key(&self) -> String {
         match self {
+            Self::Revision { revision, path, .. } => {
+                format!("{DIFF_TAB_PREFIX}revision/{revision}/{path}")
+            }
             Self::LocalChanges { path } => format!("{DIFF_TAB_PREFIX}local/{path}"),
             Self::Staged { path } => format!("{DIFF_TAB_PREFIX}staged/{path}"),
             Self::Commit {
@@ -135,6 +154,7 @@ impl DiffSource {
     pub fn tab_title(&self) -> String {
         let name = self.path().rsplit('/').next().unwrap_or(self.path());
         match self {
+            Self::Revision { label, .. } => format!("{name} @ {label}"),
             Self::LocalChanges { .. } => format!("{name} (diff)"),
             Self::Staged { .. } => format!("{name} (staged)"),
             Self::Commit { short_id, .. } => format!("{name} @ {short_id}"),

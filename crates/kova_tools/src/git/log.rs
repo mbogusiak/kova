@@ -105,6 +105,45 @@ impl GitRepository {
         Ok(entries)
     }
 
+    /// Reads the history of one file, optionally limiting commits to selected text changes.
+    ///
+    /// # Errors
+    /// Fails when the path or commit metadata cannot be read.
+    pub fn commit_log_for_path(
+        &self,
+        path: impl AsRef<Path>,
+        selection: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> GitResult<Vec<CommitLogEntry>> {
+        let ids = self.file_history_for_selection(path, selection, limit, offset)?;
+        let repo = self.local();
+        let refs_by_commit = collect_refs_by_commit(&repo)?;
+        let mut entries = Vec::with_capacity(ids.len());
+        for id in ids {
+            let object_id = gix::ObjectId::from_hex(id.as_bytes()).map_err(GitError::gix)?;
+            let commit = repo.find_commit(object_id).map_err(GitError::gix)?;
+            let author = commit.author().map_err(GitError::gix)?;
+            let time = author.time().map_err(GitError::gix)?;
+            let message = commit.message().map_err(GitError::gix)?;
+            let short_id = id.get(..7).unwrap_or(&id).to_owned();
+            let parent_ids = commit.parent_ids().map(|pid| pid.to_string()).collect();
+            let refs = refs_by_commit.get(&object_id).cloned().unwrap_or_default();
+            entries.push(CommitLogEntry {
+                id,
+                short_id,
+                summary: message.summary().to_str_lossy().into_owned(),
+                author: author.name.to_str_lossy().into_owned(),
+                email: author.email.to_str_lossy().into_owned(),
+                time_seconds: time.seconds,
+                utc_offset_seconds: time.offset,
+                parent_ids,
+                refs,
+            });
+        }
+        Ok(entries)
+    }
+
     /// Lists files changed in `commit_id` compared to its first parent (or empty tree for root
     /// commits).
     ///

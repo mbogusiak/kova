@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::controls::TextInputState;
+use crate::git::DiffSource;
 use gpui::{
     Bounds, ClickEvent, ClipboardItem, Context, Div, InteractiveElement as _, Keystroke,
     MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Stateful,
@@ -18,6 +20,7 @@ use kova_syntax::{
     EntryPoint, EntryPointKind, LanguageRegistry, SyntaxEngine, SyntaxEngineConfig,
     detect_entry_points, detect_language,
 };
+use kova_tools::git::GitContextOperation;
 
 use super::{NewEntryKind, Palette, WorkspaceShell, line_comment_prefix};
 use crate::database::explorer::{DB_JUMP_TO_DATA_LIMIT, DbNodeKey};
@@ -51,6 +54,8 @@ pub(super) enum ContextMenuIcon {
     Run,
     /// Debugger bug glyph (`Debug`).
     Debug,
+    /// Git operation glyph.
+    Git,
     /// Empty leading gutter slot (keeps action labels aligned).
     None,
 }
@@ -58,6 +63,10 @@ pub(super) enum ContextMenuIcon {
 /// Concrete action triggered by clicking or pressing `Enter` on a context-menu row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ContextMenuAction {
+    /// Opens the Git submenu for the clicked target.
+    OpenGitSubmenu(GitContextTarget),
+    /// Runs an entry from the Git submenu.
+    Git(GitContextCommand, GitContextTarget),
     /// Run a detected entry point (`JvmTestMethod`, `JvmTestClass`, `main`, `.http`).
     RunEntryPoint(EntryPoint),
     /// Debug a detected JVM entry point (`JvmTestMethod`, `JvmTestClass`, `main`).
@@ -185,6 +194,187 @@ pub(super) enum ContextMenuAction {
     DbGridAddRow,
     /// Mark selected rows for deletion (or remove inserted draft rows).
     DbGridDeleteRows,
+}
+
+/// Repository-relative target captured when the parent menu opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct GitContextTarget {
+    path: Option<String>,
+    selection: Option<String>,
+}
+
+/// Git submenu commands in reference-screen order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GitContextCommand {
+    CommitFile,
+    Add,
+    Blame,
+    ShowDiff,
+    CompareRevision,
+    CompareBranch,
+    ShowHistory,
+    ShowSelectionHistory,
+    ShowCurrentRevision,
+    Rollback,
+    Push,
+    Pull,
+    Fetch,
+    Merge,
+    Rebase,
+    Branches,
+    NewBranch,
+    Stash,
+    Unstash,
+}
+
+const GIT_MENU_ROWS: &[(GitContextCommand, &str, &str, Option<&str>)] = &[
+    (
+        GitContextCommand::CommitFile,
+        "commit-file",
+        "Commit File...",
+        None,
+    ),
+    (GitContextCommand::Add, "add", "Add", Some("⌥⌘A")),
+    (
+        GitContextCommand::Blame,
+        "blame",
+        "Annotate with Git Blame",
+        None,
+    ),
+    (
+        GitContextCommand::ShowDiff,
+        "show-diff",
+        "Show Diff",
+        Some("⌘D"),
+    ),
+    (
+        GitContextCommand::CompareRevision,
+        "compare-revision",
+        "Compare with Revision...",
+        None,
+    ),
+    (
+        GitContextCommand::CompareBranch,
+        "compare-branch",
+        "Compare with Branch or Tag...",
+        None,
+    ),
+    (
+        GitContextCommand::ShowHistory,
+        "show-history",
+        "Show History",
+        None,
+    ),
+    (
+        GitContextCommand::ShowSelectionHistory,
+        "selection-history",
+        "Show History for Selection...",
+        None,
+    ),
+    (
+        GitContextCommand::ShowCurrentRevision,
+        "current-revision",
+        "Show Current Revision",
+        None,
+    ),
+    (
+        GitContextCommand::Rollback,
+        "rollback",
+        "Rollback...",
+        Some("⌥⌘Z"),
+    ),
+    (GitContextCommand::Push, "push", "Push...", Some("⇧⌘K")),
+    (GitContextCommand::Pull, "pull", "Pull...", None),
+    (GitContextCommand::Fetch, "fetch", "Fetch", None),
+    (GitContextCommand::Merge, "merge", "Merge...", None),
+    (GitContextCommand::Rebase, "rebase", "Rebase...", None),
+    (GitContextCommand::Branches, "branches", "Branches...", None),
+    (
+        GitContextCommand::NewBranch,
+        "new-branch",
+        "New Branch...",
+        Some("⌥⌘N"),
+    ),
+    (GitContextCommand::Stash, "stash", "Stash Changes...", None),
+    (
+        GitContextCommand::Unstash,
+        "unstash",
+        "Unstash Changes...",
+        None,
+    ),
+];
+
+fn build_git_submenu(target: &GitContextTarget, macos: bool) -> Vec<ContextMenuItem> {
+    let mut items = Vec::new();
+    for (command, id, label, mac_shortcut) in GIT_MENU_ROWS {
+        if matches!(
+            command,
+            GitContextCommand::Blame
+                | GitContextCommand::Push
+                | GitContextCommand::Merge
+                | GitContextCommand::Branches
+                | GitContextCommand::Stash
+        ) {
+            items.push(ContextMenuItem::Separator);
+        }
+        let file_required = matches!(
+            command,
+            GitContextCommand::CommitFile
+                | GitContextCommand::Add
+                | GitContextCommand::Blame
+                | GitContextCommand::ShowDiff
+                | GitContextCommand::CompareRevision
+                | GitContextCommand::CompareBranch
+                | GitContextCommand::ShowHistory
+                | GitContextCommand::ShowSelectionHistory
+                | GitContextCommand::ShowCurrentRevision
+                | GitContextCommand::Rollback
+        );
+        items.push(ContextMenuItem::Action {
+            id,
+            icon: ContextMenuIcon::Git,
+            label: (*label).to_owned(),
+            shortcut: if macos { *mac_shortcut } else { None },
+            enabled: (!file_required || target.path.is_some())
+                && (*command != GitContextCommand::ShowSelectionHistory
+                    || target.selection.is_some()),
+            action: ContextMenuAction::Git(*command, target.clone()),
+        });
+    }
+    items
+}
+
+fn git_parent_item(target: GitContextTarget) -> ContextMenuItem {
+    ContextMenuItem::Action {
+        id: "git-submenu",
+        icon: ContextMenuIcon::Git,
+        label: "Git  ›".to_owned(),
+        shortcut: None,
+        enabled: true,
+        action: ContextMenuAction::OpenGitSubmenu(target),
+    }
+}
+
+/// One focused text prompt for an operation requiring a revision, branch, or message.
+#[derive(Debug, Clone)]
+pub(super) struct GitPromptState {
+    command: GitContextCommand,
+    target: GitContextTarget,
+    input: TextInputState,
+}
+
+impl GitPromptState {
+    fn title(&self) -> &'static str {
+        match self.command {
+            GitContextCommand::CompareRevision => "Compare with Revision",
+            GitContextCommand::CompareBranch => "Compare with Branch or Tag",
+            GitContextCommand::Merge => "Merge Branch or Tag",
+            GitContextCommand::Rebase => "Rebase onto Branch or Tag",
+            GitContextCommand::Stash => "Stash Changes (optional message)",
+            GitContextCommand::Rollback => "Rollback Changes (type ROLLBACK)",
+            _ => "Git",
+        }
+    }
 }
 
 /// Single entry inside a [`ContextMenuModel`].
@@ -1122,6 +1312,8 @@ impl ContextMenuModel {
 pub(super) struct ContextMenuState {
     model: ContextMenuModel,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    submenu: Option<ContextMenuModel>,
+    submenu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl ContextMenuState {
@@ -1129,6 +1321,8 @@ impl ContextMenuState {
         Self {
             model,
             bounds: Rc::new(Cell::new(None)),
+            submenu: None,
+            submenu_bounds: Rc::new(Cell::new(None)),
         }
     }
 }
@@ -1154,7 +1348,7 @@ impl WorkspaceShell {
             .and_then(|item| item.text())
             .is_some_and(|text| !text.is_empty());
 
-        let items = {
+        let mut items = {
             let ed = editor.read(cx);
             let enclosing = ed
                 .syntax()
@@ -1168,6 +1362,19 @@ impl WorkspaceShell {
                 macos: cfg!(target_os = "macos"),
             })
         };
+        if let (Some(repo), Some(key)) = (self.git_repo.as_ref(), self.active_document_key()) {
+            let path = self
+                .disk_path_for_key(&key)
+                .and_then(|disk| repo.relative_path(disk).ok());
+            if let Some(path) = path {
+                let selection = editor.read(cx).primary_selection_text();
+                items.push(ContextMenuItem::Separator);
+                items.push(git_parent_item(GitContextTarget {
+                    path: Some(path),
+                    selection,
+                }));
+            }
+        }
         self.context_menu = Some(ContextMenuState::new(ContextMenuModel::new(
             (f32::from(position.x), f32::from(position.y)),
             items,
@@ -1228,7 +1435,8 @@ impl WorkspaceShell {
         } else {
             is_test_file_path(&node.path) || self.open_syntax_has_tests(&node.path, cx)
         };
-        let items = build_project_tree_context_menu(
+        let rel_path = node.path.clone();
+        let mut items = build_project_tree_context_menu(
             node.path,
             &node.name,
             is_dir,
@@ -1236,6 +1444,14 @@ impl WorkspaceShell {
             cfg!(target_os = "macos"),
             cfg!(target_os = "windows"),
         );
+        if let (Some(repo), Some(root)) = (self.git_repo.as_ref(), self.project.root()) {
+            let path = repo.relative_path(root.join(rel_path)).ok();
+            items.push(ContextMenuItem::Separator);
+            items.push(git_parent_item(GitContextTarget {
+                path,
+                selection: None,
+            }));
+        }
         self.context_menu = Some(ContextMenuState::new(ContextMenuModel::new(
             (f32::from(position.x), f32::from(position.y)),
             items,
@@ -1289,6 +1505,471 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    fn open_git_submenu(&mut self, target: &GitContextTarget, cx: &mut Context<'_, Self>) {
+        let Some(state) = self.context_menu.as_mut() else {
+            return;
+        };
+        let parent_height = state.model.estimated_height();
+        let (x, y) = compute_context_menu_origin(
+            state.model.anchor_px(),
+            CONTEXT_MENU_WIDTH_PX,
+            parent_height,
+            self.viewport_px,
+        );
+        let index = state
+            .model
+            .items()
+            .iter()
+            .position(|item| {
+                matches!(
+                    item,
+                    ContextMenuItem::Action {
+                        action: ContextMenuAction::OpenGitSubmenu(_),
+                        ..
+                    }
+                )
+            })
+            .unwrap_or(0);
+        let preceding: f32 = state.model.items()[..index]
+            .iter()
+            .map(|item| match item {
+                ContextMenuItem::Action { .. } => CONTEXT_MENU_ROW_HEIGHT_PX,
+                ContextMenuItem::Separator => CONTEXT_MENU_SEPARATOR_HEIGHT_PX,
+            })
+            .sum();
+        let items = build_git_submenu(target, cfg!(target_os = "macos"));
+        let submenu_height = ContextMenuModel::new((0.0, 0.0), items.clone()).estimated_height();
+        let available_right = self.viewport_px.0 - x - CONTEXT_MENU_WIDTH_PX;
+        let submenu_x = if available_right >= CONTEXT_MENU_WIDTH_PX + CONTEXT_MENU_EDGE_MARGIN_PX {
+            x + CONTEXT_MENU_WIDTH_PX - 2.0
+        } else {
+            (x - CONTEXT_MENU_WIDTH_PX + 2.0).max(CONTEXT_MENU_EDGE_MARGIN_PX)
+        };
+        let submenu_y = (y + CONTEXT_MENU_PADDING_PX + preceding).min(
+            (self.viewport_px.1 - submenu_height - CONTEXT_MENU_EDGE_MARGIN_PX)
+                .max(CONTEXT_MENU_EDGE_MARGIN_PX),
+        );
+        state.submenu = Some(ContextMenuModel::new((submenu_x, submenu_y), items));
+        cx.notify();
+    }
+
+    fn open_git_prompt(
+        &mut self,
+        command: GitContextCommand,
+        target: GitContextTarget,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.git_context_prompt = Some(GitPromptState {
+            command,
+            target,
+            input: TextInputState::default(),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn handle_git_prompt_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let Some(prompt) = self.git_context_prompt.as_mut() else {
+            return false;
+        };
+        let mods = keystroke.modifiers;
+        if !mods.platform && !mods.control && !mods.alt && keystroke.key == "escape" {
+            self.git_context_prompt = None;
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
+        if !mods.platform && !mods.control && !mods.alt && keystroke.key == "enter" {
+            self.submit_git_prompt(window, cx);
+            cx.stop_propagation();
+            return true;
+        }
+        if (mods.platform || mods.control) && !mods.alt && keystroke.key == "a" {
+            prompt.input.select_all();
+        } else if (mods.platform || mods.control) && !mods.alt && keystroke.key == "v" {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                prompt.input.paste(&text);
+            }
+        } else if !mods.platform && !mods.control {
+            if let Some(text) = keystroke.key_char.as_deref() {
+                prompt.input.insert(text);
+            } else {
+                prompt.input.handle_named_key(&keystroke.key);
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    fn submit_git_prompt(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(prompt) = self.git_context_prompt.take() else {
+            return;
+        };
+        let value = prompt.input.text().trim().to_owned();
+        self.execute_git_context_with_input(prompt.command, prompt.target, value, window, cx);
+    }
+
+    pub(super) fn render_git_prompt_overlay(
+        &self,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> Option<Stateful<Div>> {
+        let prompt = self.git_context_prompt.as_ref()?;
+        let theme = cx.global::<KovaTheme>();
+        let (before, after) = prompt.input.split_at_cursor();
+        let input = div()
+            .h(px(32.0))
+            .w_full()
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .bg(hsla_from_rgba(theme.surfaces().elevated))
+            .border_1()
+            .border_color(p.border_subtle)
+            .child(before.to_owned())
+            .child(div().w(px(2.0)).h(px(16.0)).bg(p.text_primary))
+            .child(after.to_owned());
+        let card = div()
+            .w(px(380.0))
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .rounded(px(8.0))
+            .bg(hsla_from_rgba(theme.surfaces().elevated))
+            .border_1()
+            .border_color(p.border_subtle)
+            .shadow_lg()
+            .child(prompt.title())
+            .child(input)
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .id("git-prompt-cancel")
+                            .cursor_pointer()
+                            .child("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.git_context_prompt = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("git-prompt-confirm")
+                            .cursor_pointer()
+                            .child("OK")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_git_prompt(window, cx);
+                            })),
+                    ),
+            );
+        Some(
+            div()
+                .id("git-context-prompt")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(card),
+        )
+    }
+
+    fn execute_git_context_action(
+        &mut self,
+        command: GitContextCommand,
+        target: GitContextTarget,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.git_repo.is_none() {
+            self.set_notice(StatusKind::Warning, "No Git repository".to_owned(), cx);
+            return;
+        }
+        match command {
+            GitContextCommand::CommitFile => {
+                if let Some(path) = target.path {
+                    self.open_commit_panel(window, cx);
+                    self.run_git_context_operation(
+                        command,
+                        GitContextOperation::Add(path),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            GitContextCommand::Add => {
+                if let Some(path) = target.path {
+                    self.run_git_context_operation(
+                        command,
+                        GitContextOperation::Add(path),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            GitContextCommand::Blame => {
+                if let (Some(repo), Some(path)) = (self.git_repo.as_ref(), target.path) {
+                    let absolute = repo.absolute_path(&path);
+                    self.open_path(&absolute, None, window, cx);
+                    if let Some(editor) = self.active_editor().cloned() {
+                        editor.update(cx, |editor, cx| editor.set_inline_blame(true, cx));
+                    }
+                    self.set_notice(
+                        StatusKind::Info,
+                        format!("Git blame enabled for {path}"),
+                        cx,
+                    );
+                }
+            }
+            GitContextCommand::ShowDiff => {
+                if let Some(path) = target.path {
+                    self.open_diff_view(DiffSource::LocalChanges { path }, window, cx);
+                }
+            }
+            GitContextCommand::CompareRevision
+            | GitContextCommand::CompareBranch
+            | GitContextCommand::Merge
+            | GitContextCommand::Rebase
+            | GitContextCommand::Stash
+            | GitContextCommand::Rollback => {
+                self.open_git_prompt(command, target, cx);
+            }
+            GitContextCommand::ShowHistory | GitContextCommand::ShowSelectionHistory => {
+                if let Some(path) = target.path {
+                    let selection = if command == GitContextCommand::ShowSelectionHistory {
+                        target.selection
+                    } else {
+                        None
+                    };
+                    self.show_git_path_history(path, selection, window, cx);
+                }
+            }
+            GitContextCommand::ShowCurrentRevision => {
+                if let Some(path) = target.path {
+                    self.open_diff_view(
+                        DiffSource::Revision {
+                            path,
+                            revision: "HEAD".to_owned(),
+                            label: "HEAD".to_owned(),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
+            GitContextCommand::Push => {
+                self.run_git_context_operation(command, GitContextOperation::Push, window, cx);
+            }
+            GitContextCommand::Pull | GitContextCommand::Fetch => {
+                self.run_git_remote_operation(command, window, cx);
+            }
+            GitContextCommand::Branches => self.open_branches_popup(window, cx),
+            GitContextCommand::NewBranch => {
+                self.open_branches_popup(window, cx);
+                if let Some((popup, _)) = &self.branches_popup {
+                    popup.update(cx, crate::git::BranchesPopup::enter_new_branch);
+                }
+            }
+            GitContextCommand::Unstash => {
+                self.run_git_context_operation(command, GitContextOperation::Unstash, window, cx);
+            }
+        }
+    }
+
+    fn execute_git_context_with_input(
+        &mut self,
+        command: GitContextCommand,
+        target: GitContextTarget,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match command {
+            GitContextCommand::CompareRevision | GitContextCommand::CompareBranch => {
+                if value.is_empty() {
+                    self.set_notice(
+                        StatusKind::Warning,
+                        "Enter a revision, branch, or tag".to_owned(),
+                        cx,
+                    );
+                    return;
+                }
+                if let Some(path) = target.path {
+                    self.open_diff_view(
+                        DiffSource::Revision {
+                            path,
+                            revision: value.clone(),
+                            label: value,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
+            GitContextCommand::Merge | GitContextCommand::Rebase => {
+                if value.is_empty() {
+                    self.set_notice(StatusKind::Warning, "Enter a branch or tag".to_owned(), cx);
+                    return;
+                }
+                if !self.dirty_document_labels().is_empty() {
+                    self.set_notice(
+                        StatusKind::Warning,
+                        "Save open files before changing branches".to_owned(),
+                        cx,
+                    );
+                    return;
+                }
+                let operation = if command == GitContextCommand::Merge {
+                    GitContextOperation::Merge(value)
+                } else {
+                    GitContextOperation::Rebase(value)
+                };
+                self.run_git_context_operation(command, operation, window, cx);
+            }
+            GitContextCommand::Stash => self.run_git_context_operation(
+                command,
+                GitContextOperation::Stash(value),
+                window,
+                cx,
+            ),
+            GitContextCommand::Rollback => {
+                if value != "ROLLBACK" {
+                    self.set_notice(
+                        StatusKind::Warning,
+                        "Type ROLLBACK to discard changes".to_owned(),
+                        cx,
+                    );
+                    return;
+                }
+                if let Some(path) = target.path {
+                    if self.is_document_dirty(Path::new(&path)) {
+                        self.set_notice(
+                            StatusKind::Warning,
+                            "Save the file before rollback".to_owned(),
+                            cx,
+                        );
+                        return;
+                    }
+                    self.run_git_context_operation(
+                        command,
+                        GitContextOperation::Rollback(path),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn run_git_context_operation(
+        &mut self,
+        command: GitContextCommand,
+        operation: GitContextOperation,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(repo) = self.git_repo.clone() else {
+            return;
+        };
+        let check_repo = Arc::clone(&repo);
+        self.set_notice(StatusKind::Info, format!("Running Git {command:?}…"), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let (result, head) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = repo.run_context_operation(&operation);
+                    let head = if result.is_ok() {
+                        repo.head().ok()
+                    } else {
+                        None
+                    };
+                    (result, head)
+                })
+                .await;
+            let _ignored = this.update_in(cx, |shell, window, cx| {
+                if !shell
+                    .git_repo
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &check_repo))
+                {
+                    return;
+                }
+                match result {
+                    Ok(output) => {
+                        shell.after_git_write(window, cx);
+                        if let Some(head) = head {
+                            shell.status_bar.git_branch = Self::format_head_state(&head);
+                        }
+                        shell.set_notice(
+                            StatusKind::Info,
+                            if output.is_empty() {
+                                format!("Git {command:?} complete")
+                            } else {
+                                output
+                            },
+                            cx,
+                        );
+                    }
+                    Err(error) => shell.set_notice(StatusKind::Error, error.to_string(), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn run_git_remote_operation(
+        &mut self,
+        command: GitContextCommand,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(repo) = self.git_repo.clone() else {
+            return;
+        };
+        let check_repo = Arc::clone(&repo);
+        self.set_notice(StatusKind::Info, format!("Running Git {command:?}…"), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if command == GitContextCommand::Fetch {
+                        repo.fetch().map(|summary| summary.message)
+                    } else {
+                        repo.pull().map(|summary| summary.message)
+                    }
+                })
+                .await;
+            let _ignored = this.update_in(cx, |shell, window, cx| {
+                if !shell
+                    .git_repo
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &check_repo))
+                {
+                    return;
+                }
+                match result {
+                    Ok(message) => {
+                        shell.after_git_write(window, cx);
+                        shell.set_notice(StatusKind::Info, message, cx);
+                    }
+                    Err(error) => shell.set_notice(StatusKind::Error, error.to_string(), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Closes the floating context menu if open.
     pub(crate) fn close_context_menu(&mut self, cx: &mut Context<'_, Self>) {
         if self.context_menu.take().is_some() {
@@ -1296,7 +1977,7 @@ impl WorkspaceShell {
         }
     }
 
-    /// Capture-phase key handler for the open context menu (`Esc`, `Up`, `Down`, `Enter`).
+    /// Capture-phase key handler for both context-menu levels.
     pub(super) fn handle_context_menu_key(
         &mut self,
         keystroke: &Keystroke,
@@ -1306,28 +1987,61 @@ impl WorkspaceShell {
         let Some(state) = self.context_menu.as_mut() else {
             return false;
         };
-        match state.model.handle_key(keystroke) {
-            ContextMenuKeyOutcome::Close => {
-                self.close_context_menu(cx);
-                cx.stop_propagation();
-                true
-            }
-            ContextMenuKeyOutcome::Consumed => {
+        let plain = !keystroke.modifiers.platform
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.alt;
+        if let Some(submenu) = state.submenu.as_mut() {
+            if plain && keystroke.key == "left" {
+                state.submenu = None;
                 cx.stop_propagation();
                 cx.notify();
-                true
+                return true;
             }
+            let outcome = submenu.handle_key(keystroke);
+            let action = submenu.selected_action().cloned();
+            return self.finish_context_menu_key(outcome, action, window, cx);
+        }
+        if plain && keystroke.key == "right" {
+            if let Some(ContextMenuAction::OpenGitSubmenu(target)) =
+                state.model.selected_action().cloned()
+            {
+                self.open_git_submenu(&target, cx);
+                cx.stop_propagation();
+                return true;
+            }
+        }
+        let outcome = state.model.handle_key(keystroke);
+        let action = state.model.selected_action().cloned();
+        if outcome == ContextMenuKeyOutcome::Activate {
+            if let Some(ContextMenuAction::OpenGitSubmenu(target)) = action {
+                self.open_git_submenu(&target, cx);
+                cx.stop_propagation();
+                return true;
+            }
+        }
+        self.finish_context_menu_key(outcome, action, window, cx)
+    }
+
+    fn finish_context_menu_key(
+        &mut self,
+        outcome: ContextMenuKeyOutcome,
+        action: Option<ContextMenuAction>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        match outcome {
+            ContextMenuKeyOutcome::Close => self.close_context_menu(cx),
+            ContextMenuKeyOutcome::Consumed => cx.notify(),
             ContextMenuKeyOutcome::Activate => {
-                let action = state.model.selected_action().cloned();
                 self.close_context_menu(cx);
                 if let Some(action) = action {
                     self.execute_context_menu_action(action, window, cx);
                 }
-                cx.stop_propagation();
-                true
             }
-            ContextMenuKeyOutcome::Ignored => false,
+            ContextMenuKeyOutcome::Ignored => return false,
         }
+        cx.stop_propagation();
+        true
     }
 
     /// Dismisses the floating context menu when a mouse down lands outside its bounds.
@@ -1343,7 +2057,11 @@ impl WorkspaceShell {
             .bounds
             .get()
             .is_some_and(|b| b.contains(&event.position));
-        if !inside {
+        let inside_submenu = state
+            .submenu_bounds
+            .get()
+            .is_some_and(|b| b.contains(&event.position));
+        if !inside && !inside_submenu {
             self.close_context_menu(cx);
         }
     }
@@ -1356,6 +2074,10 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) {
         match action {
+            ContextMenuAction::OpenGitSubmenu(target) => self.open_git_submenu(&target, cx),
+            ContextMenuAction::Git(command, target) => {
+                self.execute_git_context_action(command, target, window, cx);
+            }
             ContextMenuAction::RunEntryPoint(entry) => {
                 let path = self.active_document_key();
                 let request =
@@ -1752,28 +2474,59 @@ impl WorkspaceShell {
     }
 
     /// Renders the floating context menu overlay when open.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "single GPUI element tree for the popup card and its rows"
-    )]
     pub(super) fn render_context_menu_overlay(
         &self,
         p: Palette,
         cx: &Context<'_, Self>,
     ) -> Option<Stateful<Div>> {
         let state = self.context_menu.as_ref()?;
+        let main = self.render_context_menu_card(
+            &state.model,
+            Rc::clone(&state.bounds),
+            "workspace-context-menu",
+            p,
+            cx,
+        );
+        let mut overlay = div()
+            .id("workspace-context-overlay")
+            .absolute()
+            .inset_0()
+            .child(main);
+        if let Some(submenu) = state.submenu.as_ref() {
+            overlay = overlay.child(self.render_context_menu_card(
+                submenu,
+                Rc::clone(&state.submenu_bounds),
+                "workspace-git-submenu",
+                p,
+                cx,
+            ));
+        }
+        Some(overlay)
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "single GPUI element tree for one popup card"
+    )]
+    fn render_context_menu_card(
+        &self,
+        model: &ContextMenuModel,
+        bounds_slot: Rc<Cell<Option<Bounds<Pixels>>>>,
+        card_id: &'static str,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> Stateful<Div> {
         let theme = cx.global::<KovaTheme>();
         let elevated = hsla_from_rgba(theme.surfaces().elevated);
         let border_strong = hsla_from_rgba(theme.borders().strong);
         let width = CONTEXT_MENU_WIDTH_PX;
-        let height = state.model.estimated_height();
+        let height = model.estimated_height();
         let (x, y) =
-            compute_context_menu_origin(state.model.anchor_px(), width, height, self.viewport_px);
-        let selected = state.model.selected_index();
-        let bounds_slot = Rc::clone(&state.bounds);
+            compute_context_menu_origin(model.anchor_px(), width, height, self.viewport_px);
+        let selected = model.selected_index();
 
         let mut menu = div()
-            .id("workspace-context-menu")
+            .id(card_id)
             .absolute()
             .left(px(x))
             .top(px(y))
@@ -1800,7 +2553,7 @@ impl WorkspaceShell {
                 .size_full(),
             );
 
-        for (idx, item) in state.model.items().iter().enumerate() {
+        for (idx, item) in model.items().iter().enumerate() {
             match item {
                 ContextMenuItem::Separator => {
                     menu = menu.child(
@@ -1845,11 +2598,21 @@ impl WorkspaceShell {
                             .items_center()
                             .justify_center()
                             .child(render_tool_icon(DockToolId::Debug, icon_color)),
+                        ContextMenuIcon::Git => div()
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.0))
+                            .text_color(icon_color)
+                            .child(git_icon_for_action(action)),
                         ContextMenuIcon::None => div().w(px(16.0)).h(px(16.0)).flex_none(),
                     };
 
                     let mut row = div()
-                        .id(("context-menu-item", idx))
+                        .id((card_id, idx))
                         .h(px(CONTEXT_MENU_ROW_HEIGHT_PX))
                         .w_full()
                         .px(px(8.0))
@@ -1863,14 +2626,24 @@ impl WorkspaceShell {
 
                     if *enabled {
                         let action = action.clone();
+                        let hover_action = action.clone();
                         let _ = id;
                         row = row.cursor_pointer().hover(move |s| s.bg(p.hover)).on_click(
                             cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
-                                this.close_context_menu(cx);
+                                if !matches!(action, ContextMenuAction::OpenGitSubmenu(_)) {
+                                    this.close_context_menu(cx);
+                                }
                                 this.execute_context_menu_action(action.clone(), window, cx);
                             }),
                         );
+                        if let ContextMenuAction::OpenGitSubmenu(target) = hover_action {
+                            row = row.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    this.open_git_submenu(&target, cx);
+                                }
+                            }));
+                        }
                     } else {
                         row = row.opacity(0.5);
                     }
@@ -1910,7 +2683,25 @@ impl WorkspaceShell {
             }
         }
 
-        Some(menu)
+        menu
+    }
+}
+
+fn git_icon_for_action(action: &ContextMenuAction) -> &'static str {
+    match action {
+        ContextMenuAction::Git(GitContextCommand::Add | GitContextCommand::NewBranch, _) => "+",
+        ContextMenuAction::Git(
+            GitContextCommand::ShowHistory | GitContextCommand::ShowSelectionHistory,
+            _,
+        ) => "◷",
+        ContextMenuAction::Git(GitContextCommand::Push, _) => "↗",
+        ContextMenuAction::Git(GitContextCommand::Pull, _) => "↙",
+        ContextMenuAction::Git(GitContextCommand::Fetch, _) => "↓",
+        ContextMenuAction::Git(GitContextCommand::Rollback, _) => "↶",
+        ContextMenuAction::Git(GitContextCommand::Branches, _) => "⑂",
+        ContextMenuAction::Git(GitContextCommand::Merge, _) => "⋔",
+        ContextMenuAction::Git(GitContextCommand::Rebase, _) => "⇡",
+        _ => "⌁",
     }
 }
 
@@ -2380,5 +3171,102 @@ mod tests {
                 ..
             }
         )));
+    }
+    #[test]
+    fn git_submenu_matches_reference_order_and_target_rules() {
+        let target = GitContextTarget {
+            path: Some("src/main.rs".to_owned()),
+            selection: Some("fn main".to_owned()),
+        };
+        let items = build_git_submenu(&target, true);
+        let labels: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                ContextMenuItem::Action { label, .. } => Some(label.as_str()),
+                ContextMenuItem::Separator => None,
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Commit File...",
+                "Add",
+                "Annotate with Git Blame",
+                "Show Diff",
+                "Compare with Revision...",
+                "Compare with Branch or Tag...",
+                "Show History",
+                "Show History for Selection...",
+                "Show Current Revision",
+                "Rollback...",
+                "Push...",
+                "Pull...",
+                "Fetch",
+                "Merge...",
+                "Rebase...",
+                "Branches...",
+                "New Branch...",
+                "Stash Changes...",
+                "Unstash Changes...",
+            ]
+        );
+        assert!(items.iter().any(|item| matches!(
+            item,
+            ContextMenuItem::Action {
+                id: "show-diff",
+                shortcut: Some("⌘D"),
+                enabled: true,
+                ..
+            }
+        )));
+        assert!(matches!(
+            git_parent_item(target.clone()),
+            ContextMenuItem::Action {
+                action: ContextMenuAction::OpenGitSubmenu(_),
+                ..
+            }
+        ));
+        let without_selection = build_git_submenu(
+            &GitContextTarget {
+                selection: None,
+                ..target
+            },
+            false,
+        );
+        assert!(without_selection.iter().any(|item| matches!(
+            item,
+            ContextMenuItem::Action {
+                id: "selection-history",
+                enabled: false,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn git_submenu_keyboard_skips_separators_and_disabled_selection_history() {
+        let target = GitContextTarget {
+            path: Some("src/main.rs".to_owned()),
+            selection: None,
+        };
+        let mut model = ContextMenuModel::new((30.0, 40.0), build_git_submenu(&target, true));
+        model.move_selection(1);
+        assert_eq!(
+            model.selected_action(),
+            Some(&ContextMenuAction::Git(
+                GitContextCommand::CommitFile,
+                target.clone()
+            ))
+        );
+        for _ in 0..7 {
+            model.move_selection(1);
+        }
+        assert_eq!(
+            model.selected_action(),
+            Some(&ContextMenuAction::Git(
+                GitContextCommand::ShowCurrentRevision,
+                target
+            ))
+        );
     }
 }

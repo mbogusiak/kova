@@ -358,6 +358,10 @@ impl GitRepository {
                 self.head_contents(&path)?.unwrap_or_default(),
                 self.worktree_contents(&path)?,
             ),
+            DiffTarget::RevisionVsWorktree { revision } => (
+                self.revision_contents(revision, &path)?,
+                self.worktree_contents(&path)?,
+            ),
             DiffTarget::IndexVsWorktree => (
                 self.index_contents(&path)?.unwrap_or_default(),
                 self.worktree_contents(&path)?,

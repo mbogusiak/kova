@@ -233,7 +233,7 @@ impl WorkspaceShell {
         }
     }
 
-    fn after_git_write(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+    pub(super) fn after_git_write(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.reload_clean_open_files_from_disk(cx);
         self.refresh_open_editors_git(cx);
         if let Some((panel, _)) = &self.commit_panel {
@@ -430,6 +430,22 @@ impl WorkspaceShell {
             self.toggle_tool(DockToolId::Commit, window, cx);
         }
         self.set_commit_dock_tab(CommitDockTab::Log, window, cx);
+    }
+
+    /// Opens the Log tab filtered to commits that changed `path` or selected text.
+    pub(super) fn show_git_path_history(
+        &mut self,
+        path: String,
+        selection: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.show_git_log(window, cx);
+        if let Some((panel, _)) = &self.git_log_panel {
+            panel.update(cx, |panel, cx| {
+                panel.set_path_filter(Some(path), selection, cx);
+            });
+        }
     }
 
     /// `Changes | Log` switch rendered under the *Commit* dock header.

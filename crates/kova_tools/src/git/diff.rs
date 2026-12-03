@@ -77,6 +77,11 @@ pub struct DiffLine {
 pub enum DiffTarget {
     /// `HEAD` commit against the working-tree file.
     HeadVsWorktree,
+    /// An arbitrary commit's file against the working-tree file.
+    RevisionVsWorktree {
+        /// Revision name or commit ID.
+        revision: String,
+    },
     /// Staged index entry against the working-tree file.
     IndexVsWorktree,
     /// `HEAD` commit against the staged index entry.
