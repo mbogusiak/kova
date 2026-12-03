@@ -1240,7 +1240,7 @@ impl WorkspaceShell {
                 ..ProjectScanOptions::default()
             };
             let tree = scan_project(&root, &options)
-                .map(|tree| ProjectTreeModel::from_project_tree_with_root(&tree, Some(&root), 1));
+                .map(|tree| ProjectTreeModel::from_project_tree_with_root(&tree, Some(&root)));
             let repo = GitRepository::discover(&root).ok().map(Arc::new);
             let branch = repo
                 .as_ref()

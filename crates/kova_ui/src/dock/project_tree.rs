@@ -392,14 +392,13 @@ impl ProjectTreeModel {
     /// Flattens a [`kova_core::project::ProjectTree`] snapshot starting with a project root row (`depth = 0`, `KOVA-055`).
     ///
     /// The root row starts expanded with a dimmed `~/...` hint derived from `project_root`.
-    /// Top-level non-ignored directories up to `expand_depth` start expanded.
+    /// All directories below the root start collapsed.
     #[must_use]
     pub fn from_project_tree_with_root(
         tree: &CoreProjectTree,
         project_root: Option<&Path>,
-        expand_depth: u16,
     ) -> Self {
-        Self::flatten_core_tree(tree, project_root, expand_depth, true)
+        Self::flatten_core_tree(tree, project_root, 0, true)
     }
 
     fn flatten_core_tree(
@@ -1265,6 +1264,75 @@ mod tests {
     }
 
     #[test]
+    fn project_root_opens_with_all_subdirectories_collapsed() {
+        let root =
+            std::env::temp_dir().join(format!("kova-ui-collapsed-tree-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        for dir in [
+            ".m2/repository",
+            ".mvn/wrapper",
+            "docker/config",
+            "src/main",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("src/main/App.java"), "class App {}").unwrap();
+        std::fs::write(root.join("README.md"), "# Project").unwrap();
+        std::fs::write(root.join("pom.xml"), "<project />").unwrap();
+
+        let core = kova_core::project::scan_project(
+            &root,
+            &kova_core::project::ProjectScanOptions::default(),
+        )
+        .unwrap();
+        let mut tree = ProjectTreeModel::from_project_tree_with_root(&core, Some(&root));
+
+        let visible = tree.visible_rows();
+        assert_eq!(visible.len(), 7);
+        assert!(visible[0].is_root);
+        assert_eq!(
+            visible[0].kind,
+            ProjectNodeKind::Directory { expanded: true }
+        );
+        assert_eq!(visible[0].depth, 0);
+        assert_eq!(
+            visible[1..]
+                .iter()
+                .map(|node| node.name.as_str())
+                .collect::<Vec<_>>(),
+            [".m2", ".mvn", "docker", "src", "pom.xml", "README.md"]
+        );
+        assert!(visible[1..5].iter().all(|node| {
+            node.depth == 1 && node.kind == ProjectNodeKind::Directory { expanded: false }
+        }));
+        assert!(
+            visible[5..]
+                .iter()
+                .all(|node| node.depth == 1 && !node.is_dir())
+        );
+        assert!(tree.expanded_dir_paths().is_empty());
+        assert!(
+            tree.file_paths()
+                .any(|path| path == Path::new("src/main/App.java"))
+        );
+
+        let src_id = visible[4].node_id;
+        assert!(tree.toggle_expand(src_id));
+        assert!(
+            tree.visible_rows()
+                .iter()
+                .any(|node| node.path == Path::new("src/main"))
+        );
+        assert!(
+            !tree
+                .visible_rows()
+                .iter()
+                .any(|node| node.path == Path::new("src/main/App.java"))
+        );
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
     fn from_project_tree_with_root_formats_tilde_and_collapses_git_ignored() {
         assert_eq!(
             format_tilde_path_with_home(
@@ -1296,12 +1364,20 @@ mod tests {
             ..Default::default()
         };
         let core = kova_core::project::scan_project(&root, &opts).unwrap();
-        let mut tree = ProjectTreeModel::from_project_tree_with_root(&core, Some(&root), 1);
+        let mut tree = ProjectTreeModel::from_project_tree_with_root(&core, Some(&root));
 
         let first = tree.visible_row(0).unwrap();
         assert!(first.is_root);
         assert_eq!(first.depth, 0);
         assert!(first.root_path_hint.is_some());
+
+        let claude_id = tree
+            .visible_rows()
+            .into_iter()
+            .find(|node| node.name == ".claude")
+            .unwrap()
+            .node_id;
+        assert!(tree.toggle_expand(claude_id));
 
         // `.cc-writes` is visible as a collapsed git-ignored dir, but `draft.md` inside it is hidden
         // initially and excluded from `file_paths()`.
