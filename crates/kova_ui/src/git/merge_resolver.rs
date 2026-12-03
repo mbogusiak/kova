@@ -18,8 +18,9 @@ use kova_theme::PluginVariant;
 use kova_tools::git::{ConflictChoice, GitRepository, MergeModel};
 
 use super::diff_viewer::{DIFF_ROW_HEIGHT_PX, DIFF_VIEWER_KEY_CONTEXT, DiffColors};
+use super::syntax::{SyntaxLines, prepare_rows, styled_text};
 use crate::controls::{Button, ControlPalette};
-use crate::theme::KovaTheme;
+use crate::theme::{KovaTheme, hsla_from_rgba};
 
 /// Prefix of virtual tab keys owned by Merge Resolver tabs.
 pub const MERGE_TAB_PREFIX: &str = "kova-merge://";
@@ -292,9 +293,49 @@ pub enum MergeResolverEvent {
     OpenInEditor(String),
 }
 
+/// Cached syntax of the three aligned merge columns.
+#[derive(Debug, Clone, Default)]
+struct MergeSyntax {
+    yours: SyntaxLines,
+    result: SyntaxLines,
+    theirs: SyntaxLines,
+}
+
+impl MergeSyntax {
+    fn prepare(model: &MergeResolverModel) -> Self {
+        Self::prepare_rows(model.rows(), model.path())
+    }
+
+    fn prepare_rows(rows: &[MergeRow], path: &str) -> Self {
+        Self {
+            yours: prepare_rows(
+                &rows.iter().map(|row| row.yours.clone()).collect::<Vec<_>>(),
+                path,
+            ),
+            result: prepare_rows(
+                &rows
+                    .iter()
+                    .map(|row| row.result.clone())
+                    .collect::<Vec<_>>(),
+                path,
+            ),
+            theirs: prepare_rows(
+                &rows
+                    .iter()
+                    .map(|row| row.theirs.clone())
+                    .collect::<Vec<_>>(),
+                path,
+            ),
+        }
+    }
+}
+
 /// GPUI view of one Merge Resolver tab.
 pub struct MergeResolverView {
     model: Option<MergeResolverModel>,
+    syntax: MergeSyntax,
+    syntax_epoch: u64,
+    syntax_task: Option<Task<()>>,
     path: String,
     repo: Option<Arc<GitRepository>>,
     error: Option<String>,
@@ -330,6 +371,9 @@ impl MergeResolverView {
     ) -> Self {
         let mut view = Self {
             model: None,
+            syntax: MergeSyntax::default(),
+            syntax_epoch: 0,
+            syntax_task: None,
             path: path.into(),
             repo,
             error: None,
@@ -360,19 +404,26 @@ impl MergeResolverView {
             cx.notify();
             return;
         };
+        self.syntax_epoch = self.syntax_epoch.wrapping_add(1);
+        let epoch = self.syntax_epoch;
         let path = self.path.clone();
-        let job = cx
-            .background_executor()
-            .spawn(async move { repo.conflict_stages(&path) });
+        let job = cx.background_executor().spawn(async move {
+            repo.conflict_stages(&path).map(|stages| {
+                let model = MergeResolverModel::new(path.clone(), MergeModel::from_stages(&stages));
+                let syntax = MergeSyntax::prepare(&model);
+                (model, syntax)
+            })
+        });
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ignored = this.update(cx, |view, cx| {
+                if view.syntax_epoch != epoch {
+                    return;
+                }
                 match result {
-                    Ok(stages) => {
-                        view.model = Some(MergeResolverModel::new(
-                            view.path.clone(),
-                            MergeModel::from_stages(&stages),
-                        ));
+                    Ok((model, syntax)) => {
+                        view.model = Some(model);
+                        view.syntax = syntax;
                         view.error = None;
                     }
                     Err(err) => view.error = Some(err.to_string()),
@@ -387,14 +438,43 @@ impl MergeResolverView {
         cx: &mut Context<'_, Self>,
         f: impl FnOnce(&mut MergeResolverModel) -> bool,
     ) {
-        if let Some(model) = self.model.as_mut()
-            && f(model)
-        {
+        if let Some(model) = self.model.as_mut() {
+            let before = model.rows().to_vec();
+            if !f(model) {
+                return;
+            }
+            let rows_changed = before != model.rows();
             if let Some(row) = model.active().and_then(|id| model.conflict_row(id)) {
                 self.scroll.scroll_to_item(row, ScrollStrategy::Center);
             }
+            if rows_changed {
+                self.refresh_syntax(cx);
+            }
             cx.notify();
         }
+    }
+
+    fn refresh_syntax(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(model) = self.model.as_ref() else {
+            return;
+        };
+        self.syntax_epoch = self.syntax_epoch.wrapping_add(1);
+        let epoch = self.syntax_epoch;
+        let rows = model.rows().to_vec();
+        let path = self.path.clone();
+        self.syntax = MergeSyntax::default();
+        let job = cx
+            .background_executor()
+            .spawn(async move { MergeSyntax::prepare_rows(&rows, &path) });
+        self.syntax_task = Some(cx.spawn(async move |this, cx| {
+            let syntax = job.await;
+            let _ignored = this.update(cx, |view, cx| {
+                if view.syntax_epoch == epoch {
+                    view.syntax = syntax;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Jumps to the next conflict (`F7`).
@@ -572,13 +652,18 @@ impl MergeResolverView {
             .child(cell(labels.1))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "row assembly includes three styled cells and conflict action callbacks"
+    )]
     fn render_rows(
         &mut self,
         range: Range<usize>,
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Vec<Stateful<Div>> {
-        let colors = DiffColors::from_theme(cx.global::<KovaTheme>());
+        let theme = cx.global::<KovaTheme>().clone();
+        let colors = DiffColors::from_theme(&theme);
         let Some(model) = self.model.as_ref() else {
             return Vec::new();
         };
@@ -602,18 +687,21 @@ impl MergeResolverView {
                 let is_active = row.hunk.is_some() && row.hunk == active;
                 let hunk = row.hunk;
                 let actions = row.first_of_hunk && unresolved;
-                let cell = |text: Option<&String>, bg: Hsla, button: Option<Stateful<Div>>| {
-                    merge_cell(
-                        text,
-                        if text.is_some() || hunk.is_none() {
-                            bg
-                        } else {
-                            colors.filler
-                        },
-                        button,
-                        colors,
-                    )
-                };
+                let cell =
+                    |text: Option<&String>, bg: Hsla, button: Option<Stateful<Div>>, syntax| {
+                        merge_cell(
+                            text,
+                            if text.is_some() || hunk.is_none() {
+                                bg
+                            } else {
+                                colors.filler
+                            },
+                            button,
+                            colors,
+                            syntax,
+                            &theme,
+                        )
+                    };
                 let action = |label: &'static str, id: &'static str, kind: ConflictChoice| {
                     let conflict = hunk.unwrap_or_default();
                     div()
@@ -658,9 +746,24 @@ impl MergeResolverView {
                     } else {
                         Hsla::transparent_black()
                     })
-                    .child(cell(row.yours.as_ref(), side_bg, yours_btn))
-                    .child(cell(row.result.as_ref(), result_bg, both_btn))
-                    .child(cell(row.theirs.as_ref(), side_bg, theirs_btn));
+                    .child(cell(
+                        row.yours.as_ref(),
+                        side_bg,
+                        yours_btn,
+                        self.syntax.yours.line(idx),
+                    ))
+                    .child(cell(
+                        row.result.as_ref(),
+                        result_bg,
+                        both_btn,
+                        self.syntax.result.line(idx),
+                    ))
+                    .child(cell(
+                        row.theirs.as_ref(),
+                        side_bg,
+                        theirs_btn,
+                        self.syntax.theirs.line(idx),
+                    ));
                 if let Some(id) = hunk {
                     el = el.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.update_model(cx, |m| m.select(id));
@@ -677,6 +780,8 @@ fn merge_cell(
     bg: Hsla,
     button: Option<Stateful<Div>>,
     colors: DiffColors,
+    syntax: &[(Range<usize>, kova_theme::SyntaxTokenKind)],
+    theme: &KovaTheme,
 ) -> Div {
     let mut el = div()
         .w(relative(1.0 / 3.0))
@@ -688,7 +793,7 @@ fn merge_cell(
         .gap(px(4.0))
         .overflow_hidden()
         .whitespace_nowrap()
-        .text_color(colors.text)
+        .text_color(hsla_from_rgba(theme.editor().foreground))
         .bg(bg);
     if let Some(button) = button {
         el = el.child(button);
@@ -698,7 +803,13 @@ fn merge_cell(
             .flex_1()
             .min_w(px(0.0))
             .overflow_hidden()
-            .child(text.cloned().unwrap_or_default()),
+            .child(styled_text(
+                text.map_or("", String::as_str),
+                syntax,
+                &[],
+                colors.background,
+                &theme.tokens().syntax,
+            )),
     )
 }
 
@@ -838,5 +949,40 @@ mod tests {
         assert!(m.select(1));
         assert!(!m.select(9));
         assert_eq!(merge_tab_key("a/b"), "kova-merge://a/b");
+    }
+
+    #[test]
+    fn syntax_tracks_all_three_columns_after_accepting_conflict() {
+        use kova_theme::SyntaxTokenKind;
+
+        let text = "class A {\nint f() {\n<<<<<<< HEAD\nreturn 1;\n=======\nreturn 2;\n>>>>>>> branch\n}\n}\n";
+        let mut model = MergeResolverModel::new("A.java", MergeModel::from_worktree(text));
+        let before = MergeSyntax::prepare(&model);
+        let conflict_row = model.conflict_row(0).unwrap_or_default();
+        assert!(
+            before
+                .yours
+                .line(conflict_row)
+                .iter()
+                .any(|(_, kind)| *kind == SyntaxTokenKind::KeywordControl)
+        );
+        assert!(
+            before
+                .theirs
+                .line(conflict_row)
+                .iter()
+                .any(|(_, kind)| *kind == SyntaxTokenKind::KeywordControl)
+        );
+        assert_eq!(before.result.line(conflict_row), []);
+
+        assert!(model.accept_yours(0));
+        let after = MergeSyntax::prepare(&model);
+        assert!(
+            after
+                .result
+                .line(conflict_row)
+                .iter()
+                .any(|(_, kind)| *kind == SyntaxTokenKind::KeywordControl)
+        );
     }
 }

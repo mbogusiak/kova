@@ -8,6 +8,7 @@ pub mod diff_viewer;
 pub mod gutter;
 pub mod log_panel;
 pub mod merge_resolver;
+mod syntax;
 
 use gpui::{App, KeyBinding};
 use kova_core::builtin_actions::ids;

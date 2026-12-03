@@ -17,9 +17,10 @@ use gpui::{
 use kova_theme::PluginVariant;
 use kova_tools::git::{
     DiffLineKind, DiffTarget, FileDiff, GitRepository, IntralineSpan, LineChangeKind,
-    SideBySideCell,
+    SideBySideCell, UnifiedDiffRow,
 };
 
+use super::syntax::{SyntaxLines, prepare, styled_text};
 use crate::controls::{Button, ControlPalette};
 use crate::theme::{KovaTheme, hsla_from_rgba};
 
@@ -424,6 +425,8 @@ impl DiffColors {
 /// GPUI view of one Diff Viewer tab.
 pub struct DiffViewerView {
     model: DiffViewerModel,
+    old_syntax: SyntaxLines,
+    new_syntax: SyntaxLines,
     repo: Option<Arc<GitRepository>>,
     scroll: UniformListScrollHandle,
     focus_handle: FocusHandle,
@@ -457,6 +460,8 @@ impl DiffViewerView {
     ) -> Self {
         let mut view = Self {
             model: DiffViewerModel::new(source),
+            old_syntax: SyntaxLines::default(),
+            new_syntax: SyntaxLines::default(),
             repo,
             scroll: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
@@ -490,9 +495,14 @@ impl DiffViewerView {
         self.load_epoch = self.load_epoch.wrapping_add(1);
         let epoch = self.load_epoch;
         let source = self.model.source().clone();
+        let path = source.path().to_owned();
         let job = cx.background_executor().spawn(async move {
             repo.diff_for_target(source.path(), &source.target())
-                .map(|(_, _, diff)| diff)
+                .map(|(old, new, diff)| {
+                    let old_syntax = prepare(&old, &path);
+                    let new_syntax = prepare(&new, &path);
+                    (diff, old_syntax, new_syntax)
+                })
         });
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -501,7 +511,11 @@ impl DiffViewerView {
                     return;
                 }
                 match result {
-                    Ok(diff) => view.model.set_diff(diff),
+                    Ok((diff, old_syntax, new_syntax)) => {
+                        view.model.set_diff(diff);
+                        view.old_syntax = old_syntax;
+                        view.new_syntax = new_syntax;
+                    }
                     Err(err) => view.model.set_error(err.to_string()),
                 }
                 cx.notify();
@@ -712,7 +726,8 @@ impl DiffViewerView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Vec<Stateful<Div>> {
-        let colors = DiffColors::from_theme(cx.global::<KovaTheme>());
+        let theme = cx.global::<KovaTheme>().clone();
+        let colors = DiffColors::from_theme(&theme);
         let model = &self.model;
         let active = model.active_hunk();
         let end = range.end.min(model.row_count());
@@ -722,8 +737,22 @@ impl DiffViewerView {
                 let hunk = model.hunk_at_row(row);
                 let is_active = hunk.is_some() && hunk == active;
                 let content = match model.mode() {
-                    DiffViewMode::SideBySide => render_sbs_row(model.diff(), row, colors),
-                    DiffViewMode::Unified => render_unified_row(model.diff(), row, colors),
+                    DiffViewMode::SideBySide => render_sbs_row(
+                        model.diff(),
+                        row,
+                        colors,
+                        &self.old_syntax,
+                        &self.new_syntax,
+                        &theme,
+                    ),
+                    DiffViewMode::Unified => render_unified_row(
+                        model.diff(),
+                        row,
+                        colors,
+                        &self.old_syntax,
+                        &self.new_syntax,
+                        &theme,
+                    ),
                 };
                 let mut el = div()
                     .id(("diff-row", row))
@@ -762,28 +791,27 @@ fn line_number(number: Option<usize>, colors: DiffColors) -> Div {
 }
 
 /// Renders `text` split into intraline spans (changed spans get `strong` background).
-fn text_with_spans(text: &str, spans: &[IntralineSpan], strong: Hsla, colors: DiffColors) -> Div {
-    let mut el = div()
+fn text_with_spans(
+    text: &str,
+    spans: &[IntralineSpan],
+    syntax: &[(Range<usize>, kova_theme::SyntaxTokenKind)],
+    strong: Hsla,
+    theme: &KovaTheme,
+) -> Div {
+    div()
         .flex_1()
         .min_w(px(0.0))
         .overflow_hidden()
         .whitespace_nowrap()
         .flex()
-        .text_color(colors.text);
-    if spans.is_empty() {
-        return el.child(text.to_owned());
-    }
-    for span in spans {
-        let Some(slice) = text.get(span.range.clone()) else {
-            continue;
-        };
-        let mut piece = div().flex_none().child(slice.to_owned());
-        if span.changed {
-            piece = piece.bg(strong).rounded(px(2.0));
-        }
-        el = el.child(piece);
-    }
-    el
+        .text_color(hsla_from_rgba(theme.editor().foreground))
+        .child(styled_text(
+            text,
+            syntax,
+            spans,
+            strong,
+            &theme.tokens().syntax,
+        ))
 }
 
 fn sbs_cell(
@@ -791,6 +819,8 @@ fn sbs_cell(
     change: Option<LineChangeKind>,
     left: bool,
     colors: DiffColors,
+    syntax: &SyntaxLines,
+    theme: &KovaTheme,
 ) -> Div {
     let base = div()
         .w(relative(0.5))
@@ -820,22 +850,56 @@ fn sbs_cell(
     };
     base.bg(bg)
         .child(line_number(Some(cell.line_number), colors))
-        .child(text_with_spans(&cell.text, &cell.intraline, strong, colors))
+        .child(text_with_spans(
+            &cell.text,
+            &cell.intraline,
+            syntax.line(cell.line_number),
+            strong,
+            theme,
+        ))
 }
 
-fn render_sbs_row(diff: &FileDiff, row: usize, colors: DiffColors) -> Div {
+fn render_sbs_row(
+    diff: &FileDiff,
+    row: usize,
+    colors: DiffColors,
+    old_syntax: &SyntaxLines,
+    new_syntax: &SyntaxLines,
+    theme: &KovaTheme,
+) -> Div {
     let Some(r) = diff.side_by_side_rows.get(row) else {
         return div();
     };
     div()
         .size_full()
         .flex()
-        .child(sbs_cell(r.left.as_ref(), r.change, true, colors))
+        .child(sbs_cell(
+            r.left.as_ref(),
+            r.change,
+            true,
+            colors,
+            old_syntax,
+            theme,
+        ))
         .child(div().w(px(1.0)).h_full().flex_none().bg(colors.border))
-        .child(sbs_cell(r.right.as_ref(), r.change, false, colors))
+        .child(sbs_cell(
+            r.right.as_ref(),
+            r.change,
+            false,
+            colors,
+            new_syntax,
+            theme,
+        ))
 }
 
-fn render_unified_row(diff: &FileDiff, row: usize, colors: DiffColors) -> Div {
+fn render_unified_row(
+    diff: &FileDiff,
+    row: usize,
+    colors: DiffColors,
+    old_syntax: &SyntaxLines,
+    new_syntax: &SyntaxLines,
+    theme: &KovaTheme,
+) -> Div {
     let Some(r) = diff.unified_rows.get(row) else {
         return div();
     };
@@ -858,7 +922,25 @@ fn render_unified_row(diff: &FileDiff, row: usize, colors: DiffColors) -> Div {
                 .text_color(colors.muted)
                 .child(sign),
         )
-        .child(text_with_spans(&r.text, &r.intraline, strong, colors))
+        .child(text_with_spans(
+            &r.text,
+            &r.intraline,
+            syntax_for_unified(r, old_syntax, new_syntax),
+            strong,
+            theme,
+        ))
+}
+
+fn syntax_for_unified<'a>(
+    row: &UnifiedDiffRow,
+    old: &'a SyntaxLines,
+    new: &'a SyntaxLines,
+) -> &'a [(Range<usize>, kova_theme::SyntaxTokenKind)] {
+    if row.kind == DiffLineKind::Removed {
+        row.old_line.map_or(&[], |line| old.line(line))
+    } else {
+        row.new_line.map_or(&[], |line| new.line(line))
+    }
 }
 
 impl Render for DiffViewerView {
@@ -1028,5 +1110,56 @@ mod tests {
         assert_eq!(source.tab_title(), "y.txt (diff)");
         let model = loaded("a\n", "b\n");
         assert!(model.can_modify_active_hunk());
+    }
+
+    #[test]
+    fn both_diff_layouts_use_their_own_revision_syntax() {
+        use kova_theme::SyntaxTokenKind;
+
+        let old = "return 1;\n";
+        let new = "let value = 2;\n";
+        let diff = build_file_diff(old, new);
+        let old_syntax = prepare(old, "src/lib.rs");
+        let new_syntax = prepare(new, "src/lib.rs");
+        let removed = diff
+            .unified_rows
+            .iter()
+            .find(|row| row.kind == DiffLineKind::Removed)
+            .expect("removed row");
+        let added = diff
+            .unified_rows
+            .iter()
+            .find(|row| row.kind == DiffLineKind::Added)
+            .expect("added row");
+        assert!(
+            syntax_for_unified(removed, &old_syntax, &new_syntax)
+                .iter()
+                .any(|(_, kind)| *kind == SyntaxTokenKind::KeywordControl)
+        );
+        assert!(
+            syntax_for_unified(added, &old_syntax, &new_syntax)
+                .iter()
+                .any(|(_, kind)| *kind == SyntaxTokenKind::Keyword)
+        );
+
+        let paired = diff
+            .side_by_side_rows
+            .iter()
+            .find(|row| row.left.is_some() && row.right.is_some())
+            .expect("paired row");
+        let left = paired.left.as_ref().expect("left cell");
+        let right = paired.right.as_ref().expect("right cell");
+        assert!(
+            old_syntax
+                .line(left.line_number)
+                .iter()
+                .any(|(_, kind)| *kind == SyntaxTokenKind::KeywordControl)
+        );
+        assert!(
+            new_syntax
+                .line(right.line_number)
+                .iter()
+                .any(|(_, kind)| *kind == SyntaxTokenKind::Keyword)
+        );
     }
 }
