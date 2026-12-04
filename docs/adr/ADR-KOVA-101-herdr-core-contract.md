@@ -2,7 +2,7 @@
 
 - Status: Proposed; independent review pending
 - Date: 2026-12-04
-- Evidence: read-only `hc --skill`, `hc schema`, and `hc ls`; schema identifies `herdr-core` 0.1.23
+- Evidence: read-only `hc --skill`, `hc schema`, and `hc ls`; independent QA also checked `hc templates` (empty in that environment). Schema identifies `herdr-core` 0.1.23.
 
 ## Context
 
@@ -66,7 +66,7 @@ All Core requests that may wait for readiness, draft quiescence, output, or stre
 
 ## Explicitly unknown / decision-required
 
-- Current installed template inventory and the supported provider mapping for Claude, Codex, Gemini, and Shell. The inspected commands did not query templates or launch providers.
+- `hc templates` was checked and returned an empty inventory in the QA environment. The supported provider mapping for Claude, Codex, Gemini, and Shell remains unconfirmed; re-check the inventory in the implementation environment. No providers were launched.
 - The exact supported Codex template and invocation remain unknown; the manual's `--no-daemon` constraint is confirmed and must be preserved.
 - Whether a safe provider-level approve/answer or stop API exists outside the documented Core schema.
 - Whether Mini-Herdr split means a Kova UI split of terminal streams or a Herdr.app layout operation. Core cannot provide the latter.
@@ -86,6 +86,6 @@ Testing must use a dedicated `HC_SESSION` and scratch XDG/state directories, as 
 4. **Status/error cases:** fake OSC 7501 `idle/working/done/blocked/error` and no-report terminals. Verify null becomes Unknown, `missed` triggers a resnapshot, blocked send returns `blocked`, and no call uses `force`.
 5. **Environment security gate:** in an isolated Core only, launch a fixture with a harmless sentinel in the Core login environment and verify whether a child can read it despite empty/minimal `terminal.run.env` overrides. Current docs predict inheritance; treat a visible sentinel as a failing isolation test. Do not use real secrets. Provider starts remain blocked until a supported mechanism prevents inherited sensitive values and the test passes.
 6. **Safety/error matrix:** fixture wrong root, unknown/unowned terminal, name collision, spawn failure, unavailable Core, unsupported generation, machine unavailable, timeout/check-in, blocked/status mismatch/cancelled send, finished terminal, and remote address qualification. Verify each row maps to a non-success boundary state. No `terminal.kill` outside a disposable fixture.
-7. **Unsupported gates:** provider mapping requires a non-empty inspected template inventory and a separately authorized isolated smoke. Blocked approval and split stay blocked until a supported API or approved Kova-local presentation contract exists. Keep/resume remains off until the resumed process can be proven to be the same agent.
+7. **Unsupported gates:** provider mapping stays blocked until the implementation environment exposes a verified template/command mapping and a separately authorized isolated smoke passes. The QA environment's empty inventory is evidence for that environment only. Blocked approval and split stay blocked until a supported API or approved Kova-local presentation contract exists. Keep/resume remains off until the resumed process can be proven to be the same agent.
 
 The spike's implementation commit contains this contract/test plan only. The production adapter belongs to the dependent implementation task after this ADR is independently reviewed and accepted.
