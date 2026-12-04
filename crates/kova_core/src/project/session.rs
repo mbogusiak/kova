@@ -469,7 +469,7 @@ where
     canonical_target.starts_with(canonical_root) && predicate(&canonical_target)
 }
 
-fn read_json_optional<T>(path: &Path) -> Result<Option<T>, ProjectError>
+pub(super) fn read_json_optional<T>(path: &Path) -> Result<Option<T>, ProjectError>
 where
     T: for<'de> Deserialize<'de>,
 {
@@ -492,7 +492,7 @@ where
         })
 }
 
-fn write_json_atomic<T>(
+pub(super) fn write_json_atomic<T>(
     dir: &Path,
     target_name: &str,
     tmp_prefix: &str,
