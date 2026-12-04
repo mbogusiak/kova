@@ -438,7 +438,10 @@ mod tests {
             "IFS= read -r input\nprintf 'hot-reload=%s\\n' \"$input\"\n",
         );
         let mut env = BTreeMap::new();
-        env.insert("PATH".to_owned(), format!("{}:/bin:/usr/bin", bin.display()));
+        env.insert(
+            "PATH".to_owned(),
+            format!("{}:/bin:/usr/bin", bin.display()),
+        );
         let plan = RunPlan {
             tool: BuildTool::Flutter,
             kind: RunKind::Flutter,

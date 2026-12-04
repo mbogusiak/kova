@@ -358,7 +358,7 @@ mod tests {
     use kova_config::KovaPaths;
     use tempfile::TempDir;
 
-    use super::{BuildSystemKind, Project, ProjectError, ProjectMetadata, PUBSPEC_MARKER};
+    use super::{BuildSystemKind, PUBSPEC_MARKER, Project, ProjectError, ProjectMetadata};
 
     fn isolated_paths(temp: &TempDir) -> KovaPaths {
         KovaPaths::from_roots(
@@ -421,7 +421,10 @@ mod tests {
             "name: flutter_app\ndependencies:\n  flutter:\n    sdk: flutter\n",
         )
         .expect("Flutter pubspec");
-        assert_eq!(BuildSystemKind::detect(&flutter_dir), BuildSystemKind::Flutter);
+        assert_eq!(
+            BuildSystemKind::detect(&flutter_dir),
+            BuildSystemKind::Flutter
+        );
     }
 
     #[test]

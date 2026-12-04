@@ -24,8 +24,8 @@ use kova_jvm_index::{
     StaticMethodHit, static_method_owner_priority,
 };
 use kova_lsp_dap::lsp::{
-    CodeActionChoice, JdtlsClient, LspLifecycleState, NormalizedWorkspaceEdit, apply_code_action,
-    code_actions, path_to_lsp_uri,
+    CodeActionChoice, JdtlsClient, LanguageServerClient, LanguageServerKind, LspLifecycleState,
+    NormalizedWorkspaceEdit, apply_code_action, code_actions, path_to_lsp_uri,
 };
 use kova_toolchain::{JdkDiscoveryRoots, discover_jdks};
 use kova_ui::{
@@ -71,22 +71,32 @@ enum DependencySource {
 #[derive(Default)]
 struct LspChoiceCache {
     order: Vec<u64>,
-    choices: HashMap<u64, Vec<CodeActionChoice>>,
+    choices: HashMap<u64, (Vec<CodeActionChoice>, Option<Arc<LanguageServerClient>>)>,
 }
 
 impl LspChoiceCache {
-    fn insert(&mut self, request_id: u64, choices: Vec<CodeActionChoice>) {
+    fn insert(
+        &mut self,
+        request_id: u64,
+        choices: Vec<CodeActionChoice>,
+        client: Option<Arc<LanguageServerClient>>,
+    ) {
         self.order.retain(|id| *id != request_id);
         self.order.push(request_id);
-        self.choices.insert(request_id, choices);
+        self.choices.insert(request_id, (choices, client));
         while self.order.len() > MAX_CACHED_REQUESTS {
             let evicted = self.order.remove(0);
             self.choices.remove(&evicted);
         }
     }
 
-    fn get(&self, request_id: u64, index: usize) -> Option<CodeActionChoice> {
-        self.choices.get(&request_id)?.get(index).cloned()
+    fn get(
+        &self,
+        request_id: u64,
+        index: usize,
+    ) -> Option<(CodeActionChoice, Option<Arc<LanguageServerClient>>)> {
+        let (choices, client) = self.choices.get(&request_id)?;
+        Some((choices.get(index)?.clone(), client.as_ref().map(Arc::clone)))
     }
 }
 
@@ -157,14 +167,23 @@ impl QuickFixBackend {
             .clone()
     }
 
-    fn cache_choices(&self, request_id: u64, choices: Vec<CodeActionChoice>) {
+    fn cache_choices(
+        &self,
+        request_id: u64,
+        choices: Vec<CodeActionChoice>,
+        client: Arc<LanguageServerClient>,
+    ) {
         self.lsp_choices
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(request_id, choices);
+            .insert(request_id, choices, Some(client));
     }
 
-    fn cached_choice(&self, request_id: u64, index: usize) -> Option<CodeActionChoice> {
+    fn cached_choice(
+        &self,
+        request_id: u64,
+        index: usize,
+    ) -> Option<(CodeActionChoice, Option<Arc<LanguageServerClient>>)> {
         self.lsp_choices
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -228,10 +247,16 @@ impl QuickFixBackend {
 pub fn quick_fix_sinks(
     runtime: &Handle,
     events: &mpsc::UnboundedSender<AppEvent>,
+    language_service: crate::typescript_lsp::TypeScriptLanguageService,
 ) -> (QuickFixSink, QuickFixExecuteSink) {
     let backend = QuickFixBackend::new();
     (
-        quick_fix_sink_with_backend(runtime.clone(), events.clone(), backend.clone()),
+        quick_fix_sink_with_language_service(
+            runtime.clone(),
+            events.clone(),
+            backend.clone(),
+            language_service,
+        ),
         quick_fix_execute_sink_with_backend(runtime.clone(), events.clone(), backend),
     )
 }
@@ -247,7 +272,23 @@ pub fn quick_fix_sink_with_backend(
         let events = events.clone();
         let backend = backend.clone();
         runtime.spawn(async move {
-            resolve_and_emit(request, backend, events).await;
+            resolve_and_emit(request, backend, events, None).await;
+        });
+    })
+}
+
+fn quick_fix_sink_with_language_service(
+    runtime: Handle,
+    events: mpsc::UnboundedSender<AppEvent>,
+    backend: QuickFixBackend,
+    language_service: crate::typescript_lsp::TypeScriptLanguageService,
+) -> QuickFixSink {
+    Arc::new(move |request| {
+        let events = events.clone();
+        let backend = backend.clone();
+        let language_service = language_service.clone();
+        runtime.spawn(async move {
+            resolve_and_emit(request, backend, events, Some(language_service)).await;
         });
     })
 }
@@ -273,9 +314,18 @@ async fn resolve_and_emit(
     request: QuickFixRequest,
     backend: QuickFixBackend,
     events: mpsc::UnboundedSender<AppEvent>,
+    language_service: Option<crate::typescript_lsp::TypeScriptLanguageService>,
 ) {
     let request_id = request.request_id;
     let language = SourceLanguageKind::from_path(&request.source_path);
+    if let Some(LanguageServerKind::Dart | LanguageServerKind::TypeScript) =
+        LanguageServerKind::for_path(&request.source_path)
+    {
+        if let Some(service) = language_service {
+            resolve_lsp_quickfix(request, backend, events, service).await;
+            return;
+        }
+    }
     let lsp_client = (language == SourceLanguageKind::Java)
         .then(|| backend.current_lsp())
         .flatten()
@@ -331,7 +381,7 @@ async fn resolve_and_emit(
             {
                 Ok(Ok(choices)) => {
                     let items = lsp_choices_to_items(&choices, &abs_source, &level1);
-                    backend.cache_choices(request_id, choices);
+                    backend.cache_choices(request_id, choices, Arc::clone(&client));
                     items
                 }
                 _ => Vec::new(),
@@ -345,6 +395,69 @@ async fn resolve_and_emit(
         QuickFixOutcome::Ready {
             anchor_byte,
             items: lsp_items,
+            is_final: true,
+        }
+    };
+    drop(events.send(AppEvent::QuickFixResolved {
+        request_id,
+        outcome,
+    }));
+}
+
+async fn resolve_lsp_quickfix(
+    request: QuickFixRequest,
+    backend: QuickFixBackend,
+    events: mpsc::UnboundedSender<AppEvent>,
+    language_service: crate::typescript_lsp::TypeScriptLanguageService,
+) {
+    let request_id = request.request_id;
+    let abs_source = absolute_source(request.project_root.as_deref(), &request.source_path);
+    drop(events.send(AppEvent::QuickFixResolved {
+        request_id,
+        outcome: QuickFixOutcome::Empty { is_final: false },
+    }));
+    let Ok(client) = language_service
+        .synchronize(
+            request.project_root.as_deref(),
+            &request.source_path,
+            &request.source_text,
+            &request.open_buffers,
+        )
+        .await
+    else {
+        drop(events.send(AppEvent::QuickFixResolved {
+            request_id,
+            outcome: QuickFixOutcome::Empty { is_final: true },
+        }));
+        return;
+    };
+    let Ok(uri) = path_to_lsp_uri(&abs_source) else {
+        drop(events.send(AppEvent::QuickFixResolved {
+            request_id,
+            outcome: QuickFixOutcome::Empty { is_final: true },
+        }));
+        return;
+    };
+    let snapshot = Buffer::from_text(&request.source_text).snapshot();
+    let cursor = request.cursor_byte.min(snapshot.len_bytes());
+    let point = utf16_point_at_byte(&snapshot, cursor);
+    let range = Utf16Range::new(point, point);
+    let choices = tokio::time::timeout(
+        LSP_CODE_ACTION_TIMEOUT,
+        code_actions(&client, client.diagnostics(), uri.as_str(), range),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default();
+    let items = lsp_choices_to_items(&choices, &abs_source, &[]);
+    backend.cache_choices(request_id, choices, Arc::clone(&client));
+    let outcome = if items.is_empty() {
+        QuickFixOutcome::Empty { is_final: true }
+    } else {
+        QuickFixOutcome::Ready {
+            anchor_byte: cursor,
+            items,
             is_final: true,
         }
     };
@@ -565,11 +678,13 @@ async fn execute_lsp_action(
         edits: Vec::new(),
         message: Some(message.to_owned()),
     };
-    let Some(choice) = backend.cached_choice(request.request_id, request.lsp_action_index) else {
+    let Some((choice, cached_client)) =
+        backend.cached_choice(request.request_id, request.lsp_action_index)
+    else {
         return failure("Quick fix is no longer available");
     };
-    let Some(client) = backend.current_lsp() else {
-        return failure("Java language server is not running");
+    let Some(client) = cached_client.or_else(|| backend.current_lsp()) else {
+        return failure("Language server is not running");
     };
     let title = choice.title.clone();
     let abs_source = absolute_source(request.project_root.as_deref(), &request.source_path);
@@ -768,7 +883,7 @@ mod tests {
     fn choice_cache_evicts_oldest_requests() {
         let mut cache = LspChoiceCache::default();
         for id in 0..=(MAX_CACHED_REQUESTS as u64) {
-            cache.insert(id, vec![choice("A", "quickfix", None)]);
+            cache.insert(id, vec![choice("A", "quickfix", None)], None);
         }
         assert!(cache.get(0, 0).is_none());
         assert!(cache.get(MAX_CACHED_REQUESTS as u64, 0).is_some());

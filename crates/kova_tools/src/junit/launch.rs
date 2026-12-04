@@ -296,14 +296,22 @@ pub fn build_test_command(
             (node_package_manager(project_root), Vec::new())
         }
         BuildTool::Flutter => {
-            args.extend(["test".to_owned(), "--reporter".to_owned(), "expanded".to_owned()]);
+            args.extend([
+                "test".to_owned(),
+                "--reporter".to_owned(),
+                "expanded".to_owned(),
+            ]);
             for target in targets {
                 args.extend(["--plain-name".to_owned(), target.clone()]);
             }
             (PathBuf::from("flutter"), Vec::new())
         }
         BuildTool::Dart => {
-            args.extend(["test".to_owned(), "--reporter".to_owned(), "expanded".to_owned()]);
+            args.extend([
+                "test".to_owned(),
+                "--reporter".to_owned(),
+                "expanded".to_owned(),
+            ]);
             for target in targets {
                 args.extend(["--name".to_owned(), target.clone()]);
             }
@@ -562,7 +570,13 @@ mod tests {
         assert_eq!(flutter.program, PathBuf::from("flutter"));
         assert_eq!(
             flutter.args,
-            vec!["test", "--reporter", "expanded", "--plain-name", "renders counter"]
+            vec![
+                "test",
+                "--reporter",
+                "expanded",
+                "--plain-name",
+                "renders counter"
+            ]
         );
 
         let dart = build_test_command(

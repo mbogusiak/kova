@@ -1727,13 +1727,14 @@ fn install_shell_sinks(
         runtime.clone(),
         events.clone(),
         hover_backend,
-        Some(typescript_lsp),
+        Some(typescript_lsp.clone()),
     ));
     shell.set_parameter_info_sink(parameter_info::parameter_info_sink(
         runtime.clone(),
         events.clone(),
     ));
-    let (quick_fix_sink, quick_fix_execute_sink) = quick_fix::quick_fix_sinks(runtime, events);
+    let (quick_fix_sink, quick_fix_execute_sink) =
+        quick_fix::quick_fix_sinks(runtime, events, typescript_lsp);
     shell.set_quick_fix_sink(quick_fix_sink);
     shell.set_quick_fix_execute_sink(quick_fix_execute_sink);
     shell.set_project_host_sink(project_host_sink);

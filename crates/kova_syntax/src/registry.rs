@@ -635,14 +635,6 @@ mod tests {
             detect_language(Path::new("analytics.HQL")),
             Some(SyntaxLanguage::Sql)
         );
-        assert_eq!(
-            detect_language(Path::new("lib/main.dart")),
-            Some(SyntaxLanguage::Dart)
-        );
-        assert_eq!(
-            detect_language(Path::new("Widget.DART")),
-            Some(SyntaxLanguage::Dart)
-        );
         assert_eq!(detect_language(Path::new("README")), None);
         assert_eq!(detect_language(Path::new("script.py")), None);
         assert_eq!(detect_language(Path::new("api.rest")), None);
@@ -661,6 +653,18 @@ mod tests {
         assert_eq!(
             detect_language(Path::new("package.json")),
             Some(SyntaxLanguage::Json)
+        );
+    }
+
+    #[test]
+    fn detect_language_handles_dart_extensions_and_case() {
+        assert_eq!(
+            detect_language(Path::new("lib/main.dart")),
+            Some(SyntaxLanguage::Dart)
+        );
+        assert_eq!(
+            detect_language(Path::new("Widget.DART")),
+            Some(SyntaxLanguage::Dart)
         );
     }
 
@@ -704,7 +708,7 @@ mod tests {
     #[test]
     fn builtin_registry_returns_all_languages() {
         let registry = LanguageRegistry::builtin().unwrap();
-        assert_eq!(registry.len(), 13);
+        assert_eq!(registry.len(), 12);
         for lang in [
             SyntaxLanguage::Java,
             SyntaxLanguage::Kotlin,

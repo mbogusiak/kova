@@ -221,8 +221,7 @@ pub enum TreeActivation {
     OpenFile(PathBuf),
 }
 
-/// Returns `true` when `name` follows JVM test naming conventions (`*Test.*`, `*Tests.*`,
-/// `*IT.*`, `Test*.*`, `*Spec.groovy`, `*Specification.groovy`, `*Spec.kt`).
+/// Returns `true` when `name` follows JVM test naming conventions or Dart's `*_test.dart` form.
 #[must_use]
 pub fn is_test_file_name(name: &str) -> bool {
     let path = Path::new(name);
@@ -231,11 +230,12 @@ pub fn is_test_file_name(name: &str) -> bool {
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    if ext == "dart" {
+        return path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem.to_ascii_lowercase().ends_with("_test"));
+    }
     if !matches!(ext.as_str(), "java" | "kt" | "groovy") {
         return false;
     }
@@ -1537,7 +1537,10 @@ mod tests {
             FileIconKind::PackageJson
         );
         assert_eq!(file_icon_kind_for("lib/main.dart"), FileIconKind::Dart);
-        assert_eq!(file_icon_kind_for("test/widget_test.dart"), FileIconKind::DartTest);
+        assert_eq!(
+            file_icon_kind_for("test/widget_test.dart"),
+            FileIconKind::DartTest
+        );
         assert_eq!(lang_hint_for("main.dart"), "D");
         assert_eq!(lang_hint_for("widget_test.dart"), "T");
         assert_eq!(file_icon_kind_for("application.yml"), FileIconKind::Yaml);
@@ -1563,6 +1566,8 @@ mod tests {
         assert_eq!(lang_hint_for("OrderSpec.kt"), "T");
         assert_eq!(lang_hint_for("OrderIT.java"), "T");
         assert_eq!(lang_hint_for("TestOrder.java"), "T");
+        assert!(is_test_file_name("widget_test.dart"));
+        assert!(!is_test_file_name("main.dart"));
 
         assert!(is_test_file_path(Path::new(
             "src/test/groovy/com/kova/OrderSpec.groovy"

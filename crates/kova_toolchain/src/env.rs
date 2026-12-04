@@ -610,7 +610,7 @@ mod tests {
 
         assert_eq!(
             sdk.language_server_command().map(|command| command.program),
-            Some(dart)
+            Some(dart.canonicalize().expect("canonical bundled Dart path"))
         );
     }
 }

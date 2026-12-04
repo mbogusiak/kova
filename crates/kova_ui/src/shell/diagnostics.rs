@@ -120,7 +120,7 @@ impl WorkspaceShell {
         self.push_document_diagnostics(key, cx);
     }
 
-    /// Sends the Java/Kotlin document `key` to the host for local semantic analysis.
+    /// Sends JVM documents for local analysis and registered LSP documents for synchronization.
     pub(super) fn request_local_analysis(&mut self, key: &Path) {
         let is_jvm = matches!(
             SourceLanguageKind::from_path(key),
@@ -132,7 +132,7 @@ impl WorkspaceShell {
             .is_some_and(|extension| {
                 matches!(
                     extension.to_ascii_lowercase().as_str(),
-                    "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs"
+                    "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "dart"
                 )
             });
         if !is_jvm && !is_typescript {

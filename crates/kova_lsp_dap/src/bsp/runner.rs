@@ -1004,7 +1004,7 @@ mod tests {
                 "test/widget_test.dart"
             ]
         );
-        assert!(flutter.report_dirs.is_empty());
+        assert_eq!(flutter.report_dirs, Vec::<PathBuf>::new());
 
         std::fs::write(
             tmp.path().join("pubspec.yaml"),
@@ -1028,7 +1028,7 @@ mod tests {
                 "test/widget_test.dart"
             ]
         );
-        assert!(dart.report_dirs.is_empty());
+        assert_eq!(dart.report_dirs, Vec::<PathBuf>::new());
     }
 
     #[cfg(unix)]

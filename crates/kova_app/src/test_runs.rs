@@ -88,6 +88,10 @@ pub fn run_sinks(runtime: Handle, events: mpsc::UnboundedSender<AppEvent>) -> Ru
     run_sinks_with_grace(runtime, events, kova_lsp_dap::bsp::STOP_GRACE)
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the sender is cloned into separate asynchronous run sinks"
+)]
 fn run_sinks_with_grace(
     runtime: Handle,
     events: mpsc::UnboundedSender<AppEvent>,

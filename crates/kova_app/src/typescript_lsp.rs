@@ -1,4 +1,4 @@
-//! Production host for TypeScript language-server sessions.
+//! Production host for TypeScript and Dart language-server sessions.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ type SessionKey = (PathBuf, LanguageServerKind);
 type SessionMap = HashMap<SessionKey, Arc<LanguageSession>>;
 
 #[derive(Clone)]
-/// Shared production service for JavaScript and TypeScript project LSP sessions.
+/// Shared production service for JavaScript, TypeScript, and Dart project LSP sessions.
 pub struct TypeScriptLanguageService {
     sessions: Arc<Mutex<SessionMap>>,
     unavailable_notices: Arc<Mutex<HashSet<(PathBuf, LanguageServerKind)>>>,
@@ -170,7 +170,7 @@ impl TypeScriptLanguageService {
         if let Some(session) = sessions.get(&key) {
             return Ok(Arc::clone(session));
         }
-        let command = kind.command();
+        let command = kind.command(project_root)?;
         let client = LanguageServerClient::start_with_command(
             Path::new(&command.program),
             &command.args,

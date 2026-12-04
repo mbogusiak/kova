@@ -103,10 +103,7 @@ impl EntryPoint {
                     _ => self.id.clone(),
                 }
             }
-            EntryPointKind::DartTest => self
-                .method_name
-                .clone()
-                .unwrap_or_else(|| self.id.clone()),
+            EntryPointKind::DartTest => self.method_name.clone().unwrap_or_else(|| self.id.clone()),
             EntryPointKind::HttpRequest | EntryPointKind::SqlStatement => self.id.clone(),
         }
     }
@@ -210,7 +207,10 @@ fn detect_dart_entry_points(snapshot: &BufferSnapshot) -> Vec<EntryPoint> {
                 .replace("\\'", "'")
                 .replace("\\\"", "\"")
                 .replace("\\\\", "\\");
-            let line = source[..start].bytes().filter(|byte| *byte == b'\n').count();
+            let line = source[..start]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count();
             let name = name.trim().to_owned();
             if name.is_empty() {
                 pos = cursor + 1;
@@ -233,7 +233,9 @@ fn detect_dart_entry_points(snapshot: &BufferSnapshot) -> Vec<EntryPoint> {
                 http_url: None,
             });
             pos = literal_start;
+            continue;
         }
+        pos += 1;
     }
     entries
 }

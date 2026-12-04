@@ -464,7 +464,8 @@ pub fn run_local_analysis(
 }
 
 /// Creates the [`LocalAnalysisSink`] installed on [`kova_ui::WorkspaceShell`], sharing the JDK
-/// and dependency indexes of `backend`.
+/// and dependency indexes of `backend`; Dart and TypeScript documents are synchronized with the
+/// shared standalone-language-server host.
 #[must_use]
 pub fn local_analysis_sink(
     runtime: Handle,
@@ -488,14 +489,14 @@ pub fn local_analysis_sink_with_typescript(
         let events = events.clone();
         let backend = backend.clone();
         let typescript = typescript.clone();
-        let is_typescript =
-            kova_lsp_dap::lsp::LanguageServerKind::for_path(&request.source_path).is_some();
+        let server_kind = kova_lsp_dap::lsp::LanguageServerKind::for_path(&request.source_path);
+        let is_typescript = server_kind == Some(kova_lsp_dap::lsp::LanguageServerKind::TypeScript);
         if is_typescript {
             eslint.schedule(&runtime, events.clone(), request.clone());
         }
         runtime.spawn(async move {
             if let Some(service) = typescript
-                && is_typescript
+                && server_kind.is_some()
             {
                 drop(
                     service

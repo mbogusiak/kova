@@ -89,7 +89,10 @@ pub fn detect_build_tool(root: &Path) -> Option<BuildToolKind> {
     match BuildSystemKind::detect(root) {
         BuildSystemKind::Gradle | BuildSystemKind::Mixed => Some(BuildToolKind::Gradle),
         BuildSystemKind::Maven => Some(BuildToolKind::Maven),
-        BuildSystemKind::Cargo | BuildSystemKind::Unknown => None,
+        BuildSystemKind::Cargo
+        | BuildSystemKind::Flutter
+        | BuildSystemKind::Dart
+        | BuildSystemKind::Unknown => None,
     }
 }
 

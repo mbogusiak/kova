@@ -1553,9 +1553,7 @@ impl WorkspaceShell {
     fn handle_run_request(&mut self, request: &RunEntryPointRequested, cx: &mut Context<'_, Self>) {
         if matches!(
             request.kind,
-            EntryPointKind::JvmTestMethod
-                | EntryPointKind::JvmTestClass
-                | EntryPointKind::DartTest
+            EntryPointKind::JvmTestMethod | EntryPointKind::JvmTestClass | EntryPointKind::DartTest
         ) {
             let label = test_label(&request.symbol_name);
             let file = match (self.project.root(), &request.file_path) {
@@ -7281,9 +7279,10 @@ impl WorkspaceShell {
             );
         }
         let flutter_run_active = self.active_project_run_id.is_some()
-            && self.project.root().is_some_and(|root| {
-                BuildSystemKind::detect(root) == BuildSystemKind::Flutter
-            });
+            && self
+                .project
+                .root()
+                .is_some_and(|root| BuildSystemKind::detect(root) == BuildSystemKind::Flutter);
         if flutter_run_active {
             right_actions = right_actions.child(
                 div()
@@ -7485,8 +7484,11 @@ impl WorkspaceShell {
         }
         if let Some(sink) = &self.cancel_run_sink {
             sink(CancelRunKind::HotReload);
-            self.bottom_panel
-                .append_build_log("Flutter hot reload requested.", BuildLogKind::Info, None);
+            self.bottom_panel.append_build_log(
+                "Flutter hot reload requested.",
+                BuildLogKind::Info,
+                None,
+            );
             self.dock_layout.bottom_open = Some(DockToolId::Run);
         }
         cx.notify();

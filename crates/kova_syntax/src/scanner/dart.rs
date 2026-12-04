@@ -10,6 +10,10 @@ use crate::scanner::{LineIndex, ScanBudget, ScannedDocument, SpanBuilder, finali
 ///
 /// This deliberately uses a lightweight lexer instead of a Tree-sitter grammar; it does not
 /// build a Dart AST or report semantic diagnostics.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the bounded lexical scanner keeps token and fold state transitions together"
+)]
 pub(crate) fn scan(
     source: &str,
     budget: &mut ScanBudget<'_>,
