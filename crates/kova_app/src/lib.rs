@@ -20,6 +20,7 @@ pub mod parameter_info;
 pub mod quick_fix;
 pub mod test_runs;
 pub mod theme_watch;
+pub mod typescript_lsp;
 pub mod updater;
 
 use std::collections::{HashMap, HashSet};
@@ -162,6 +163,8 @@ pub enum AppEvent {
     SettingsWritten(Result<(), String>),
     /// The configuration watcher could not be started.
     ConfigUnavailable(String),
+    /// A selected language-server process could not be started.
+    LanguageServerUnavailable(String),
     /// A batch of `JUnit` / `Cargo` *Test Runner* events for run `run_id` (`KOVA-040`).
     TestEvents {
         /// Run identifier from the shell's request.
@@ -915,7 +918,8 @@ pub fn handle_app_event(
             shell.clear_notice(cx);
         }
         AppEvent::Theme(ThemeWatchEvent::ConfigReloaded) => shell.clear_notice(cx),
-        AppEvent::Theme(ThemeWatchEvent::Warning(message)) => {
+        AppEvent::Theme(ThemeWatchEvent::Warning(message))
+        | AppEvent::LanguageServerUnavailable(message) => {
             shell.set_notice(StatusKind::Warning, message, cx);
         }
         AppEvent::Theme(ThemeWatchEvent::Settings(source)) => {
@@ -1702,18 +1706,28 @@ fn install_shell_sinks(
         runtime.clone(),
         events.clone(),
     ));
-    shell.set_definition_sink(definition::definition_sink(runtime.clone(), events.clone()));
-    shell.set_completion_sink(completion::completion_sink(runtime.clone(), events.clone()));
+    let typescript_lsp = typescript_lsp::TypeScriptLanguageService::new(events.clone());
+    shell.set_definition_sink(definition::definition_sink_with_typescript(
+        runtime.clone(),
+        events.clone(),
+        typescript_lsp.clone(),
+    ));
+    shell.set_completion_sink(completion::completion_sink_with_typescript(
+        runtime.clone(),
+        events.clone(),
+        typescript_lsp.clone(),
+    ));
     let hover_backend = hover_doc::HoverDocBackend::new();
     shell.set_hover_doc_sink(hover_doc::hover_doc_sink_with_backend(
         runtime.clone(),
         events.clone(),
         hover_backend.clone(),
     ));
-    shell.set_local_analysis_sink(diagnostics::local_analysis_sink(
+    shell.set_local_analysis_sink(diagnostics::local_analysis_sink_with_typescript(
         runtime.clone(),
         events.clone(),
         hover_backend,
+        Some(typescript_lsp),
     ));
     shell.set_parameter_info_sink(parameter_info::parameter_info_sink(
         runtime.clone(),

@@ -28,7 +28,7 @@ use kova_jvm_index::{
     parse_class_bytes,
 };
 use kova_lsp_dap::lsp::features::{CompletionCandidate, CompletionTrigger, completion};
-use kova_lsp_dap::lsp::{JdtlsClient, LspLifecycleState, path_to_lsp_uri};
+use kova_lsp_dap::lsp::{JdtlsClient, LanguageServerKind, LspLifecycleState, path_to_lsp_uri};
 use kova_toolchain::{JdkDiscoveryRoots, discover_jdks};
 use kova_ui::{CompletionOutcome, CompletionRequest, CompletionSink};
 use lsp_types::CompletionItemKind;
@@ -198,10 +198,43 @@ pub fn completion_sink_with_backend(
     events: mpsc::UnboundedSender<AppEvent>,
     backend: CompletionBackend,
 ) -> CompletionSink {
+    completion_sink_inner(runtime, events, backend, None)
+}
+
+/// Creates the production completion sink with TypeScript server routing enabled.
+#[must_use]
+pub fn completion_sink_with_typescript(
+    runtime: Handle,
+    events: mpsc::UnboundedSender<AppEvent>,
+    typescript: crate::typescript_lsp::TypeScriptLanguageService,
+) -> CompletionSink {
+    completion_sink_inner(runtime, events, CompletionBackend::new(), Some(typescript))
+}
+
+fn completion_sink_inner(
+    runtime: Handle,
+    events: mpsc::UnboundedSender<AppEvent>,
+    backend: CompletionBackend,
+    typescript: Option<crate::typescript_lsp::TypeScriptLanguageService>,
+) -> CompletionSink {
     Arc::new(move |request: CompletionRequest| {
         let events = events.clone();
         let backend = backend.clone();
+        let typescript = typescript.clone();
         runtime.spawn(async move {
+            if LanguageServerKind::for_path(&request.source_path).is_some()
+                && let Some(service) = typescript
+            {
+                let outcome = service
+                    .complete(&request)
+                    .await
+                    .unwrap_or(CompletionOutcome::Empty { is_final: true });
+                drop(events.send(AppEvent::CompletionResolved {
+                    request_id: request.request_id,
+                    outcome,
+                }));
+                return;
+            }
             resolve_and_emit(request, backend, events).await;
         });
     })

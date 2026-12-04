@@ -1,0 +1,472 @@
+//! Production host for TypeScript language-server sessions.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use kova_buffer::Utf16Point;
+use kova_core::completion::extract_completion_context;
+use kova_lsp_dap::lsp::features::{CompletionTrigger, completion};
+use kova_lsp_dap::lsp::{
+    ClientRuntimeConfig, LanguageServerClient, LanguageServerKind, LspEvent, path_to_lsp_uri,
+};
+use kova_ui::diagnostics::LspDiagnosticInput;
+use kova_ui::{CompletionOutcome, CompletionRequest, DefinitionOutcome, DefinitionRequest};
+use tokio::sync::{Mutex, mpsc};
+
+use crate::AppEvent;
+
+type SessionKey = (PathBuf, LanguageServerKind);
+type SessionMap = HashMap<SessionKey, Arc<LanguageSession>>;
+
+#[derive(Clone)]
+/// Shared production service for JavaScript and TypeScript project LSP sessions.
+pub struct TypeScriptLanguageService {
+    sessions: Arc<Mutex<SessionMap>>,
+    unavailable_notices: Arc<Mutex<HashSet<(PathBuf, LanguageServerKind)>>>,
+    events: mpsc::UnboundedSender<AppEvent>,
+}
+
+impl std::fmt::Debug for TypeScriptLanguageService {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TypeScriptLanguageService")
+            .finish_non_exhaustive()
+    }
+}
+
+struct LanguageSession {
+    client: Arc<LanguageServerClient>,
+    documents: Mutex<HashMap<PathBuf, (i32, String)>>,
+}
+
+impl TypeScriptLanguageService {
+    pub(crate) fn new(events: mpsc::UnboundedSender<AppEvent>) -> Self {
+        Self {
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            unavailable_notices: Arc::new(Mutex::new(HashSet::new())),
+            events,
+        }
+    }
+
+    /// Starts the selected server and keeps the editor's open snapshots synchronized.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file has no registered server, the server cannot be started,
+    /// or document synchronization fails.
+    pub async fn synchronize(
+        &self,
+        root: Option<&Path>,
+        path: &Path,
+        text: &str,
+        open_buffers: &[(PathBuf, String)],
+    ) -> Result<Arc<LanguageServerClient>, String> {
+        let absolute_source = absolute_path(root, path);
+        let project_root = root
+            .map(Path::to_path_buf)
+            .or_else(|| absolute_source.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| absolute_source.clone());
+        let kind = LanguageServerKind::for_path(&absolute_source)
+            .ok_or_else(|| "No language server is registered for this file type.".to_owned())?;
+        let session = match self.session(&project_root, kind).await {
+            Ok(session) => session,
+            Err(error) => {
+                self.notify_unavailable(&project_root, kind, &error).await;
+                return Err(error);
+            }
+        };
+        let mut documents: Vec<_> = open_buffers
+            .iter()
+            .filter(|(candidate, _)| kind.supports_path(&absolute_path(root, candidate)))
+            .cloned()
+            .collect();
+        documents.retain(|(candidate, _)| candidate != path && candidate != &absolute_source);
+        documents.push((path.to_path_buf(), text.to_owned()));
+        let mut synced = session.documents.lock().await;
+        let mut active_documents = HashSet::new();
+        for (document_path, document_text) in documents {
+            let absolute_document = absolute_path(root, &document_path);
+            if !kind.supports_path(&absolute_document) {
+                continue;
+            }
+            active_documents.insert(absolute_document.clone());
+            let uri = path_to_lsp_uri(&absolute_document).map_err(|error| error.to_string())?;
+            match synced.get_mut(&absolute_document) {
+                Some((version, previous)) if previous != &document_text => {
+                    *version = version.saturating_add(1);
+                    session
+                        .client
+                        .notify(
+                            "textDocument/didChange",
+                            serde_json::json!({
+                                "textDocument": { "uri": uri.as_str(), "version": *version },
+                                "contentChanges": [{ "text": document_text }],
+                            }),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    *previous = document_text;
+                }
+                Some(_) => {}
+                None => {
+                    let language_id = kind.language_id(&absolute_document);
+                    session
+                        .client
+                        .notify(
+                            "textDocument/didOpen",
+                            serde_json::json!({
+                                "textDocument": {
+                                    "uri": uri.as_str(),
+                                    "languageId": language_id,
+                                    "version": 1,
+                                    "text": document_text,
+                                }
+                            }),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    synced.insert(absolute_document, (1, document_text));
+                }
+            }
+        }
+        let removed_documents = documents_to_close(&synced, &active_documents);
+        for document in removed_documents {
+            let uri = path_to_lsp_uri(&document).map_err(|error| error.to_string())?;
+            session
+                .client
+                .notify(
+                    "textDocument/didClose",
+                    serde_json::json!({ "textDocument": { "uri": uri.as_str() } }),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            synced.remove(&document);
+        }
+        drop(synced);
+        Ok(Arc::clone(&session.client))
+    }
+
+    async fn notify_unavailable(&self, root: &Path, kind: LanguageServerKind, error: &str) {
+        let key = (root.to_path_buf(), kind);
+        if self.unavailable_notices.lock().await.insert(key) {
+            drop(
+                self.events
+                    .send(AppEvent::LanguageServerUnavailable(format!(
+                        "{} language server could not start: {error}",
+                        kind.label()
+                    ))),
+            );
+        }
+    }
+
+    async fn session(
+        &self,
+        project_root: &Path,
+        kind: LanguageServerKind,
+    ) -> Result<Arc<LanguageSession>, String> {
+        let mut sessions = self.sessions.lock().await;
+        let key = (project_root.to_path_buf(), kind);
+        if let Some(session) = sessions.get(&key) {
+            return Ok(Arc::clone(session));
+        }
+        let command = kind.command();
+        let client = LanguageServerClient::start_with_command(
+            Path::new(&command.program),
+            &command.args,
+            ClientRuntimeConfig::new(project_root),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let client = Arc::new(client);
+        let session = Arc::new(LanguageSession {
+            client: Arc::clone(&client),
+            documents: Mutex::new(HashMap::new()),
+        });
+        self.forward_diagnostics(client.subscribe_events());
+        sessions.insert(key, Arc::clone(&session));
+        self.unavailable_notices
+            .lock()
+            .await
+            .remove(&(project_root.to_path_buf(), kind));
+        Ok(session)
+    }
+
+    fn forward_diagnostics(&self, mut events_rx: tokio::sync::broadcast::Receiver<LspEvent>) {
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            loop {
+                let event = match events_rx.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                };
+                let LspEvent::DiagnosticsReceived {
+                    uri,
+                    version,
+                    diagnostics_json,
+                } = event
+                else {
+                    continue;
+                };
+                let Some(path) = uri
+                    .parse::<lsp_types::Uri>()
+                    .ok()
+                    .and_then(|uri| kova_lsp_dap::lsp::lsp_uri_to_path(&uri))
+                else {
+                    continue;
+                };
+                let diagnostics =
+                    serde_json::from_value::<Vec<lsp_types::Diagnostic>>(diagnostics_json)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|diagnostic| {
+                            let severity = match diagnostic.severity {
+                                Some(level) if level == lsp_types::DiagnosticSeverity::ERROR => {
+                                    kova_core::diagnostics::DiagnosticSeverity::Error
+                                }
+                                Some(level) if level == lsp_types::DiagnosticSeverity::WARNING => {
+                                    kova_core::diagnostics::DiagnosticSeverity::Warning
+                                }
+                                _ => kova_core::diagnostics::DiagnosticSeverity::Info,
+                            };
+                            LspDiagnosticInput {
+                                range: kova_buffer::Utf16Range::new(
+                                    Utf16Point::new(
+                                        usize::try_from(diagnostic.range.start.line)
+                                            .unwrap_or(usize::MAX),
+                                        usize::try_from(diagnostic.range.start.character)
+                                            .unwrap_or(usize::MAX),
+                                    ),
+                                    Utf16Point::new(
+                                        usize::try_from(diagnostic.range.end.line)
+                                            .unwrap_or(usize::MAX),
+                                        usize::try_from(diagnostic.range.end.character)
+                                            .unwrap_or(usize::MAX),
+                                    ),
+                                ),
+                                severity,
+                                code: diagnostic.code.map(|code| match code {
+                                    lsp_types::NumberOrString::Number(number) => number.to_string(),
+                                    lsp_types::NumberOrString::String(string) => string,
+                                }),
+                                message: diagnostic.message,
+                            }
+                        })
+                        .collect();
+                if events
+                    .send(AppEvent::LspDiagnostics {
+                        path,
+                        version,
+                        diagnostics,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Synchronizes the current editor snapshots and requests LSP completion proposals.
+    pub async fn complete(&self, request: &CompletionRequest) -> Option<CompletionOutcome> {
+        let client = self
+            .synchronize(
+                request.project_root.as_deref(),
+                &request.source_path,
+                &request.source_text,
+                &request.open_buffers,
+            )
+            .await
+            .ok()?;
+        let path = absolute_path(request.project_root.as_deref(), &request.source_path);
+        let uri = path_to_lsp_uri(&path).ok()?;
+        let snapshot = kova_buffer::Buffer::from_text(&request.source_text).snapshot();
+        let trigger_kind = request.trigger_kind;
+        let context = extract_completion_context(
+            &snapshot,
+            &request.source_path,
+            request.cursor_byte,
+            trigger_kind,
+        );
+        let Some(context) = context else {
+            return Some(CompletionOutcome::Empty { is_final: true });
+        };
+        let position = crate::definition::utf16_point_at_byte(&snapshot, request.cursor_byte);
+        let trigger = match request.trigger_kind {
+            kova_core::completion::CompletionTriggerKind::AutoChar(character) => {
+                CompletionTrigger::TriggerCharacter(character)
+            }
+            _ => CompletionTrigger::Invoked,
+        };
+        let result = completion(&client, uri.as_str(), position, trigger)
+            .await
+            .ok()?;
+        let proposals = result
+            .candidates
+            .iter()
+            .map(|candidate| crate::completion::map_lsp_candidate(candidate, false))
+            .collect();
+        Some(CompletionOutcome::Ready {
+            anchor_byte: context.anchor_byte,
+            is_method_reference: context.is_method_reference,
+            initial_prefix: context.prefix,
+            proposals,
+            is_final: true,
+            is_incomplete: result.is_incomplete,
+        })
+    }
+
+    /// Synchronizes the current editor snapshots and resolves the symbol through LSP definition.
+    pub async fn definition(&self, request: &DefinitionRequest) -> DefinitionOutcome {
+        let Some(symbol_name) = identifier_at_cursor(&request.source_text, request.cursor_byte)
+        else {
+            return DefinitionOutcome::NoSymbolAtCursor;
+        };
+        let Ok(client) = self
+            .synchronize(
+                request.project_root.as_deref(),
+                &request.source_path,
+                &request.source_text,
+                &request.open_buffers,
+            )
+            .await
+        else {
+            return DefinitionOutcome::NotFound { symbol_name };
+        };
+        let path = absolute_path(request.project_root.as_deref(), &request.source_path);
+        let Ok(uri) = path_to_lsp_uri(&path) else {
+            return DefinitionOutcome::NotFound { symbol_name };
+        };
+        let snapshot = kova_buffer::Buffer::from_text(&request.source_text).snapshot();
+        let pos = crate::definition::utf16_point_at_byte(&snapshot, request.cursor_byte);
+        let response = client
+            .request::<_, Option<lsp_types::GotoDefinitionResponse>>(
+                "textDocument/definition",
+                serde_json::json!({
+                    "textDocument": { "uri": uri.as_str() },
+                    "position": { "line": pos.row, "character": pos.column },
+                }),
+            )
+            .await;
+        let Ok(Some(response)) = response else {
+            return DefinitionOutcome::NotFound { symbol_name };
+        };
+        let location = match response {
+            lsp_types::GotoDefinitionResponse::Scalar(location) => Some(location),
+            lsp_types::GotoDefinitionResponse::Array(locations) => locations.into_iter().next(),
+            lsp_types::GotoDefinitionResponse::Link(links) => links
+                .into_iter()
+                .next()
+                .map(|link| lsp_types::Location::new(link.target_uri, link.target_selection_range)),
+        };
+        let Some(location) = location else {
+            return DefinitionOutcome::NotFound { symbol_name };
+        };
+        let Some(target_path) = kova_lsp_dap::lsp::lsp_uri_to_path(&location.uri) else {
+            return DefinitionOutcome::NotFound { symbol_name };
+        };
+        let target = request
+            .project_root
+            .as_deref()
+            .and_then(|root| target_path.strip_prefix(root).ok())
+            .map(|relative| kova_ui::DefinitionTargetKind::WorkspaceFile {
+                rel_path: relative.to_path_buf(),
+            })
+            .unwrap_or(kova_ui::DefinitionTargetKind::ExternalFile {
+                path: target_path,
+                read_only: false,
+            });
+        DefinitionOutcome::Found {
+            target,
+            line: usize::try_from(location.range.start.line)
+                .unwrap_or(usize::MAX)
+                .saturating_add(1),
+            column: usize::try_from(location.range.start.character)
+                .unwrap_or(usize::MAX)
+                .saturating_add(1),
+            symbol_name,
+        }
+    }
+}
+
+fn absolute_path(root: Option<&Path>, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.map_or_else(|| path.to_path_buf(), |root| root.join(path))
+    }
+}
+
+fn documents_to_close(
+    opened: &HashMap<PathBuf, (i32, String)>,
+    active: &HashSet<PathBuf>,
+) -> Vec<PathBuf> {
+    opened
+        .keys()
+        .filter(|document| !active.contains(*document))
+        .cloned()
+        .collect()
+}
+
+fn identifier_at_cursor(text: &str, cursor: usize) -> Option<String> {
+    let mut cursor = cursor.min(text.len());
+    while !text.is_char_boundary(cursor) {
+        cursor = cursor.saturating_sub(1);
+    }
+    if cursor == text.len() || !is_js_ident_byte(text.as_bytes().get(cursor).copied()) {
+        cursor = cursor.checked_sub(1)?;
+    }
+    if !is_js_ident_byte(text.as_bytes().get(cursor).copied()) {
+        return None;
+    }
+    let mut start = cursor;
+    while start > 0 && is_js_ident_byte(text.as_bytes().get(start - 1).copied()) {
+        start -= 1;
+    }
+    let mut end = cursor + 1;
+    while is_js_ident_byte(text.as_bytes().get(end).copied()) {
+        end += 1;
+    }
+    let first = *text.as_bytes().get(start)?;
+    (first.is_ascii_alphabetic() || matches!(first, b'_' | b'$'))
+        .then(|| text[start..end].to_owned())
+}
+
+const fn is_js_ident_byte(byte: Option<u8>) -> bool {
+    matches!(
+        byte,
+        Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$')
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifier_lookup_handles_cursor_on_or_after_javascript_name() {
+        assert_eq!(
+            identifier_at_cursor("const value = 1", 7),
+            Some("value".to_owned())
+        );
+        assert_eq!(
+            identifier_at_cursor("const value = 1", 10),
+            Some("value".to_owned())
+        );
+        assert_eq!(identifier_at_cursor("const value = 1", 13), None);
+    }
+
+    #[test]
+    fn stale_open_documents_are_selected_for_did_close() {
+        let first = PathBuf::from("/workspace/src/first.ts");
+        let second = PathBuf::from("/workspace/src/second.ts");
+        let opened = HashMap::from([
+            (first.clone(), (1, "export const first = 1;".to_owned())),
+            (second.clone(), (1, "export const second = 2;".to_owned())),
+        ]);
+        let active = HashSet::from([second.clone()]);
+
+        assert_eq!(documents_to_close(&opened, &active), [first]);
+    }
+}

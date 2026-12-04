@@ -178,6 +178,9 @@ fn missing_tool_message(tool: BuildTool, step: &RunStep, resolved: &Path) -> Opt
             BuildTool::Cargo => {
                 format!("`{name}` not found on PATH: install Rust via rustup (https://rustup.rs).")
             }
+            BuildTool::Node => format!(
+                "`{name}` not found on PATH: install Node.js and the selected package manager."
+            ),
         }
     } else {
         format!("`{name}` not found on PATH: configure a JDK (kova.toml `jdk` or JAVA_HOME).")
@@ -262,7 +265,7 @@ pub async fn run_project(
         ensure_executable(&step.program, &plan.cwd);
         let prepared = prepare_command_env(&plan.cwd, &env, &step.program, &step.args);
         if index == 0
-            && plan.tool != BuildTool::Cargo
+            && !matches!(plan.tool, BuildTool::Cargo | BuildTool::Node)
             && let Err(message) = announce_jdk(&prepared.env_vars, &sink)
         {
             return finish(&sink, None, Some(message));

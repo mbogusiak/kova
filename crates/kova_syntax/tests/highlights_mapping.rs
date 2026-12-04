@@ -1,4 +1,4 @@
-//! Integration tests for KOVA-022: 5 Tree-sitter grammars, `highlights.scm` capture
+//! Integration tests for KOVA-022/KOVA-089: Tree-sitter grammars, `highlights.scm` capture
 //! completeness against `kova_theme`, visible line-range highlighting, and span invariants.
 #![allow(
     clippy::expect_used,
@@ -12,12 +12,14 @@ use kova_syntax::{
 };
 use kova_theme::{AetherTheme, BuiltinTheme, SyntaxLanguage, SyntaxTokenKind, resolve_capture};
 
-const TREE_SITTER_LANGUAGES: [SyntaxLanguage; 5] = [
+const TREE_SITTER_LANGUAGES: [SyntaxLanguage; 7] = [
     SyntaxLanguage::Java,
     SyntaxLanguage::Kotlin,
     SyntaxLanguage::Http,
     SyntaxLanguage::Toml,
     SyntaxLanguage::Json,
+    SyntaxLanguage::JavaScript,
+    SyntaxLanguage::TypeScript,
 ];
 
 const SCANNER_LANGUAGES: [SyntaxLanguage; 4] = [
@@ -113,7 +115,7 @@ fn assert_kinds(spans: &[HighlightSpan], expected: &[SyntaxTokenKind]) {
 #[test]
 fn all_default_grammars_and_queries_compile() {
     let registry = LanguageRegistry::with_defaults().expect("with_defaults succeeds");
-    assert_eq!(registry.len(), 9);
+    assert_eq!(registry.len(), 11);
     for lang in TREE_SITTER_LANGUAGES {
         assert!(registry.contains(lang), "missing {lang:?}");
         let entry = registry.get(lang).expect("entry exists");

@@ -17,10 +17,12 @@ pub enum BuildTool {
     Maven,
     /// Cargo (`Cargo.toml`).
     Cargo,
+    /// Node.js package scripts (`package.json`).
+    Node,
 }
 
 impl BuildTool {
-    /// Detects the build tool of `project_root` (`Gradle` > `Maven` > `Cargo`).
+    /// Detects the build tool of `project_root` (`Gradle` > `Maven` > `Cargo` > `Node`).
     #[must_use]
     pub fn detect(project_root: &Path) -> Option<Self> {
         let gradle = [
@@ -35,6 +37,8 @@ impl BuildTool {
             Some(Self::Maven)
         } else if project_root.join("Cargo.toml").is_file() {
             Some(Self::Cargo)
+        } else if project_root.join("package.json").is_file() {
+            Some(Self::Node)
         } else {
             None
         }
@@ -47,6 +51,7 @@ impl BuildTool {
             Self::Gradle => "Gradle",
             Self::Maven => "Maven",
             Self::Cargo => "Cargo",
+            Self::Node => "Node.js",
         }
     }
 }
@@ -152,6 +157,10 @@ pub fn build_compile_command(
                 "--message-format=json".to_owned(),
             ],
         ),
+        BuildTool::Node => (
+            node_package_manager(project_root),
+            vec!["install".to_owned()],
+        ),
     };
     BuildCommand {
         tool,
@@ -253,6 +262,14 @@ pub fn build_test_command(
             }
             (PathBuf::from("cargo"), Vec::new())
         }
+        BuildTool::Node => {
+            args.push("test".to_owned());
+            if !targets.is_empty() {
+                args.push("--".to_owned());
+                args.extend(targets.iter().cloned());
+            }
+            (node_package_manager(project_root), Vec::new())
+        }
     };
     TestCommand {
         tool,
@@ -261,6 +278,20 @@ pub fn build_test_command(
         working_dir: project_root.to_path_buf(),
         env: env.clone(),
         report_dirs: reports,
+    }
+}
+
+/// Selects a Node package manager using the project lockfile, with npm as the default.
+#[must_use]
+pub fn node_package_manager(project_root: &Path) -> PathBuf {
+    if project_root.join("pnpm-lock.yaml").is_file() {
+        PathBuf::from("pnpm")
+    } else if project_root.join("yarn.lock").is_file() {
+        PathBuf::from("yarn")
+    } else if project_root.join("bun.lock").is_file() || project_root.join("bun.lockb").is_file() {
+        PathBuf::from("bun")
+    } else {
+        PathBuf::from("npm")
     }
 }
 
@@ -278,6 +309,35 @@ mod tests {
         assert_eq!(BuildTool::detect(tmp.path()), Some(BuildTool::Maven));
         std::fs::write(tmp.path().join("build.gradle.kts"), "").unwrap();
         assert_eq!(BuildTool::detect(tmp.path()), Some(BuildTool::Gradle));
+    }
+
+    #[test]
+    fn detects_node_project_and_prefers_lockfiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("package.json"), "{}").unwrap();
+        assert_eq!(BuildTool::detect(tmp.path()), Some(BuildTool::Node));
+        assert_eq!(node_package_manager(tmp.path()), PathBuf::from("npm"));
+        std::fs::write(tmp.path().join("bun.lock"), "").unwrap();
+        std::fs::write(tmp.path().join("yarn.lock"), "").unwrap();
+        std::fs::write(tmp.path().join("pnpm-lock.yaml"), "").unwrap();
+        assert_eq!(node_package_manager(tmp.path()), PathBuf::from("pnpm"));
+        std::fs::remove_file(tmp.path().join("pnpm-lock.yaml")).unwrap();
+        assert_eq!(node_package_manager(tmp.path()), PathBuf::from("yarn"));
+        std::fs::remove_file(tmp.path().join("yarn.lock")).unwrap();
+        assert_eq!(node_package_manager(tmp.path()), PathBuf::from("bun"));
+    }
+
+    #[test]
+    fn node_test_command_uses_selected_package_manager() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("package.json"), "{}").unwrap();
+        std::fs::write(tmp.path().join("pnpm-lock.yaml"), "").unwrap();
+
+        let command = build_test_command(BuildTool::Node, tmp.path(), &[], &[], &BTreeMap::new());
+
+        assert_eq!(command.program, PathBuf::from("pnpm"));
+        assert_eq!(command.args, ["test"]);
+        assert_eq!(command.report_dirs, Vec::<PathBuf>::new());
     }
 
     #[test]

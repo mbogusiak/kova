@@ -358,3 +358,23 @@ fn resilience_syntax_errors_crlf_utf8_and_deep_json() {
     assert_structure_invariants(&deep_outline, &deep_snap);
     assert!(deep_outline.symbol_count() <= MAX_STRUCTURE_DEPTH);
 }
+
+#[test]
+fn javascript_and_tsx_highlight_and_fold_components() {
+    for (language, source) in [
+        (
+            SyntaxLanguage::JavaScript,
+            "const App = () => {\n return <main><h1>Hi</h1></main>;\n};\n",
+        ),
+        (
+            SyntaxLanguage::TypeScript,
+            "const App = () => {\n return (\n <main><h1>Hi</h1></main>\n );\n};\n",
+        ),
+    ] {
+        let (snapshot, tree) = parse(language, source);
+        assert!(tree.root_node().is_some());
+        let folds = extract_folds(&tree, &snapshot);
+        assert_fold_invariants(&folds, &snapshot);
+        assert!(!folds.is_empty(), "no folds for {language:?}: {source}");
+    }
+}

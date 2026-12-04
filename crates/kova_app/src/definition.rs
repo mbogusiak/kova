@@ -26,8 +26,8 @@ use kova_jvm_index::{
     cache_bytecode_decompilation, decompile_class_bytes_to_java, parse_class_bytes,
 };
 use kova_lsp_dap::lsp::{
-    DefinitionResolver, DefinitionTarget, JdtlsClient, LspLifecycleState, find_declaration,
-    path_to_lsp_uri,
+    DefinitionResolver, DefinitionTarget, JdtlsClient, LanguageServerKind, LspLifecycleState,
+    find_declaration, path_to_lsp_uri,
 };
 use kova_lsp_dap::manager::{JdtlsSessionManager, OsProcessMemoryProbe, SessionManagerConfig};
 use kova_toolchain::{
@@ -253,6 +253,33 @@ pub fn definition_sink_with_backend(
         runtime.spawn(async move {
             let request_id = request.request_id;
             let outcome = resolve_definition_request(request, Some(&backend)).await;
+            drop(events.send(AppEvent::DefinitionResolved {
+                request_id,
+                outcome,
+            }));
+        });
+    })
+}
+
+/// Creates the production definition sink with TypeScript server routing enabled.
+#[must_use]
+pub fn definition_sink_with_typescript(
+    runtime: Handle,
+    events: mpsc::UnboundedSender<AppEvent>,
+    typescript: crate::typescript_lsp::TypeScriptLanguageService,
+) -> DefinitionSink {
+    let fallback = LspDefinitionBackend::new();
+    Arc::new(move |request: DefinitionRequest| {
+        let events = events.clone();
+        let typescript = typescript.clone();
+        let fallback = fallback.clone();
+        runtime.spawn(async move {
+            let request_id = request.request_id;
+            let outcome = if LanguageServerKind::for_path(&request.source_path).is_some() {
+                typescript.definition(&request).await
+            } else {
+                resolve_definition_request(request, Some(&fallback)).await
+            };
             drop(events.send(AppEvent::DefinitionResolved {
                 request_id,
                 outcome,

@@ -4,6 +4,7 @@
 pub mod definition;
 pub mod diagnostics;
 pub mod features;
+pub mod language_server;
 pub mod lifecycle;
 pub mod session;
 pub mod sync;
@@ -25,8 +26,10 @@ pub use features::{
     is_java_reserved, normalize_workspace_edit, prepare_rename, rename_symbol,
     resolve_completion_item, validate_new_name, writable_path,
 };
+pub use language_server::{LanguageServerCommand, LanguageServerKind};
 pub use lifecycle::{
-    ClientRuntimeConfig, JdtlsClient, LspEvent, LspLifecycleState, build_client_capabilities,
+    ClientRuntimeConfig, JdtlsClient, LanguageServerClient, LspEvent, LspLifecycleState,
+    build_client_capabilities,
 };
 pub use session::{
     DefaultServerRequestHandler, LspSession, NotificationHook, ServerRequestFuture,

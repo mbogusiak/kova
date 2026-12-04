@@ -171,6 +171,8 @@ pub fn extract_structure(tree: &SyntaxTree, snapshot: &BufferSnapshot) -> Struct
         SyntaxLanguage::Yaml
         | SyntaxLanguage::Xml
         | SyntaxLanguage::Groovy
+        | SyntaxLanguage::JavaScript
+        | SyntaxLanguage::TypeScript
         | SyntaxLanguage::Sql => Vec::new(),
     };
 

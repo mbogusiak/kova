@@ -122,10 +122,20 @@ impl WorkspaceShell {
 
     /// Sends the Java/Kotlin document `key` to the host for local semantic analysis.
     pub(super) fn request_local_analysis(&mut self, key: &Path) {
-        if !matches!(
+        let is_jvm = matches!(
             SourceLanguageKind::from_path(key),
             SourceLanguageKind::Java | SourceLanguageKind::Kotlin
-        ) {
+        );
+        let is_typescript = key
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                matches!(
+                    extension.to_ascii_lowercase().as_str(),
+                    "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs"
+                )
+            });
+        if !is_jvm && !is_typescript {
             return;
         }
         let Some(sink) = self.local_analysis_sink.clone() else {

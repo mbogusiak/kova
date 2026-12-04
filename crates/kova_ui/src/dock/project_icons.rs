@@ -34,6 +34,14 @@ pub struct ProjectIconPalette {
     pub kotlin_primary: Hsla,
     /// Kotlin secondary ribbon color.
     pub kotlin_accent: Hsla,
+    /// JavaScript icon tint.
+    pub javascript: Hsla,
+    /// TypeScript icon tint.
+    pub typescript: Hsla,
+    /// React component icon tint.
+    pub react: Hsla,
+    /// Package manifest icon tint.
+    pub package_json: Hsla,
     /// YAML icon color.
     pub yaml: Hsla,
     /// XML / POM icon color.
@@ -76,6 +84,10 @@ impl ProjectIconPalette {
                 java_test: hex(0x004A_DE80),
                 kotlin_primary: hex(0x008B_5CF6),
                 kotlin_accent: hex(0x00D9_46EF),
+                javascript: hex(0x00F5_C451),
+                typescript: hex(0x0031_78C6),
+                react: hex(0x0061_DAFB),
+                package_json: hex(0x00CB_3837),
                 yaml: hex(0x00F8_7171),
                 xml: hex(0x00E5_A04D),
                 groovy: hex(0x0056_D4DD),
@@ -100,6 +112,10 @@ impl ProjectIconPalette {
                 java_test: hex(0x0016_A34A),
                 kotlin_primary: hex(0x007C_3AED),
                 kotlin_accent: hex(0x00C0_26D3),
+                javascript: hex(0x00B4_5309),
+                typescript: hex(0x0031_78C6),
+                react: hex(0x0008_7898),
+                package_json: hex(0x00CB_3837),
                 yaml: hex(0x00DC_2626),
                 xml: hex(0x00C2_410C),
                 groovy: hex(0x000E_7490),
@@ -618,6 +634,31 @@ pub fn render_file_icon(
             let color = tint(p.default_file);
             paint_outlined_rounded_rect(window, (ox, oy), (4.2, 4.2, 7.6, 7.6), 3.8, 1.25, color);
             paint_rounded_rect(window, (ox, oy), (6.8, 6.8, 2.4, 2.4), 1.2, color);
+        }
+        FileIconKind::JavaScript
+        | FileIconKind::TypeScript
+        | FileIconKind::React
+        | FileIconKind::PackageJson => {
+            let color = tint(match kind {
+                FileIconKind::JavaScript => p.javascript,
+                FileIconKind::TypeScript => p.typescript,
+                FileIconKind::React => p.react,
+                FileIconKind::PackageJson => p.package_json,
+                _ => p.default_file,
+            });
+            paint_outlined_rounded_rect(window, (ox, oy), (2.5, 2.5, 11.0, 11.0), 2.0, 1.2, color);
+            stroke_segments(
+                window,
+                1.2,
+                color,
+                &[
+                    &[(5.0, 5.0), (5.0, 11.0)],
+                    &[(8.0, 5.0), (8.0, 11.0)],
+                    &[(10.0, 5.0), (10.0, 11.0)],
+                ],
+                ox,
+                oy,
+            );
         }
         FileIconKind::Generic => {
             let color = tint(p.default_file);

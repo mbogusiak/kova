@@ -396,6 +396,9 @@ pub struct JdtlsClient {
     background: Vec<JoinHandle<()>>,
 }
 
+/// Language-neutral name for the shared stdio LSP client implementation.
+pub type LanguageServerClient = JdtlsClient;
+
 impl fmt::Debug for JdtlsClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JdtlsClient")
@@ -417,6 +420,44 @@ impl Drop for JdtlsClient {
 }
 
 impl JdtlsClient {
+    /// Starts a standalone language server command over stdio and initializes the shared LSP
+    /// session machinery. The executable is resolved through the process `PATH`.
+    ///
+    /// # Errors
+    /// [`LspDapError::SpawnFailed`] when the process cannot start, or any error of the
+    /// `initialize` request (the process is killed in that case).
+    pub async fn start_with_command(
+        program: &Path,
+        args: &[String],
+        config: ClientRuntimeConfig,
+    ) -> Result<Self, LspDapError> {
+        let program_name = program.display().to_string();
+        let spawn_failed = |reason: String| LspDapError::SpawnFailed {
+            program: program_name.clone(),
+            reason,
+        };
+        let mut child = Command::new(program)
+            .args(args)
+            .current_dir(&config.project_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|err| spawn_failed(err.to_string()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| spawn_failed("stdin pipe unavailable".to_owned()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| spawn_failed("stdout pipe unavailable".to_owned()))?;
+        let stderr = child.stderr.take();
+        let pid = child.id();
+        Self::start_inner(stdout, stdin, stderr, Some(child), pid, config).await
+    }
+
     /// Spawns `jdt.ls` from a [`JdtlsLaunchSpec`] (`kill_on_drop(true)`) and performs the
     /// `initialize` / `initialized` handshake. Must be called from within a `tokio` runtime.
     ///
@@ -808,6 +849,14 @@ mod tests {
         );
         assert_eq!(
             caps["textDocument"]["completion"]["completionItem"]["snippetSupport"],
+            json!(true)
+        );
+        assert_eq!(
+            caps["textDocument"]["definition"]["linkSupport"],
+            json!(true)
+        );
+        assert_eq!(
+            caps["textDocument"]["publishDiagnostics"]["versionSupport"],
             json!(true)
         );
         assert!(caps["textDocument"]["inlayHint"].is_object());

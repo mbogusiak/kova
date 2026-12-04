@@ -172,7 +172,7 @@ pub fn apply_submodule_scope(command: &mut TestCommand, project_root: &Path, sub
             command.args.insert(1, module_arg);
             command.args.insert(1, "-pl".to_owned());
         }
-        BuildTool::Cargo => {}
+        BuildTool::Cargo | BuildTool::Node => {}
     }
     for dir in report_dirs(submodule) {
         if !command.report_dirs.contains(&dir) {
@@ -189,8 +189,9 @@ pub fn plan_test_backend(request: &TestRunRequest) -> Option<TestBackend> {
         .build_tool
         .or_else(|| BuildTool::detect(&request.project_root));
     let cli_first = request.prefer_cli && detected.is_some();
+    let supports_jvm_bsp = matches!(detected, None | Some(BuildTool::Gradle | BuildTool::Maven));
     if !cli_first
-        && request.build_tool != Some(BuildTool::Cargo)
+        && supports_jvm_bsp
         && let Some(details) = BspConnectionDetails::discover_jvm(&request.project_root)
     {
         return Some(TestBackend::Bsp(details));
@@ -203,7 +204,7 @@ pub fn plan_test_backend(request: &TestRunRequest) -> Option<TestBackend> {
         &request.vm_options,
         &request.env,
     );
-    command.report_dirs = if tool == BuildTool::Cargo {
+    command.report_dirs = if matches!(tool, BuildTool::Cargo | BuildTool::Node) {
         Vec::new()
     } else {
         module_report_dirs(&request.project_root)
@@ -885,6 +886,34 @@ mod tests {
         };
         assert_eq!(cmd.tool, BuildTool::Cargo);
         assert_eq!(cmd.report_dirs, Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn node_tests_use_lockfile_selected_cli_even_with_jvm_bsp_configured() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"scripts":{"test":"vitest"}}"#,
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("pnpm-lock.yaml"), "").unwrap();
+        std::fs::create_dir_all(tmp.path().join(".bsp")).unwrap();
+        std::fs::write(
+            tmp.path().join(".bsp/gradle.json"),
+            r#"{"name":"gradle-bsp","argv":["gradle-bsp"],"languages":["java"]}"#,
+        )
+        .unwrap();
+
+        let request = TestRunRequest {
+            project_root: tmp.path().to_path_buf(),
+            ..TestRunRequest::default()
+        };
+        let Some(TestBackend::Cli(command)) = plan_test_backend(&request) else {
+            panic!("expected Node CLI backend");
+        };
+        assert_eq!(command.tool, BuildTool::Node);
+        assert_eq!(command.program, PathBuf::from("pnpm"));
+        assert_eq!(command.args, ["test"]);
     }
 
     #[test]
