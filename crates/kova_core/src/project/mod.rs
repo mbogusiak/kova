@@ -10,6 +10,7 @@ pub mod build_tool;
 pub mod recent;
 pub mod scanner;
 pub mod session;
+pub mod workspace;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,11 @@ pub use session::{
     SESSION_SCHEMA_VERSION, SessionLayoutState, WorkspaceSession, is_safe_relative_path,
     load_recent_workspaces, load_workspace_session, load_workspace_session_or_default,
     record_recent_workspace, save_recent_workspaces, save_workspace_session,
+};
+pub use workspace::{
+    ActiveWorkspaceContext, ProjectId, ProjectWorkspace, WORKSPACE_CONTEXTS_SCHEMA_VERSION,
+    WorkspaceContexts, WorktreeId, WorktreeWorkspace, load_workspace_contexts,
+    save_workspace_contexts,
 };
 
 const GRADLE_MARKERS: [&str; 5] = [
@@ -103,6 +109,12 @@ pub enum ProjectError {
         path: PathBuf,
         /// Explanation of why the path was rejected.
         reason: String,
+    },
+    /// Project/worktree identities or their ownership relationship are inconsistent.
+    #[error("invalid workspace context: {message}")]
+    InvalidWorkspaceContext {
+        /// Explanation of the invalid project/worktree context.
+        message: String,
     },
 }
 
