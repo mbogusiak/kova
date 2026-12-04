@@ -38,6 +38,8 @@ pub enum DockToolId {
     Structure,
     /// Database & Schema Explorer tool window (`Cmd+2` / `Alt+2`, `KOVA-067`).
     Database,
+    /// Maven / Gradle goals and tasks (`KOVA-087`).
+    BuildTools,
     /// Integrated terminal tool window (`Alt+F12`).
     Terminal,
     /// `JUnit` Test Runner tool window (`Alt+8`, `KOVA-040`).
@@ -50,7 +52,7 @@ pub enum DockToolId {
 
 impl DockToolId {
     /// All dockable tool window identifiers in canonical order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Project,
         Self::Commit,
         Self::Run,
@@ -60,6 +62,7 @@ impl DockToolId {
         Self::Terminal,
         Self::Structure,
         Self::Database,
+        Self::BuildTools,
         Self::DatabaseResults,
     ];
 
@@ -73,6 +76,7 @@ impl DockToolId {
             Self::Problems => "Problems",
             Self::Structure => "Structure",
             Self::Database => "Database",
+            Self::BuildTools => "Maven / Gradle",
             Self::Terminal => "Terminal",
             Self::Tests => "Tests",
             Self::Debug => "Debug",
@@ -90,6 +94,7 @@ impl DockToolId {
             Self::Problems => "PRB",
             Self::Structure => "STR",
             Self::Database => "DB",
+            Self::BuildTools => "BLD",
             Self::Terminal => "TRM",
             Self::Tests => "TST",
             Self::Debug => "DBG",
@@ -107,6 +112,7 @@ impl DockToolId {
             Self::Problems => "Alt+6",
             Self::Structure => "Alt+7",
             Self::Database => "Alt+2",
+            Self::BuildTools => "Alt+M",
             Self::Terminal => "Alt+F12",
             Self::Tests => "Alt+8",
             Self::Debug => "Alt+5",
@@ -129,6 +135,7 @@ impl DockToolId {
                 Self::Terminal => "⌥F12",
                 Self::Structure => "⌘7",
                 Self::Database => "⌘2",
+                Self::BuildTools => "⌘M",
                 Self::DatabaseResults => "⌘3",
             }
         }
@@ -144,6 +151,7 @@ impl DockToolId {
                 Self::Terminal => "Alt+F12",
                 Self::Structure => "Alt+7",
                 Self::Database => "Alt+2",
+                Self::BuildTools => "Alt+M",
                 Self::DatabaseResults => "Alt+3",
             }
         }
@@ -161,7 +169,7 @@ impl DockToolId {
     pub const fn side(self) -> DockSide {
         match self {
             Self::Project | Self::Commit => DockSide::Left,
-            Self::Structure | Self::Database => DockSide::Right,
+            Self::Structure | Self::Database | Self::BuildTools => DockSide::Right,
             Self::Run
             | Self::Problems
             | Self::Terminal
@@ -181,6 +189,7 @@ impl DockToolId {
             Self::Problems => "problems",
             Self::Structure => "structure",
             Self::Database => "database",
+            Self::BuildTools => "build_tools",
             Self::Terminal => "terminal",
             Self::Tests => "tests",
             Self::Debug => "debug",
@@ -198,6 +207,7 @@ impl DockToolId {
             "problems" => Some(Self::Problems),
             "structure" => Some(Self::Structure),
             "database" => Some(Self::Database),
+            "build_tools" => Some(Self::BuildTools),
             "terminal" => Some(Self::Terminal),
             "tests" => Some(Self::Tests),
             "debug" => Some(Self::Debug),
@@ -223,7 +233,11 @@ pub const LEFT_STRIPE_BOTTOM_TOOLS: [DockToolId; 3] = [
 ];
 
 /// Top tool-window group rendered on the right stripe rail.
-pub const RIGHT_STRIPE_TOP_TOOLS: [DockToolId; 2] = [DockToolId::Structure, DockToolId::Database];
+pub const RIGHT_STRIPE_TOP_TOOLS: [DockToolId; 3] = [
+    DockToolId::Structure,
+    DockToolId::Database,
+    DockToolId::BuildTools,
+];
 
 /// Bottom tool-window group rendered on the right stripe rail.
 pub const RIGHT_STRIPE_BOTTOM_TOOLS: [DockToolId; 1] = [DockToolId::DatabaseResults];
@@ -472,7 +486,7 @@ mod tests {
 
     #[test]
     fn display_shortcut_and_tooltip_label_cover_all_tools_on_current_platform() {
-        let expected: [(DockToolId, &str, &str); 10] = if cfg!(target_os = "macos") {
+        let expected: [(DockToolId, &str, &str); 11] = if cfg!(target_os = "macos") {
             [
                 (DockToolId::Project, "⌘1", "Project (⌘1)"),
                 (DockToolId::Commit, "⌘9", "Commit (⌘9)"),
@@ -483,6 +497,7 @@ mod tests {
                 (DockToolId::Terminal, "⌥F12", "Terminal (⌥F12)"),
                 (DockToolId::Structure, "⌘7", "Structure (⌘7)"),
                 (DockToolId::Database, "⌘2", "Database (⌘2)"),
+                (DockToolId::BuildTools, "⌘M", "Maven / Gradle (⌘M)"),
                 (DockToolId::DatabaseResults, "⌘3", "Database Results (⌘3)"),
             ]
         } else {
@@ -496,6 +511,7 @@ mod tests {
                 (DockToolId::Terminal, "Alt+F12", "Terminal (Alt+F12)"),
                 (DockToolId::Structure, "Alt+7", "Structure (Alt+7)"),
                 (DockToolId::Database, "Alt+2", "Database (Alt+2)"),
+                (DockToolId::BuildTools, "Alt+M", "Maven / Gradle (Alt+M)"),
                 (
                     DockToolId::DatabaseResults,
                     "Alt+3",
@@ -539,7 +555,11 @@ mod tests {
         assert!(LEFT_STRIPE_TOP_TOOLS.contains(&DockToolId::Debug));
         assert_eq!(
             RIGHT_STRIPE_TOP_TOOLS,
-            [DockToolId::Structure, DockToolId::Database]
+            [
+                DockToolId::Structure,
+                DockToolId::Database,
+                DockToolId::BuildTools
+            ]
         );
         assert_eq!(RIGHT_STRIPE_BOTTOM_TOOLS, [DockToolId::DatabaseResults]);
     }

@@ -76,7 +76,8 @@ impl BottomTab {
             DockToolId::Project
             | DockToolId::Commit
             | DockToolId::Structure
-            | DockToolId::Database => None,
+            | DockToolId::Database
+            | DockToolId::BuildTools => None,
         }
     }
 }

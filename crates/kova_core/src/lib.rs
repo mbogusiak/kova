@@ -68,13 +68,15 @@ pub use parameter_info::{
     resolve_local_parameter_info, resolve_local_parameter_info_with_options,
 };
 pub use project::{
-    ActiveProject, BuildSystemKind, DEFAULT_MAX_ENTRIES, MAX_RECENT_FILES,
+    ActiveProject, BuildCommandOptions, BuildSystemKind, BuildToolCommand, BuildToolKind,
+    BuildToolProject, BuildTreeNode, DEFAULT_MAX_ENTRIES, MAX_RECENT_FILES,
     MAX_RECENT_PROJECTS_IN_MENU, MAX_RECENT_WORKSPACES, OpenTabState, Project, ProjectError,
     ProjectFileEntry, ProjectGeneration, ProjectMetadata, ProjectNode, ProjectNodeId,
     ProjectNodeKind, ProjectPhase, ProjectScanOptions, ProjectTree, RecentProject,
     RecentProjectsStore, RecentWorkspaceEntry, RecentWorkspaces, SESSION_SCHEMA_VERSION,
-    SessionLayoutState, WorkspaceSession, load_recent_workspaces, load_workspace_session,
-    load_workspace_session_or_default, project_display_name, record_recent_workspace,
+    SessionLayoutState, WorkspaceSession, build_tool_command, detect_build_tool,
+    load_recent_workspaces, load_workspace_session, load_workspace_session_or_default,
+    parse_build_tool_project, project_display_name, record_recent_workspace,
     save_recent_workspaces, save_workspace_session, scan_project,
 };
 pub use quick_fix::{

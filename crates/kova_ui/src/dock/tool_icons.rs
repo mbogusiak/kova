@@ -51,8 +51,23 @@ pub fn render_tool_icon(tool: DockToolId, color: Hsla) -> AnyElement {
         DockToolId::Terminal => paint_terminal_icon(ox, oy, window, color),
         DockToolId::Structure => paint_structure_tree_icon(ox, oy, window, color),
         DockToolId::Database => paint_database_cylinder_icon(ox, oy, window, color),
+        DockToolId::BuildTools => paint_build_tools_icon(ox, oy, window, color),
         DockToolId::DatabaseResults => paint_database_results_icon(ox, oy, window, color),
     })
+}
+
+fn paint_build_tools_icon(ox: f32, oy: f32, window: &mut Window, color: Hsla) {
+    let mut builder = PathBuilder::stroke(px(1.5));
+    builder.move_to(pt(ox, oy, 3.0, 3.0));
+    builder.line_to(pt(ox, oy, 8.0, 8.0));
+    builder.line_to(pt(ox, oy, 13.0, 3.0));
+    builder.move_to(pt(ox, oy, 8.0, 8.0));
+    builder.line_to(pt(ox, oy, 8.0, 13.0));
+    builder.move_to(pt(ox, oy, 4.0, 13.0));
+    builder.line_to(pt(ox, oy, 12.0, 13.0));
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
 }
 
 /// Paints a crisp `16×16 px` 3-ring Bézier database cylinder icon at `(ox, oy)` (`KOVA-067`).

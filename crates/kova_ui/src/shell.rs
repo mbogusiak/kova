@@ -49,6 +49,7 @@ use kova_syntax::{
 };
 use kova_theme::{RgbaColor, SyntaxLanguage};
 
+mod build_tools;
 mod completion;
 mod context_menu;
 mod database;
@@ -342,6 +343,8 @@ pub struct BuildRunRequest {
     pub project_root: Option<PathBuf>,
     /// Extra environment variables.
     pub env: BTreeMap<String, String>,
+    /// Explicit Maven/Gradle command; `None` uses the project's BSP build (`KOVA-087`).
+    pub command: Option<kova_core::BuildToolCommand>,
     /// Dirty path-backed project files flushed atomically before spawning the build.
     pub pending_saves: Vec<(PathBuf, String)>,
 }
@@ -830,6 +833,8 @@ pub struct WorkspaceShell {
     pub(crate) show_indent_guides: bool,
     /// Headless `Database` & Schema Explorer tree model (`KOVA-067`).
     pub(crate) db_explorer: DatabaseExplorerModel,
+    /// Maven / Gradle project tree and toolbar options (`KOVA-087`).
+    build_tools: build_tools::BuildToolsState,
     /// Scroll handle for the virtualized `Database` tree (`KOVA-067`).
     pub(crate) db_scroll: UniformListScrollHandle,
     /// Active `+ Add Data Source` / `Data Source Properties` modal dialog (`KOVA-067`).
@@ -1056,6 +1061,7 @@ impl WorkspaceShell {
             always_select_opened_file: false,
             show_indent_guides: false,
             db_explorer: DatabaseExplorerModel::new(),
+            build_tools: build_tools::BuildToolsState::default(),
             db_scroll: UniformListScrollHandle::new(),
             add_source_modal: None,
             db_sink: None,
@@ -1124,7 +1130,9 @@ impl WorkspaceShell {
     /// Sets the project directory whose tree is loaded asynchronously after the first frame.
     #[must_use]
     pub fn with_project_root(mut self, root: impl Into<PathBuf>) -> Self {
-        self.project.set_root(root);
+        let root = root.into();
+        self.project.set_root(root.clone());
+        self.build_tools.reload(Some(root));
         self
     }
 
@@ -1854,6 +1862,7 @@ impl WorkspaceShell {
             label,
             project_root: Some(root),
             env: BTreeMap::new(),
+            command: None,
             pending_saves,
         };
         if let Some(sink) = &self.build_sink {
@@ -6684,7 +6693,16 @@ impl WorkspaceShell {
                 };
                 item = item.bg(p.active).child(indicator);
             }
-            item.child(render_tool_icon(tool, icon_color))
+            let icon = if tool == DockToolId::BuildTools {
+                let root = self.project.root_owned();
+                build_tools::render_build_tool_stripe_icon(
+                    self.build_tools.stripe_icon(root.as_deref()),
+                    icon_color,
+                )
+            } else {
+                render_tool_icon(tool, icon_color)
+            };
+            item.child(icon)
         };
 
         div()
@@ -6818,6 +6836,13 @@ impl WorkspaceShell {
         if tool == DockToolId::Database {
             return Some(
                 self.render_database_dock(island.id("right-dock-database"), p, cx)
+                    .into_any_element(),
+            );
+        }
+
+        if tool == DockToolId::BuildTools {
+            return Some(
+                self.render_build_tools_dock(island.id("right-dock-build-tools"), p, cx)
                     .into_any_element(),
             );
         }
