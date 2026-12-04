@@ -34,7 +34,11 @@ fn stripe_rails_include_debug_and_preserve_island_geometry() {
     );
     assert_eq!(
         RIGHT_STRIPE_TOP_TOOLS,
-        [DockToolId::Structure, DockToolId::Database]
+        [
+            DockToolId::Structure,
+            DockToolId::Database,
+            DockToolId::BuildTools,
+        ]
     );
     assert_eq!(RIGHT_STRIPE_BOTTOM_TOOLS, [DockToolId::DatabaseResults]);
 
@@ -51,6 +55,10 @@ fn stripe_rails_include_debug_and_preserve_island_geometry() {
     layout.toggle_tool(DockToolId::Structure, PaneId(1));
     assert_eq!(layout.right_open, Some(DockToolId::Structure));
     assert_eq!(DockToolId::Structure.side(), DockSide::Right);
+
+    layout.toggle_tool(DockToolId::BuildTools, PaneId(1));
+    assert_eq!(layout.right_open, Some(DockToolId::BuildTools));
+    assert_eq!(DockToolId::BuildTools.side(), DockSide::Right);
 
     let split = SplitTree::new(PaneId(1));
     let rects = compute_region_rects(

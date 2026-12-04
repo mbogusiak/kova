@@ -6,6 +6,7 @@
 //! `~/.cache/kova/workspaces/<hash>/`.
 
 pub mod active;
+pub mod build_tool;
 pub mod recent;
 pub mod scanner;
 pub mod session;
@@ -17,6 +18,10 @@ use kova_config::{KovaPaths, PathsError};
 use serde::{Deserialize, Serialize};
 
 pub use active::{ActiveProject, ProjectGeneration, ProjectPhase};
+pub use build_tool::{
+    BuildCommandOptions, BuildToolCommand, BuildToolKind, BuildToolProject, BuildTreeNode,
+    build_tool_command, detect_build_tool, parse_build_tool_project,
+};
 pub use recent::{MAX_RECENT_PROJECTS_IN_MENU, RecentProject, RecentProjectsStore};
 pub use scanner::{
     DEFAULT_IGNORED_MAX_DEPTH, DEFAULT_MAX_ENTRIES, ProjectFileEntry, ProjectNode, ProjectNodeId,

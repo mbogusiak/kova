@@ -3,6 +3,7 @@
 //! [`ProjectRunRequest`]s from the shell on the `tokio` runtime through `kova_lsp_dap::bsp`
 //! (BSP, or Gradle / Maven / Cargo) and reports event batches back as [`AppEvent`]s.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -14,6 +15,7 @@ use kova_lsp_dap::bsp::{
     TestRunRequest as BspRunRequest, run_build, run_project, run_tests,
 };
 use kova_lsp_dap::lsp::lsp_uri_to_path;
+use kova_toolchain::{ToolchainEnvOptions, resolve_executable, resolve_toolchain_env};
 use kova_tools::junit::{
     BuildTool, CompilerOutputParser, OutputStream, RunEvent, TestEvent, detect_run_plan,
 };
@@ -21,6 +23,8 @@ use kova_ui::{
     BuildEvent, BuildRunRequest, BuildRunSink, CancelRunKind, CancelRunSink, ProblemEntry,
     ProblemSeverity, ProjectRunRequest, ProjectRunSink, TestRunRequest, TestRunSink,
 };
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::Command;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -233,6 +237,11 @@ async fn execute_build(request: BuildRunRequest, events: mpsc::UnboundedSender<A
         return;
     };
 
+    if let Some(command) = request.command {
+        execute_explicit_build(request.run_id, &request.label, command, request.env, events).await;
+        return;
+    }
+
     let started = Instant::now();
     let build_tool = map_project_build_tool(&project_root);
     let bsp_request = BspBuildRequest {
@@ -281,6 +290,146 @@ async fn execute_build(request: BuildRunRequest, events: mpsc::UnboundedSender<A
         }
     }
     runner.finish().await;
+}
+
+async fn execute_explicit_build(
+    run_id: u64,
+    label: &str,
+    command: kova_core::BuildToolCommand,
+    env: std::collections::BTreeMap<String, String>,
+    events: mpsc::UnboundedSender<AppEvent>,
+) {
+    let started = Instant::now();
+    let toolchain = resolve_toolchain_env(&ToolchainEnvOptions {
+        project_root: Some(command.working_directory.clone()),
+        ..ToolchainEnvOptions::default()
+    });
+    let mut env_vars = toolchain.vars;
+    env_vars.extend(env);
+    let effective_path = env_vars
+        .get("PATH")
+        .map_or_else(OsString::new, OsString::from);
+    let (program, args) =
+        resolve_explicit_build_program(&command.program, command.args, &effective_path);
+    let mut child = match Command::new(&program)
+        .args(&args)
+        .current_dir(&command.working_directory)
+        .envs(&env_vars)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            drop(events.send(AppEvent::BuildEvents {
+                run_id,
+                events: vec![
+                    BuildEvent::Started {
+                        label: label.to_owned(),
+                    },
+                    BuildEvent::Output {
+                        stream: OutputStream::Stderr,
+                        text: format!("Failed to start {}: {error}", program.display()),
+                        target: None,
+                    },
+                    BuildEvent::Finished {
+                        success: false,
+                        duration_ms: 0,
+                        message: Some(error.to_string()),
+                    },
+                ],
+            }));
+            return;
+        }
+    };
+    drop(events.send(AppEvent::BuildEvents {
+        run_id,
+        events: vec![BuildEvent::Started {
+            label: label.to_owned(),
+        }],
+    }));
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (line_tx, mut line_rx) = mpsc::unbounded_channel();
+    if let Some(stdout) = stdout {
+        forward_build_output(stdout, OutputStream::Stdout, line_tx.clone());
+    }
+    if let Some(stderr) = stderr {
+        forward_build_output(stderr, OutputStream::Stderr, line_tx.clone());
+    }
+    drop(line_tx);
+    while let Some((stream, text)) = line_rx.recv().await {
+        if events
+            .send(AppEvent::BuildEvents {
+                run_id,
+                events: vec![BuildEvent::Output {
+                    stream,
+                    text,
+                    target: None,
+                }],
+            })
+            .is_err()
+        {
+            return;
+        }
+    }
+    let status = child.wait().await;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (success, message) = match status {
+        Ok(status) => (
+            status.success(),
+            (!status.success()).then(|| format!("Build exited with {status}")),
+        ),
+        Err(error) => (false, Some(error.to_string())),
+    };
+    drop(events.send(AppEvent::BuildEvents {
+        run_id,
+        events: vec![BuildEvent::Finished {
+            success,
+            duration_ms,
+            message,
+        }],
+    }));
+}
+
+fn resolve_explicit_build_program(
+    requested_program: &Path,
+    mut args: Vec<String>,
+    effective_path: &std::ffi::OsStr,
+) -> (PathBuf, Vec<String>) {
+    let mut program = resolve_executable(requested_program, effective_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        if let Ok(metadata) = std::fs::metadata(&program)
+            && metadata.is_file()
+            && metadata.permissions().mode() & 0o111 == 0
+        {
+            args.insert(0, program.to_string_lossy().into_owned());
+            program = PathBuf::from("/bin/sh");
+        }
+    }
+    (program, args)
+}
+
+fn forward_build_output<R>(
+    pipe: R,
+    stream: OutputStream,
+    sender: mpsc::UnboundedSender<(OutputStream, String)>,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(pipe).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if sender.send((stream, line)).is_err() {
+                break;
+            }
+        }
+    });
 }
 
 async fn execute_project_run(
@@ -701,6 +850,7 @@ mod tests {
             label: "Build".to_owned(),
             project_root: Some(tmp.path().to_path_buf()),
             env: BTreeMap::new(),
+            command: None,
             pending_saves: vec![(target_file.clone(), "new content".to_owned())],
         });
 
@@ -745,6 +895,7 @@ mod tests {
             label: "Build".to_owned(),
             project_root: None,
             env: BTreeMap::new(),
+            command: None,
             pending_saves: Vec::new(),
         });
 
@@ -776,6 +927,162 @@ mod tests {
         });
         assert!(saw_clear);
         assert!(saw_finished);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_build_command_streams_stdout_and_stderr_to_run_events() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("fake-build.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'build stdout\\n'\nprintf 'build stderr\\n' >&2\nprintf 'JAVA_HOME=%s\\n' \"$JAVA_HOME\"\nprintf 'PATH=%s\\n' \"$PATH\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let expected_env = resolve_toolchain_env(&ToolchainEnvOptions {
+            project_root: Some(tmp.path().to_path_buf()),
+            ..ToolchainEnvOptions::default()
+        });
+        let expected_path = format!("PATH={}", expected_env.vars["PATH"]);
+        let build_sink = run_sinks(runtime.handle().clone(), tx).build;
+        build_sink(BuildRunRequest {
+            run_id: 87,
+            label: "Gradle build".to_owned(),
+            project_root: Some(tmp.path().to_path_buf()),
+            env: BTreeMap::new(),
+            command: Some(kova_core::BuildToolCommand {
+                program: script,
+                args: Vec::new(),
+                working_directory: tmp.path().to_path_buf(),
+            }),
+            pending_saves: Vec::new(),
+        });
+
+        let events = runtime.block_on(async {
+            let mut collected = Vec::new();
+            while let Ok(Some(event)) =
+                tokio::time::timeout(Duration::from_secs(5), rx.recv()).await
+            {
+                if let AppEvent::BuildEvents { run_id, events } = event {
+                    assert_eq!(run_id, 87);
+                    let finished = events
+                        .iter()
+                        .any(|event| matches!(event, BuildEvent::Finished { .. }));
+                    collected.extend(events);
+                    if finished {
+                        break;
+                    }
+                }
+            }
+            collected
+        });
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            BuildEvent::Output { stream: OutputStream::Stdout, text, .. }
+                if text == "build stdout"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            BuildEvent::Output { stream: OutputStream::Stderr, text, .. }
+                if text == "build stderr"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            BuildEvent::Output { stream: OutputStream::Stdout, text, .. }
+                if text.as_str() == expected_path
+        )));
+        if let Some(java_home) = expected_env.vars.get("JAVA_HOME") {
+            let expected_java_home = format!("JAVA_HOME={java_home}");
+            assert!(events.iter().any(|event| matches!(
+                event,
+                BuildEvent::Output { stream: OutputStream::Stdout, text, .. }
+                    if text.as_str() == expected_java_home
+            )));
+        }
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, BuildEvent::Finished { success: true, .. }))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_build_runs_a_non_executable_wrapper_through_the_shell() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let wrapper = tmp.path().join("gradlew");
+        std::fs::write(
+            &wrapper,
+            "#!/bin/sh\nprintf 'wrapper target=%s\\n' \"$1\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let command = kova_core::build_tool_command(
+            tmp.path(),
+            kova_core::BuildToolKind::Gradle,
+            "assemble",
+            &kova_core::BuildCommandOptions::default(),
+        );
+        assert_eq!(command.program, wrapper);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let build_sink = run_sinks(runtime.handle().clone(), tx).build;
+        build_sink(BuildRunRequest {
+            run_id: 88,
+            label: "Gradle assemble".to_owned(),
+            project_root: Some(tmp.path().to_path_buf()),
+            env: BTreeMap::new(),
+            command: Some(command),
+            pending_saves: Vec::new(),
+        });
+
+        let events = runtime.block_on(async {
+            let mut collected = Vec::new();
+            while let Ok(Some(event)) =
+                tokio::time::timeout(Duration::from_secs(5), rx.recv()).await
+            {
+                if let AppEvent::BuildEvents { run_id, events } = event {
+                    assert_eq!(run_id, 88);
+                    let finished = events
+                        .iter()
+                        .any(|event| matches!(event, BuildEvent::Finished { .. }));
+                    collected.extend(events);
+                    if finished {
+                        break;
+                    }
+                }
+            }
+            collected
+        });
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            BuildEvent::Output { stream: OutputStream::Stdout, text, .. }
+                if text == "wrapper target=assemble"
+        )));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, BuildEvent::Finished { success: true, .. }))
+        );
     }
 
     #[test]
@@ -910,6 +1217,7 @@ mod tests {
             label: "Build Gradle".to_owned(),
             project_root: Some(tmp.path().to_path_buf()),
             env: BTreeMap::new(),
+            command: None,
             pending_saves: Vec::new(),
         });
 
@@ -1102,6 +1410,7 @@ exit 1
             label: "Build".to_owned(),
             project_root: Some(tmp.path().to_path_buf()),
             env: BTreeMap::new(),
+            command: None,
             pending_saves: Vec::new(),
         });
 

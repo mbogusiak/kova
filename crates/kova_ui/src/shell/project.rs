@@ -856,6 +856,7 @@ impl WorkspaceShell {
     ) {
         self.emit_save_session(cx);
         self.project.switch_to(root.clone());
+        self.build_tools.reload(Some(root.clone()));
         self.reset_project_state(cx);
         self.load_project(cx);
         self.clear_notice(cx);
