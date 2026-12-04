@@ -198,6 +198,14 @@ impl WorkspaceShell {
                 self.debugger
                     .start_test(label, target, abs_file, self.project.root_owned())
             }
+            EntryPointKind::DartTest => {
+                self.set_notice(
+                    StatusKind::Info,
+                    "Dart tests cannot be debugged yet; use Run".to_owned(),
+                    cx,
+                );
+                return;
+            }
             EntryPointKind::JavaMain | EntryPointKind::KotlinMain => {
                 let label = target.rsplit('.').next().unwrap_or(&target).to_owned();
                 self.debugger

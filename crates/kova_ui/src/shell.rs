@@ -413,6 +413,8 @@ pub enum CancelRunKind {
     Test,
     /// Stop the default project run (`▶`): `SIGTERM` to its process group, then `SIGKILL`.
     Run,
+    /// Send Flutter's hot-reload key to the active Flutter run.
+    HotReload,
     /// Cancel every active build, test and project run.
     All,
 }
@@ -1551,7 +1553,9 @@ impl WorkspaceShell {
     fn handle_run_request(&mut self, request: &RunEntryPointRequested, cx: &mut Context<'_, Self>) {
         if matches!(
             request.kind,
-            EntryPointKind::JvmTestMethod | EntryPointKind::JvmTestClass
+            EntryPointKind::JvmTestMethod
+                | EntryPointKind::JvmTestClass
+                | EntryPointKind::DartTest
         ) {
             let label = test_label(&request.symbol_name);
             let file = match (self.project.root(), &request.file_path) {
@@ -1845,6 +1849,8 @@ impl WorkspaceShell {
             BuildSystemKind::Gradle => "Gradle",
             BuildSystemKind::Maven => "Maven",
             BuildSystemKind::Cargo => "Cargo",
+            BuildSystemKind::Flutter => "Flutter",
+            BuildSystemKind::Dart => "Dart",
             BuildSystemKind::Mixed => "Gradle / Maven",
             BuildSystemKind::Unknown => self.project.name(),
         };
@@ -2942,6 +2948,15 @@ impl WorkspaceShell {
         self.sync_dirty_flag(&key);
         if saved {
             self.on_git_file_saved(cx);
+            if !resave
+                && let Some(root) = self.project.root()
+                && key.starts_with(root)
+                && BuildSystemKind::detect(root) == BuildSystemKind::Flutter
+                && self.active_project_run_id.is_some()
+                && let Some(cancel) = &self.cancel_run_sink
+            {
+                cancel(CancelRunKind::HotReload);
+            }
         }
         if saved && key.file_name().is_some_and(|n| n == "kova.toml") {
             self.reload_run_configurations(cx);
@@ -7265,6 +7280,26 @@ impl WorkspaceShell {
                     .child(format!("Problems ({problem_count})")),
             );
         }
+        let flutter_run_active = self.active_project_run_id.is_some()
+            && self.project.root().is_some_and(|root| {
+                BuildSystemKind::detect(root) == BuildSystemKind::Flutter
+            });
+        if flutter_run_active {
+            right_actions = right_actions.child(
+                div()
+                    .id("flutter-hot-reload-btn")
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .text_color(p.run_icon)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.hot_reload_flutter_action(cx);
+                    }))
+                    .child("↻ Hot Reload"),
+            );
+        }
         if is_building {
             right_actions = right_actions.child(
                 div()
@@ -7437,6 +7472,24 @@ impl WorkspaceShell {
                 .gap(px(2.0))
                 .children(log_lines),
         )
+    }
+
+    fn hot_reload_flutter_action(&mut self, cx: &mut Context<'_, Self>) {
+        if self.active_project_run_id.is_none()
+            || self
+                .project
+                .root()
+                .is_none_or(|root| BuildSystemKind::detect(root) != BuildSystemKind::Flutter)
+        {
+            return;
+        }
+        if let Some(sink) = &self.cancel_run_sink {
+            sink(CancelRunKind::HotReload);
+            self.bottom_panel
+                .append_build_log("Flutter hot reload requested.", BuildLogKind::Info, None);
+            self.dock_layout.bottom_open = Some(DockToolId::Run);
+        }
+        cx.notify();
     }
 
     /// Opens `kova.toml` in the editor, creating a minimal one first (explicit user action).
@@ -8672,6 +8725,7 @@ fn language_label(path: &Path) -> &'static str {
         Some(SyntaxLanguage::Kotlin) => "Kotlin",
         Some(SyntaxLanguage::JavaScript) => "JavaScript",
         Some(SyntaxLanguage::TypeScript) => "TypeScript",
+        Some(SyntaxLanguage::Dart) => "Dart",
         Some(SyntaxLanguage::Http) => "HTTP",
         Some(SyntaxLanguage::Toml) => "TOML",
         Some(SyntaxLanguage::Json) => "JSON",

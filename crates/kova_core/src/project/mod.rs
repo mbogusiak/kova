@@ -44,6 +44,7 @@ const GRADLE_MARKERS: [&str; 5] = [
 
 const MAVEN_MARKER: &str = "pom.xml";
 const CARGO_MARKER: &str = "Cargo.toml";
+const PUBSPEC_MARKER: &str = "pubspec.yaml";
 
 /// Errors returned while inspecting a project, scanning its tree, or persisting session state.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -115,9 +116,13 @@ pub enum BuildSystemKind {
     Maven,
     /// Cargo build detected (`Cargo.toml`).
     Cargo,
+    /// Flutter project detected (`pubspec.yaml` declares `flutter`).
+    Flutter,
+    /// Dart package detected (`pubspec.yaml` without Flutter dependency).
+    Dart,
     /// Both Gradle and Maven build markers exist at the project root.
     Mixed,
-    /// Neither Gradle, Maven, nor Cargo markers were detected at the project root.
+    /// No supported build marker was detected at the project root.
     Unknown,
 }
 
@@ -125,6 +130,14 @@ impl BuildSystemKind {
     /// Detects the build system at `root` using $O(1)$ root-level marker checks.
     #[must_use]
     pub fn detect(root: &Path) -> Self {
+        if root.join(PUBSPEC_MARKER).is_file() {
+            let pubspec = std::fs::read_to_string(root.join(PUBSPEC_MARKER)).unwrap_or_default();
+            return if pubspec_uses_flutter(&pubspec) {
+                Self::Flutter
+            } else {
+                Self::Dart
+            };
+        }
         let has_gradle = GRADLE_MARKERS
             .iter()
             .any(|marker| root.join(marker).is_file());
@@ -139,6 +152,23 @@ impl BuildSystemKind {
             (false, false, false) => Self::Unknown,
         }
     }
+}
+
+fn pubspec_uses_flutter(contents: &str) -> bool {
+    let mut in_dependencies = false;
+    for line in contents.lines() {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if line.chars().next().is_some_and(char::is_whitespace) {
+            if in_dependencies && line.trim_start().starts_with("flutter:") {
+                return true;
+            }
+        } else {
+            in_dependencies = matches!(line.trim_end(), "dependencies:" | "dev_dependencies:");
+        }
+    }
+    false
 }
 
 /// Read-only descriptor for a Kova project workspace.
@@ -328,7 +358,7 @@ mod tests {
     use kova_config::KovaPaths;
     use tempfile::TempDir;
 
-    use super::{BuildSystemKind, Project, ProjectError, ProjectMetadata};
+    use super::{BuildSystemKind, Project, ProjectError, ProjectMetadata, PUBSPEC_MARKER};
 
     fn isolated_paths(temp: &TempDir) -> KovaPaths {
         KovaPaths::from_roots(
@@ -374,6 +404,24 @@ mod tests {
         std::fs::write(cargo_dir.join("Cargo.toml"), "[package]\nname = \"app\"\n")
             .expect("Cargo.toml");
         assert_eq!(BuildSystemKind::detect(&cargo_dir), BuildSystemKind::Cargo);
+
+        let dart_dir = temp.path().join("dart-app");
+        std::fs::create_dir_all(&dart_dir).expect("dart dir");
+        std::fs::write(
+            dart_dir.join(PUBSPEC_MARKER),
+            "name: plain_package\ndependencies:\n  http: ^1.0.0\n",
+        )
+        .expect("Dart pubspec");
+        assert_eq!(BuildSystemKind::detect(&dart_dir), BuildSystemKind::Dart);
+
+        let flutter_dir = temp.path().join("flutter-app");
+        std::fs::create_dir_all(&flutter_dir).expect("flutter dir");
+        std::fs::write(
+            flutter_dir.join(PUBSPEC_MARKER),
+            "name: flutter_app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .expect("Flutter pubspec");
+        assert_eq!(BuildSystemKind::detect(&flutter_dir), BuildSystemKind::Flutter);
     }
 
     #[test]

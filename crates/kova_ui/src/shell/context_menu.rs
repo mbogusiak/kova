@@ -581,6 +581,19 @@ fn append_editor_run_debug_items(
                 }
                 items.push(ContextMenuItem::Separator);
             }
+            EntryPointKind::DartTest => {
+                let name = method.method_name.as_deref().unwrap_or(&method.label);
+                let name = truncate_menu_label(name, CONTEXT_MENU_MAX_NAME_CHARS);
+                items.push(ContextMenuItem::Action {
+                    id: "run-dart-test",
+                    icon: ContextMenuIcon::Run,
+                    label: format!("Run '{name}'"),
+                    shortcut: None,
+                    enabled: true,
+                    action: ContextMenuAction::RunEntryPoint(method.clone()),
+                });
+                items.push(ContextMenuItem::Separator);
+            }
             EntryPointKind::JavaMain | EntryPointKind::KotlinMain => {
                 let main_name = match method.class_name.as_deref().filter(|s| !s.is_empty()) {
                     Some(cls) => format!("{cls}.main()"),

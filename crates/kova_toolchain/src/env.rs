@@ -39,6 +39,104 @@ pub struct ToolchainEnv {
     pub vars: BTreeMap<String, String>,
 }
 
+/// Dart toolchain selected for a project with a `pubspec.yaml` manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DartSdkKind {
+    /// Flutter SDK, selected when the manifest declares Flutter as a dependency.
+    Flutter,
+    /// Standalone Dart SDK, selected for a Dart package without a Flutter dependency.
+    Dart,
+}
+
+/// Dart or Flutter executable resolved from an augmented `PATH`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DartSdk {
+    /// SDK flavor inferred from the project's `pubspec.yaml`.
+    pub kind: DartSdkKind,
+    /// Absolute executable path found on `augmented_path`.
+    pub executable: PathBuf,
+}
+
+/// Launch command for the Dart analysis server's Language Server Protocol mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DartLanguageServerCommand {
+    /// Dart executable belonging to the selected SDK.
+    pub program: PathBuf,
+    /// Arguments selecting the LSP transport.
+    pub args: Vec<String>,
+}
+
+impl DartSdk {
+    /// Builds the Dart analysis-server command for this SDK, if its Dart executable is present.
+    ///
+    /// Flutter projects use the Dart binary bundled in the selected Flutter SDK, avoiding a
+    /// mismatched standalone Dart installation earlier on `PATH`.
+    #[must_use]
+    pub fn language_server_command(&self) -> Option<DartLanguageServerCommand> {
+        let program = match self.kind {
+            DartSdkKind::Dart => self.executable.clone(),
+            DartSdkKind::Flutter => {
+                let flutter = self
+                    .executable
+                    .canonicalize()
+                    .unwrap_or_else(|_| self.executable.clone());
+                let sdk_root = flutter.parent()?.parent()?;
+                sdk_root
+                    .join("bin")
+                    .join("cache")
+                    .join("dart-sdk")
+                    .join("bin")
+                    .join(if cfg!(windows) { "dart.exe" } else { "dart" })
+            }
+        };
+        is_executable_file(&program).then(|| DartLanguageServerCommand {
+            program,
+            args: vec!["language-server".to_owned(), "--protocol=lsp".to_owned()],
+        })
+    }
+}
+
+/// Detects the SDK required by a project and resolves it against `augmented_path`.
+///
+/// A project without a readable `pubspec.yaml`, or without the corresponding executable on the
+/// supplied path, returns `None`. Flutter projects require `flutter`; Dart-only packages require
+/// `dart`.
+#[must_use]
+pub fn discover_dart_sdk(project_root: &Path, augmented_path: &OsStr) -> Option<DartSdk> {
+    let manifest = fs::read_to_string(project_root.join("pubspec.yaml")).ok()?;
+    let kind = if pubspec_uses_flutter(&manifest) {
+        DartSdkKind::Flutter
+    } else {
+        DartSdkKind::Dart
+    };
+    let program = match kind {
+        DartSdkKind::Flutter => "flutter",
+        DartSdkKind::Dart => "dart",
+    };
+    let executable = resolve_executable(Path::new(program), augmented_path);
+    if executable == Path::new(program) {
+        return None;
+    }
+    is_executable_file(&executable).then_some(DartSdk { kind, executable })
+}
+
+fn pubspec_uses_flutter(contents: &str) -> bool {
+    let mut in_dependencies = false;
+    for line in contents.lines() {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if line.chars().next().is_some_and(char::is_whitespace) {
+            if in_dependencies && line.trim_start().starts_with("flutter:") {
+                return true;
+            }
+        } else {
+            in_dependencies = matches!(line.trim_end(), "dependencies:" | "dev_dependencies:");
+        }
+    }
+    false
+}
+
 /// Builds a deduplicated, priority-ordered `PATH` value.
 ///
 /// Precedence order:
@@ -384,6 +482,135 @@ mod tests {
         assert_eq!(
             resolve_executable(Path::new("/usr/bin/env"), &path),
             PathBuf::from("/usr/bin/env")
+        );
+    }
+
+    #[test]
+    fn discovers_flutter_or_dart_sdk_from_pubspec_and_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        let bin = tmp.path().join("bin");
+        fs::create_dir_all(&project).expect("project dir");
+        fs::create_dir_all(&bin).expect("bin dir");
+        let dart = bin.join(if cfg!(windows) { "dart.exe" } else { "dart" });
+        let flutter = bin.join(if cfg!(windows) {
+            "flutter.exe"
+        } else {
+            "flutter"
+        });
+        for executable in [&dart, &flutter] {
+            fs::write(executable, "#!/bin/sh\nexit 0\n").expect("write SDK executable");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(executable, fs::Permissions::from_mode(0o755))
+                    .expect("chmod SDK executable");
+            }
+        }
+        let path = std::env::join_paths([&bin]).expect("join path");
+
+        fs::write(
+            project.join("pubspec.yaml"),
+            "name: flutter_app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .expect("write Flutter pubspec");
+        assert_eq!(
+            discover_dart_sdk(&project, &path),
+            Some(DartSdk {
+                kind: DartSdkKind::Flutter,
+                executable: flutter.clone(),
+            })
+        );
+
+        fs::write(
+            project.join("pubspec.yaml"),
+            "name: dart_package\ndependencies:\n  http: ^1.0.0\n",
+        )
+        .expect("write Dart pubspec");
+        assert_eq!(
+            discover_dart_sdk(&project, &path),
+            Some(DartSdk {
+                kind: DartSdkKind::Dart,
+                executable: dart,
+            })
+        );
+    }
+
+    #[test]
+    fn dart_sdk_discovery_requires_manifest_and_matching_executable() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        fs::create_dir_all(&project).expect("project dir");
+        let empty_path = OsString::new();
+        assert_eq!(discover_dart_sdk(&project, &empty_path), None);
+
+        fs::write(
+            project.join("pubspec.yaml"),
+            "name: flutter_app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .expect("write Flutter pubspec");
+        assert_eq!(discover_dart_sdk(&project, &empty_path), None);
+    }
+
+    #[test]
+    fn dart_language_server_uses_selected_sdk_and_lsp_protocol() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dart = tmp
+            .path()
+            .join(if cfg!(windows) { "dart.exe" } else { "dart" });
+        fs::write(&dart, "#!/bin/sh\nexit 0\n").expect("write Dart executable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dart, fs::Permissions::from_mode(0o755))
+                .expect("make Dart executable");
+        }
+        let sdk = DartSdk {
+            kind: DartSdkKind::Dart,
+            executable: dart.clone(),
+        };
+
+        assert_eq!(
+            sdk.language_server_command(),
+            Some(DartLanguageServerCommand {
+                program: dart,
+                args: vec!["language-server".to_owned(), "--protocol=lsp".to_owned()],
+            })
+        );
+    }
+
+    #[test]
+    fn flutter_language_server_uses_bundled_dart_sdk() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sdk_root = tmp.path().join("flutter");
+        let flutter = sdk_root.join("bin").join(if cfg!(windows) {
+            "flutter.bat"
+        } else {
+            "flutter"
+        });
+        let dart = sdk_root
+            .join("bin/cache/dart-sdk/bin")
+            .join(if cfg!(windows) { "dart.exe" } else { "dart" });
+        fs::create_dir_all(flutter.parent().expect("Flutter bin dir")).expect("create bin");
+        fs::create_dir_all(dart.parent().expect("Dart bin dir")).expect("create Dart bin");
+        fs::write(&flutter, "#!/bin/sh\nexit 0\n").expect("write Flutter executable");
+        fs::write(&dart, "#!/bin/sh\nexit 0\n").expect("write bundled Dart executable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for executable in [&flutter, &dart] {
+                fs::set_permissions(executable, fs::Permissions::from_mode(0o755))
+                    .expect("make SDK executable");
+            }
+        }
+        let sdk = DartSdk {
+            kind: DartSdkKind::Flutter,
+            executable: flutter,
+        };
+
+        assert_eq!(
+            sdk.language_server_command().map(|command| command.program),
+            Some(dart)
         );
     }
 }

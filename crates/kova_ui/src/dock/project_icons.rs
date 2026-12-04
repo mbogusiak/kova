@@ -42,6 +42,10 @@ pub struct ProjectIconPalette {
     pub react: Hsla,
     /// Package manifest icon tint.
     pub package_json: Hsla,
+    /// Dart source icon color.
+    pub dart: Hsla,
+    /// Dart and Flutter test source icon color.
+    pub dart_test: Hsla,
     /// YAML icon color.
     pub yaml: Hsla,
     /// XML / POM icon color.
@@ -88,6 +92,8 @@ impl ProjectIconPalette {
                 typescript: hex(0x0031_78C6),
                 react: hex(0x0061_DAFB),
                 package_json: hex(0x00CB_3837),
+                dart: hex(0x0054_C5F8),
+                dart_test: hex(0x004A_DE80),
                 yaml: hex(0x00F8_7171),
                 xml: hex(0x00E5_A04D),
                 groovy: hex(0x0056_D4DD),
@@ -116,6 +122,8 @@ impl ProjectIconPalette {
                 typescript: hex(0x0031_78C6),
                 react: hex(0x0008_7898),
                 package_json: hex(0x00CB_3837),
+                dart: hex(0x0001_75C2),
+                dart_test: hex(0x0016_A34A),
                 yaml: hex(0x00DC_2626),
                 xml: hex(0x00C2_410C),
                 groovy: hex(0x000E_7490),
@@ -408,6 +416,25 @@ pub fn render_file_icon(
                 window,
                 c2,
                 &[(8.0, 8.0), (13.0, 3.0), (13.0, 13.0), (3.0, 13.0)],
+                ox,
+                oy,
+            );
+        }
+        FileIconKind::Dart | FileIconKind::DartTest => {
+            let color = tint(if kind == FileIconKind::DartTest {
+                p.dart_test
+            } else {
+                p.dart
+            });
+            // Dart's rounded D-shaped mark, with an inset stem.
+            stroke_segments(
+                window,
+                1.65,
+                color,
+                &[
+                    &[(4.0, 3.2), (7.2, 3.2), (11.8, 4.4), (13.0, 8.0), (11.8, 11.6), (7.2, 12.8), (4.0, 12.8), (4.0, 3.2)],
+                    &[(7.0, 3.6), (7.0, 12.4)],
+                ],
                 ox,
                 oy,
             );

@@ -25,6 +25,8 @@ pub enum EntryPointKind {
     JvmTestClass,
     /// Single JVM test method (`@Test`, `@ParameterizedTest`, `@RepeatedTest`, `@TestFactory`, `@TestTemplate`).
     JvmTestMethod,
+    /// Dart `test()` or Flutter `testWidgets()` callback.
+    DartTest,
     /// REST request in an `.http` file.
     HttpRequest,
     /// Executable SQL statement in a Query Console or `.sql` file (`KOVA-068`).
@@ -101,6 +103,10 @@ impl EntryPoint {
                     _ => self.id.clone(),
                 }
             }
+            EntryPointKind::DartTest => self
+                .method_name
+                .clone()
+                .unwrap_or_else(|| self.id.clone()),
             EntryPointKind::HttpRequest | EntryPointKind::SqlStatement => self.id.clone(),
         }
     }
@@ -127,10 +133,141 @@ pub fn detect_entry_points(tree: &SyntaxTree, snapshot: &BufferSnapshot) -> Vec<
         | SyntaxLanguage::JavaScript
         | SyntaxLanguage::TypeScript
         | SyntaxLanguage::Sql => return Vec::new(),
+        SyntaxLanguage::Dart => detect_dart_entry_points(snapshot),
     };
 
     entry_points.sort_by_key(|ep| (ep.line, ep.byte_range.start));
     entry_points
+}
+
+fn detect_dart_entry_points(snapshot: &BufferSnapshot) -> Vec<EntryPoint> {
+    let source = snapshot.text();
+    let bytes = source.as_bytes();
+    let mut entries = Vec::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if bytes[pos..].starts_with(b"//") {
+            pos = bytes[pos..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(bytes.len(), |offset| pos + offset + 1);
+            continue;
+        }
+        if bytes[pos..].starts_with(b"/*") {
+            pos = bytes[pos + 2..]
+                .windows(2)
+                .position(|window| window == b"*/")
+                .map_or(bytes.len(), |offset| pos + 2 + offset + 2);
+            continue;
+        }
+        if matches!(bytes[pos], b'\'' | b'"') {
+            pos = skip_dart_string(bytes, pos);
+            continue;
+        }
+        if bytes[pos].is_ascii_alphabetic() || bytes[pos] == b'_' {
+            let start = pos;
+            pos += 1;
+            while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+                pos += 1;
+            }
+            let function = &source[start..pos];
+            if !matches!(function, "test" | "testWidgets") {
+                continue;
+            }
+            let mut cursor = skip_ascii_whitespace(bytes, pos);
+            if bytes.get(cursor) != Some(&b'(') {
+                continue;
+            }
+            cursor = skip_ascii_whitespace(bytes, cursor + 1);
+            if bytes
+                .get(cursor)
+                .is_some_and(|byte| matches!(*byte, b'r' | b'R'))
+                && bytes
+                    .get(cursor + 1)
+                    .is_some_and(|byte| matches!(*byte, b'\'' | b'"'))
+            {
+                cursor += 1;
+            }
+            let Some(&quote @ (b'\'' | b'"')) = bytes.get(cursor) else {
+                continue;
+            };
+            let literal_start = cursor;
+            let name_start = cursor + 1;
+            cursor += 1;
+            while cursor < bytes.len() {
+                if bytes[cursor] == b'\\' {
+                    cursor = (cursor + 2).min(bytes.len());
+                } else if bytes[cursor] == quote {
+                    break;
+                } else {
+                    cursor += 1;
+                }
+            }
+            if cursor >= bytes.len() {
+                continue;
+            }
+            let name = source[name_start..cursor]
+                .replace("\\'", "'")
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\");
+            let line = source[..start].bytes().filter(|byte| *byte == b'\n').count();
+            let name = name.trim().to_owned();
+            if name.is_empty() {
+                pos = cursor + 1;
+                continue;
+            }
+            entries.push(EntryPoint {
+                id: format!("dart_test#{name}"),
+                kind: EntryPointKind::DartTest,
+                icon_role: GutterIconRole::Run,
+                label: format!("Run Dart test '{name}'"),
+                line,
+                start_line: line,
+                end_line: line,
+                byte_range: start..cursor + 1,
+                package_name: None,
+                class_name: None,
+                method_name: Some(name),
+                request_index: None,
+                http_method: None,
+                http_url: None,
+            });
+            pos = literal_start;
+        }
+    }
+    entries
+}
+
+fn skip_ascii_whitespace(bytes: &[u8], mut pos: usize) -> usize {
+    while bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
+        pos += 1;
+    }
+    pos
+}
+
+fn skip_dart_string(bytes: &[u8], quote_pos: usize) -> usize {
+    let quote = bytes[quote_pos];
+    let triple = bytes
+        .get(quote_pos..quote_pos + 3)
+        .is_some_and(|slice| slice.starts_with(&[quote, quote, quote]));
+    let delimiter_len = if triple { 3 } else { 1 };
+    let mut pos = quote_pos + delimiter_len;
+    while pos < bytes.len() {
+        if bytes[pos] == b'\\' {
+            pos = (pos + 2).min(bytes.len());
+        } else if triple
+            && bytes
+                .get(pos..pos + 3)
+                .is_some_and(|slice| slice.starts_with(&[quote, quote, quote]))
+        {
+            return pos + 3;
+        } else if !triple && bytes[pos] == quote {
+            return pos + 1;
+        } else {
+            pos += 1;
+        }
+    }
+    bytes.len()
 }
 
 fn builtin_entry_points_query(language: SyntaxLanguage) -> Option<&'static tree_sitter::Query> {

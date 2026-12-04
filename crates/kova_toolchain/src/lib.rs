@@ -19,8 +19,8 @@ pub use download::{
     extract_archive_safe, verify_sha256_file,
 };
 pub use env::{
-    ToolchainEnv, ToolchainEnvOptions, build_augmented_path, resolve_executable,
-    resolve_toolchain_env,
+    DartLanguageServerCommand, DartSdk, DartSdkKind, ToolchainEnv, ToolchainEnvOptions,
+    build_augmented_path, discover_dart_sdk, resolve_executable, resolve_toolchain_env,
 };
 pub use error::ToolchainError;
 pub use java_debug::{JavaDebugAdapter, JavaDebugStatus, ensure_java_debug, java_debug_status};

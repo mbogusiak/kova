@@ -55,6 +55,10 @@ pub enum FileIconKind {
     React,
     /// JavaScript package manifest.
     PackageJson,
+    /// Dart source file (`.dart`).
+    Dart,
+    /// Dart or Flutter test source (`*_test.dart`).
+    DartTest,
     /// YAML config (`.yml`, `.yaml`).
     Yaml,
     /// XML / Maven POM / XSD (`.xml`, `.pom`, `.xsd`).
@@ -114,6 +118,13 @@ pub fn file_icon_kind_for(name: &str) -> FileIconKind {
     if ext == "java" && (stem.ends_with("test") || stem.ends_with("tests")) {
         return FileIconKind::JavaTest;
     }
+    if ext == "dart"
+        && (matches!(stem.as_str(), "test" | "tests")
+            || stem.ends_with("_test")
+            || stem.ends_with("_tests"))
+    {
+        return FileIconKind::DartTest;
+    }
 
     match ext.as_str() {
         "md" | "mdx" | "markdown" => FileIconKind::Markdown,
@@ -122,6 +133,7 @@ pub fn file_icon_kind_for(name: &str) -> FileIconKind {
         "jsx" | "tsx" => FileIconKind::React,
         "ts" => FileIconKind::TypeScript,
         "js" | "mjs" | "cjs" => FileIconKind::JavaScript,
+        "dart" => FileIconKind::Dart,
         "yaml" | "yml" => FileIconKind::Yaml,
         "xml" | "pom" | "xsd" => FileIconKind::Xml,
         "groovy" | "gradle" => FileIconKind::Groovy,
@@ -217,6 +229,11 @@ pub fn is_test_file_name(name: &str) -> bool {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
     if !matches!(ext.as_str(), "java" | "kt" | "groovy") {
@@ -324,10 +341,24 @@ pub fn lang_hint_for(name: &str) -> &'static str {
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if name.eq_ignore_ascii_case("kova.toml") {
         "⚙"
     } else if is_test_file_name(name) {
         "T"
+    } else if ext == "dart" {
+        if matches!(stem.as_str(), "test" | "tests")
+            || stem.ends_with("_test")
+            || stem.ends_with("_tests")
+        {
+            "T"
+        } else {
+            "D"
+        }
     } else {
         match ext.as_str() {
             "java" => "J",
@@ -1505,6 +1536,10 @@ mod tests {
             file_icon_kind_for("package.json"),
             FileIconKind::PackageJson
         );
+        assert_eq!(file_icon_kind_for("lib/main.dart"), FileIconKind::Dart);
+        assert_eq!(file_icon_kind_for("test/widget_test.dart"), FileIconKind::DartTest);
+        assert_eq!(lang_hint_for("main.dart"), "D");
+        assert_eq!(lang_hint_for("widget_test.dart"), "T");
         assert_eq!(file_icon_kind_for("application.yml"), FileIconKind::Yaml);
         assert_eq!(file_icon_kind_for("pom.xml"), FileIconKind::Xml);
         assert_eq!(file_icon_kind_for("build.gradle"), FileIconKind::Groovy);

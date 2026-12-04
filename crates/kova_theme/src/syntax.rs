@@ -297,6 +297,8 @@ pub enum SyntaxLanguage {
     JavaScript,
     /// TypeScript and TSX source files.
     TypeScript,
+    /// Dart source files (`.dart`), highlighted by the built-in lexical scanner.
+    Dart,
 }
 
 /// Resolves a Tree-sitter capture name (with or without leading `@`) into an Aether [`SyntaxTokenKind`].

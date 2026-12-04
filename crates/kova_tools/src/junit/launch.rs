@@ -19,12 +19,26 @@ pub enum BuildTool {
     Cargo,
     /// Node.js package scripts (`package.json`).
     Node,
+    /// Flutter SDK project (`pubspec.yaml` declares `flutter`).
+    Flutter,
+    /// Standalone Dart package (`pubspec.yaml` without Flutter dependency).
+    Dart,
 }
 
 impl BuildTool {
-    /// Detects the build tool of `project_root` (`Gradle` > `Maven` > `Cargo` > `Node`).
+    /// Detects the build tool of `project_root` (`Flutter` / `Dart` > Gradle > Maven > Cargo > Node).
     #[must_use]
     pub fn detect(project_root: &Path) -> Option<Self> {
+        if let Ok(pubspec) = std::fs::read_to_string(project_root.join("pubspec.yaml")) {
+            return Some(if pubspec_uses_flutter(&pubspec) {
+                Self::Flutter
+            } else {
+                Self::Dart
+            });
+        }
+        if project_root.join("package.json").is_file() {
+            return Some(Self::Node);
+        }
         let gradle = [
             "build.gradle",
             "build.gradle.kts",
@@ -37,8 +51,6 @@ impl BuildTool {
             Some(Self::Maven)
         } else if project_root.join("Cargo.toml").is_file() {
             Some(Self::Cargo)
-        } else if project_root.join("package.json").is_file() {
-            Some(Self::Node)
         } else {
             None
         }
@@ -52,6 +64,8 @@ impl BuildTool {
             Self::Maven => "Maven",
             Self::Cargo => "Cargo",
             Self::Node => "Node.js",
+            Self::Flutter => "Flutter",
+            Self::Dart => "Dart",
         }
     }
 }
@@ -170,6 +184,8 @@ pub fn build_compile_command(
                 vec!["run".to_owned(), "build".to_owned()],
             )
         }
+        BuildTool::Flutter => (PathBuf::from("flutter"), vec!["analyze".to_owned()]),
+        BuildTool::Dart => (PathBuf::from("dart"), vec!["analyze".to_owned()]),
     };
     Some(BuildCommand {
         tool,
@@ -279,6 +295,20 @@ pub fn build_test_command(
             }
             (node_package_manager(project_root), Vec::new())
         }
+        BuildTool::Flutter => {
+            args.extend(["test".to_owned(), "--reporter".to_owned(), "expanded".to_owned()]);
+            for target in targets {
+                args.extend(["--plain-name".to_owned(), target.clone()]);
+            }
+            (PathBuf::from("flutter"), Vec::new())
+        }
+        BuildTool::Dart => {
+            args.extend(["test".to_owned(), "--reporter".to_owned(), "expanded".to_owned()]);
+            for target in targets {
+                args.extend(["--name".to_owned(), target.clone()]);
+            }
+            (PathBuf::from("dart"), Vec::new())
+        }
     };
     TestCommand {
         tool,
@@ -304,6 +334,23 @@ pub fn node_package_manager(project_root: &Path) -> PathBuf {
     }
 }
 
+fn pubspec_uses_flutter(contents: &str) -> bool {
+    let mut in_dependencies = false;
+    for line in contents.lines() {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if line.chars().next().is_some_and(char::is_whitespace) {
+            if in_dependencies && line.trim_start().starts_with("flutter:") {
+                return true;
+            }
+        } else {
+            in_dependencies = matches!(line.trim_end(), "dependencies:" | "dev_dependencies:");
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,6 +359,19 @@ mod tests {
     fn detects_gradle_maven_and_cargo_in_order() {
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(BuildTool::detect(tmp.path()), None);
+        std::fs::write(
+            tmp.path().join("pubspec.yaml"),
+            "name: package\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        assert_eq!(BuildTool::detect(tmp.path()), Some(BuildTool::Flutter));
+        std::fs::write(
+            tmp.path().join("pubspec.yaml"),
+            "name: package\ndependencies:\n  http: ^1.0.0\n",
+        )
+        .unwrap();
+        assert_eq!(BuildTool::detect(tmp.path()), Some(BuildTool::Dart));
+        std::fs::remove_file(tmp.path().join("pubspec.yaml")).unwrap();
         std::fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
         assert_eq!(BuildTool::detect(tmp.path()), Some(BuildTool::Cargo));
         std::fs::write(tmp.path().join("pom.xml"), "<project/>").unwrap();
@@ -490,6 +550,32 @@ mod tests {
         assert_eq!(
             cargo_all.args,
             vec!["test", "--workspace", "--no-fail-fast"]
+        );
+
+        let flutter = build_test_command(
+            BuildTool::Flutter,
+            tmp.path(),
+            &["renders counter".to_owned()],
+            &[],
+            &BTreeMap::new(),
+        );
+        assert_eq!(flutter.program, PathBuf::from("flutter"));
+        assert_eq!(
+            flutter.args,
+            vec!["test", "--reporter", "expanded", "--plain-name", "renders counter"]
+        );
+
+        let dart = build_test_command(
+            BuildTool::Dart,
+            tmp.path(),
+            &["loads data".to_owned()],
+            &[],
+            &BTreeMap::new(),
+        );
+        assert_eq!(dart.program, PathBuf::from("dart"));
+        assert_eq!(
+            dart.args,
+            vec!["test", "--reporter", "expanded", "--name", "loads data"]
         );
     }
 
