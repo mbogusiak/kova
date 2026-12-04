@@ -518,7 +518,7 @@ pub fn load_workspace_contexts(
     paths: &KovaPaths,
 ) -> Result<Option<WorkspaceContexts>, ProjectError> {
     let path = paths.cache_dir().join(WORKSPACE_CONTEXTS_FILE);
-    let Some(contexts) = super::session::read_json_optional::<WorkspaceContexts>(&path)? else {
+    let Some(mut contexts) = super::session::read_json_optional::<WorkspaceContexts>(&path)? else {
         return Ok(None);
     };
     if contexts.schema_version != WORKSPACE_CONTEXTS_SCHEMA_VERSION {
@@ -526,6 +526,11 @@ pub fn load_workspace_contexts(
             path,
             version: contexts.schema_version,
         });
+    }
+    for project in contexts.projects.values_mut() {
+        for worktree in project.worktrees.values_mut() {
+            worktree.session.sanitize_against_project(&worktree.root);
+        }
     }
     contexts.validate(paths)?;
     Ok(Some(contexts))
@@ -627,6 +632,14 @@ fn validate_project(
         {
             return Err(invalid_context(format!(
                 "session metadata does not match worktree `{}`",
+                worktree.id
+            )));
+        }
+        let mut sanitized_session = worktree.session.clone();
+        sanitized_session.sanitize_against_project(&worktree.root);
+        if sanitized_session != worktree.session {
+            return Err(invalid_context(format!(
+                "session for worktree `{}` contains invalid or out-of-root paths",
                 worktree.id
             )));
         }
@@ -959,5 +972,56 @@ mod tests {
             .expect("path maps to a worktree");
         assert_eq!(worktree.id, worktree_id);
         assert_eq!(worktree.root, root.canonicalize().expect("canonical root"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loading_registry_sanitizes_tabs_retargeted_to_symlinks_outside_worktree() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().expect("temporary directory");
+        let paths = paths(&temp);
+        let project_root = temp.path().join("project");
+        let source = project_root.join("src/Keep.rs");
+        let secret = temp.path().join("secret.txt");
+        std::fs::create_dir_all(source.parent().expect("source parent")).expect("source directory");
+        std::fs::write(&source, "fn keep() {}").expect("source file");
+        std::fs::write(&secret, "secret").expect("outside secret");
+
+        let mut contexts = WorkspaceContexts::default();
+        let project_id = contexts
+            .open_project(&project_root, &paths)
+            .expect("open project");
+        let worktree_id = contexts.projects[&project_id]
+            .worktrees
+            .keys()
+            .next()
+            .expect("main worktree")
+            .clone();
+        contexts
+            .projects
+            .get_mut(&project_id)
+            .expect("project")
+            .worktrees
+            .get_mut(&worktree_id)
+            .expect("worktree")
+            .session
+            .open_or_focus_tab(OpenTabState::new(PathBuf::from("src/Keep.rs")));
+        contexts
+            .activate(&paths, &project_id, &worktree_id)
+            .expect("activate project");
+        contexts.save(&paths).expect("save safe session");
+
+        std::fs::remove_file(&source).expect("remove source before symlink replacement");
+        symlink(&secret, &source).expect("replace source with external symlink");
+
+        let loaded = load_workspace_contexts(&paths)
+            .expect("load and sanitize persisted contexts")
+            .expect("context registry exists");
+        let active_session = loaded
+            .active_session(&paths)
+            .expect("validated active session")
+            .expect("active context exists");
+        assert_eq!(active_session.open_tabs.len(), 0);
     }
 }
