@@ -601,11 +601,13 @@ fn completion_auto_trigger_language(
     fallback: SourceLanguageKind,
 ) -> SourceLanguageKind {
     // The local trigger filter only needs Java-like comment/string and identifier rules here;
-    // semantic completion itself is routed by extension to typescript-language-server.
+    // semantic completion itself is routed to the language server selected for the extension.
     match path.and_then(kova_syntax::detect_language) {
-        Some(kova_theme::SyntaxLanguage::JavaScript | kova_theme::SyntaxLanguage::TypeScript) => {
-            SourceLanguageKind::Java
-        }
+        Some(
+            kova_theme::SyntaxLanguage::JavaScript
+            | kova_theme::SyntaxLanguage::TypeScript
+            | kova_theme::SyntaxLanguage::Dart,
+        ) => SourceLanguageKind::Java,
         _ => fallback,
     }
 }
@@ -882,8 +884,12 @@ mod tests {
     }
 
     #[test]
-    fn javascript_and_typescript_auto_completion_triggers_are_enabled() {
-        for path in [Path::new("app.js"), Path::new("component.tsx")] {
+    fn dart_javascript_and_typescript_auto_completion_triggers_are_enabled() {
+        for path in [
+            Path::new("app.js"),
+            Path::new("component.tsx"),
+            Path::new("lib/main.dart"),
+        ] {
             let language =
                 completion_auto_trigger_language(Some(path), SourceLanguageKind::Unknown);
             assert_eq!(language, SourceLanguageKind::Java);
