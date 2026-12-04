@@ -1,8 +1,9 @@
 //! Completeness, TOML round-trip, Tree-sitter capture resolution, and registry tests.
 
 use kova_theme::{
-    AetherTheme, BuiltinTheme, PluginVariant, SyntaxLanguage, SyntaxTokenKind, ThemeLoadError,
-    ThemePolarity, ThemeRegistry, ThemeRegistryError, resolve_capture,
+    AetherTheme, BuiltinTheme, PluginVariant, StatusTokens, SyntaxLanguage, SyntaxTokenKind,
+    ThemeLoadError, ThemePolarity, ThemeRegistry, ThemeRegistryError, WORKTREE_ID_LINE_WIDTH_PX,
+    WorktreeTokens, resolve_capture,
 };
 
 #[test]
@@ -46,7 +47,7 @@ fn rejects_incomplete_unknown_and_invalid_toml_themes() {
     ));
 
     // Malformed hex value
-    let bad_hex = dark_toml.replace("#0D1017", "#ZZZZZZ");
+    let bad_hex = dark_toml.replace("#111215", "#ZZZZZZ");
     assert!(matches!(
         AetherTheme::from_toml_str(&bad_hex),
         Err(ThemeLoadError::Parse(_))
@@ -61,6 +62,84 @@ fn rejects_incomplete_unknown_and_invalid_toml_themes() {
             supported: 1
         })
     ));
+}
+
+#[test]
+fn darcula_islands_tokens_match_the_product_contract() {
+    let theme = AetherTheme::builtin(BuiltinTheme::KovaIslandsDark);
+    let t = &theme.tokens;
+    assert!((WORKTREE_ID_LINE_WIDTH_PX - 2.0).abs() < f32::EPSILON);
+    let hex = |color: kova_theme::RgbaColor| color.to_hex_string();
+
+    assert_eq!(hex(t.surfaces.canvas), "#111215");
+    assert_eq!(hex(t.surfaces.input), "#16171A");
+    assert_eq!(hex(t.surfaces.editor), "#1E1F22");
+    assert_eq!(hex(t.surfaces.island), "#232529");
+    assert_eq!(hex(t.surfaces.elevated), "#2B2D30");
+    assert_eq!(hex(t.borders.island), "#2D3036");
+    assert_eq!(hex(t.borders.strong), "#393B40");
+    assert_eq!(hex(t.text.primary), "#DFE1E5");
+    assert_eq!(hex(t.text.secondary), "#9DA0A8");
+    assert_eq!(hex(t.text.muted), "#6F737A");
+
+    assert_eq!(hex(t.worktree.main), "#64748B");
+    assert_eq!(hex(t.worktree.wt1), "#6366F1");
+    assert_eq!(hex(t.worktree.wt2), "#14B8A6");
+    assert_eq!(hex(t.worktree.wt3), "#8B5CF6");
+    assert_eq!(hex(t.worktree.wt4), "#0EA5E9");
+
+    assert_eq!(hex(t.status.blocked_staging), "#E5A00D");
+    assert_eq!(hex(t.status.error_breakpoint_destruction_prod), "#E05252");
+    assert_eq!(hex(t.status.ready_running_connected_add), "#3FB950");
+    assert_eq!(hex(t.status.working_modified_active_tool), "#3B82F6");
+    let worktree = [
+        t.worktree.main,
+        t.worktree.wt1,
+        t.worktree.wt2,
+        t.worktree.wt3,
+        t.worktree.wt4,
+    ];
+    for line in worktree {
+        assert_ne!(line, t.status.blocked_staging);
+        assert_ne!(line, t.status.error_breakpoint_destruction_prod);
+        assert_ne!(line, t.status.ready_running_connected_add);
+    }
+}
+
+#[test]
+fn status_tokens_drive_error_breakpoint_and_change_markers_in_every_preset() {
+    for preset in BuiltinTheme::ALL {
+        let theme = AetherTheme::builtin(preset);
+        let t = &theme.tokens;
+        assert_eq!(
+            t.editor.diagnostic_error,
+            t.status.error_breakpoint_destruction_prod
+        );
+        assert_eq!(
+            t.gutter.breakpoint,
+            t.status.error_breakpoint_destruction_prod
+        );
+        assert_eq!(
+            t.gutter.git_deleted,
+            t.status.error_breakpoint_destruction_prod
+        );
+        assert_eq!(t.gutter.run_icon, t.status.ready_running_connected_add);
+        assert_eq!(t.gutter.git_added, t.status.ready_running_connected_add);
+        assert_eq!(t.gutter.debug_icon, t.status.working_modified_active_tool);
+        assert_eq!(t.gutter.git_modified, t.status.working_modified_active_tool);
+    }
+}
+
+#[test]
+fn themes_without_new_optional_semantic_tables_remain_loadable() {
+    let legacy = BuiltinTheme::KovaIslandsDark
+        .toml_source()
+        .split("\n[status]")
+        .next()
+        .expect("theme source contains the status table");
+    let parsed = AetherTheme::from_toml_str(legacy).expect("legacy theme stays compatible");
+    assert_eq!(parsed.tokens.status, StatusTokens::default());
+    assert_eq!(parsed.tokens.worktree, WorktreeTokens::default());
 }
 
 #[test]

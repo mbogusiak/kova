@@ -15,8 +15,8 @@ pub use plugin::{PluginVariant, PluginVariantTokens, PluginVariants};
 pub use registry::{ThemeRegistry, ThemeRegistryError};
 pub use syntax::{SyntaxLanguage, SyntaxStyle, SyntaxTokenKind, SyntaxTokens, resolve_capture};
 pub use tokens::{
-    BorderTokens, EditorTokens, GutterTokens, SemanticTokens, SurfaceTokens, TerminalPalette,
-    UiTextTokens,
+    BorderTokens, EditorTokens, GutterTokens, SemanticTokens, StatusTokens, SurfaceTokens,
+    TerminalPalette, UiTextTokens, WORKTREE_ID_LINE_WIDTH_PX, WorktreeTokens,
 };
 pub use toml_theme::{AetherTheme, BuiltinTheme, ThemeLoadError, ThemeMetadata, ThemePolarity};
 

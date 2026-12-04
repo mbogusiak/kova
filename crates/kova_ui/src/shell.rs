@@ -8404,6 +8404,8 @@ impl Render for WorkspaceShell {
             .size_full()
             .flex()
             .flex_col()
+            .font_family("Inter")
+            .text_size(px(12.0))
             .bg(hsla_from_rgba(cx.global::<KovaTheme>().surfaces().canvas))
             .text_color(p.text_primary)
             .key_context(WORKSPACE_KEY_CONTEXT)
