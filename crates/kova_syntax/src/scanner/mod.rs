@@ -5,6 +5,7 @@
 //! highlight spans, fold regions, hierarchical structure nodes, `Alt+Up` enclosing ranges, and
 //! bounded syntax diagnostics.
 
+pub(crate) mod dart;
 pub(crate) mod groovy;
 pub(crate) mod sql;
 pub(crate) mod xml;
@@ -469,6 +470,7 @@ pub(crate) fn parse_snapshot(
         SyntaxLanguage::Xml => xml::scan(&source, budget)?,
         SyntaxLanguage::Groovy => groovy::scan(&source, budget)?,
         SyntaxLanguage::Sql => sql::scan(&source, budget)?,
+        SyntaxLanguage::Dart => dart::scan(&source, budget)?,
         SyntaxLanguage::Java
         | SyntaxLanguage::Kotlin
         | SyntaxLanguage::Http

@@ -939,3 +939,31 @@ fn rayon_async_cancellation_and_viewport_budget_10k_lines() {
         ));
     }
 }
+
+#[test]
+fn dart_scanner_highlights_tokens_and_folds_blocks_and_comments() {
+    let (engine, highlighter) = setup();
+    let source = "class Counter {\n  int count = 42;\n  void inc() {\n    count++;\n  }\n}\n/* docs\n * text\n */\n";
+    let (snapshot, tree) = parse(&engine, SyntaxLanguage::Dart, source);
+    let spans = highlighter
+        .highlight_lines(&tree, &snapshot, 0..snapshot.len_lines())
+        .expect("Dart highlighting");
+    for (needle, kind) in [
+        ("class", SyntaxTokenKind::Keyword),
+        ("int", SyntaxTokenKind::TypeBuiltin),
+        ("42", SyntaxTokenKind::Number),
+        ("/* docs", SyntaxTokenKind::Comment),
+    ] {
+        let at = source.find(needle).expect("test token exists");
+        assert!(
+            spans.iter().any(|span| span.range.start <= at
+                && span.range.end >= at + needle.len()
+                && span.kind == kind),
+            "missing {kind:?} for {needle:?}: {spans:?}"
+        );
+    }
+    let folds = extract_folds(&tree, &snapshot);
+    assert!(folds.iter().any(|fold| fold.kind == FoldKind::Block));
+    assert!(folds.iter().any(|fold| fold.kind == FoldKind::Comment));
+    assert_fold_invariants(&folds, &snapshot);
+}

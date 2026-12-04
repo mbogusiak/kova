@@ -540,6 +540,7 @@ class InvoiceSpec extends Specification {
         void junitInsideSpock() {}
     }
 }
+
 "#;
     let (_snap, eps) = parse_and_detect(SyntaxLanguage::Groovy, source);
     let classes: Vec<&EntryPoint> = eps
@@ -580,4 +581,30 @@ class InvoiceSpec extends Specification {
         methods[2].qualified_target(),
         "com.example.billing.InvoiceSpec$NestedSpec#junitInsideSpock"
     );
+}
+
+#[test]
+fn dart_entry_points_detect_test_and_flutter_widget_test_without_comment_or_string_noise() {
+    let source = r#"import 'package:flutter_test/flutter_test.dart';
+
+// test('commented out', () {});
+const example = "test('inside string', () {})";
+
+void main() {
+  test('loads data', () async {});
+  testWidgets(
+    'renders counter',
+    (tester) async {},
+  );
+}
+"#;
+    let (_snapshot, entries) = parse_and_detect(SyntaxLanguage::Dart, source);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].kind, EntryPointKind::DartTest);
+    assert_eq!(entries[0].icon_role, GutterIconRole::Run);
+    assert_eq!(entries[0].line, 6);
+    assert_eq!(entries[0].method_name.as_deref(), Some("loads data"));
+    assert_eq!(entries[0].qualified_target(), "loads data");
+    assert_eq!(entries[1].line, 7);
+    assert_eq!(entries[1].method_name.as_deref(), Some("renders counter"));
 }

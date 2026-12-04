@@ -1,6 +1,6 @@
 //! Default project run (`▶`, `KOVA-083`): detects *how* to start the project in `project_root`
-//! (Spring Boot, Quarkus, Gradle `application`, a plain `main` class, or `cargo run`) and
-//! describes the process(es) as a [`RunPlan`].
+//! (Flutter, Dart, Spring Boot, Quarkus, Gradle `application`, a plain `main` class, or
+//! `cargo run`) and describes the process(es) as a [`RunPlan`].
 //!
 //! Detection is purely textual and spawn-free (build files and sources are scanned with
 //! `contains`-style markers, comment lines are skipped), so it is unit-testable on a tempdir.
@@ -28,6 +28,10 @@ pub enum RunKind {
     Cargo,
     /// Node package `dev` or `start` script.
     Node,
+    /// `flutter run`.
+    Flutter,
+    /// `dart run`.
+    Dart,
 }
 
 impl RunKind {
@@ -41,6 +45,8 @@ impl RunKind {
             Self::MainClass => "Main Class",
             Self::Cargo => "Cargo",
             Self::Node => "Node.js",
+            Self::Flutter => "Flutter",
+            Self::Dart => "Dart",
         }
     }
 }
@@ -106,7 +112,7 @@ impl RunPlan {
 /// Why no [`RunPlan`] could be detected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunPlanError {
-    /// No Gradle, Maven or Cargo build in the project root.
+    /// No supported build manifest in the project root.
     NoBuildSystem,
     /// Several `main` classes and no `kova.toml` choice.
     AmbiguousMain(Vec<String>),
@@ -118,7 +124,7 @@ impl fmt::Display for RunPlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoBuildSystem => f.write_str(
-                "No Gradle, Maven, or Cargo build found in the project root: nothing to run.",
+                "No supported build manifest found in the project root: nothing to run.",
             ),
             Self::AmbiguousMain(candidates) => write!(
                 f,
@@ -187,6 +193,13 @@ pub fn detect_run_plan(
         BuildTool::Maven => maven_plan(project_root, main_class_override)?,
         BuildTool::Cargo => cargo_plan(project_root)?,
         BuildTool::Node => node_plan(project_root)?,
+        BuildTool::Flutter => dart_plan(
+            project_root,
+            BuildTool::Flutter,
+            RunKind::Flutter,
+            "flutter",
+        ),
+        BuildTool::Dart => dart_plan(project_root, BuildTool::Dart, RunKind::Dart, "dart"),
     };
     notes.append(&mut plan.notes);
     plan.notes = notes;
@@ -205,6 +218,8 @@ pub fn detect_run_label(project_root: &Path, build_tool_override: Option<BuildTo
         BuildTool::Maven => maven_kind(&maven_build_text(project_root)),
         BuildTool::Cargo => Some(RunKind::Cargo),
         BuildTool::Node => Some(RunKind::Node),
+        BuildTool::Flutter => Some(RunKind::Flutter),
+        BuildTool::Dart => Some(RunKind::Dart),
     };
     kind.map_or_else(|| tool.label().to_owned(), |k| k.label().to_owned())
 }
@@ -745,6 +760,20 @@ fn expand_members(root: &Path, members: &[String]) -> Vec<PathBuf> {
     out
 }
 
+fn dart_plan(root: &Path, tool: BuildTool, kind: RunKind, program: &str) -> RunPlan {
+    plan(
+        tool,
+        kind,
+        vec![RunStep {
+            program: PathBuf::from(program),
+            args: vec!["run".to_owned()],
+            is_build_tool: true,
+        }],
+        root,
+        kind.label(),
+    )
+}
+
 fn cargo_plan(root: &Path) -> Result<RunPlan, RunPlanError> {
     let manifest =
         parse_cargo_manifest(&root.join("Cargo.toml")).ok_or(RunPlanError::NoBuildSystem)?;
@@ -854,6 +883,37 @@ mod tests {
         assert_eq!(args(&plan), ["bootRun", "--console=plain"]);
         assert_eq!(plan.label, "Spring Boot");
         assert!(plan.display().ends_with("gradlew bootRun --console=plain"));
+    }
+
+    #[test]
+    fn pubspec_selects_flutter_or_dart_run_plan() {
+        let flutter = tempfile::tempdir().unwrap();
+        write(
+            flutter.path(),
+            "pubspec.yaml",
+            "name: demo\ndependencies:\n\n  flutter:\n    sdk: flutter\n",
+        );
+        let flutter_plan = detect_run_plan(flutter.path(), None, None).unwrap();
+        assert_eq!(flutter_plan.tool, BuildTool::Flutter);
+        assert_eq!(flutter_plan.kind, RunKind::Flutter);
+        assert_eq!(flutter_plan.steps.len(), 1);
+        assert_eq!(flutter_plan.steps[0].program, PathBuf::from("flutter"));
+        assert_eq!(args(&flutter_plan), ["run"]);
+        assert_eq!(flutter_plan.cwd.as_path(), flutter.path());
+
+        let dart = tempfile::tempdir().unwrap();
+        write(
+            dart.path(),
+            "pubspec.yaml",
+            "name: package\ndependencies:\n  http: ^1.0.0\n",
+        );
+        let dart_plan = detect_run_plan(dart.path(), None, None).unwrap();
+        assert_eq!(dart_plan.tool, BuildTool::Dart);
+        assert_eq!(dart_plan.kind, RunKind::Dart);
+        assert_eq!(dart_plan.steps.len(), 1);
+        assert_eq!(dart_plan.steps[0].program, PathBuf::from("dart"));
+        assert_eq!(args(&dart_plan), ["run"]);
+        assert_eq!(dart_plan.cwd.as_path(), dart.path());
     }
 
     #[test]

@@ -157,7 +157,7 @@ impl EditorSyntax {
     }
 }
 
-/// Request to run a gutter entry point (`main`, `@Test` method/class or `.http` request).
+/// Request to run a gutter entry point (`main`, JVM/Dart test, or `.http` request).
 ///
 /// `@Test` methods and classes start a `JUnit` *Test Runner* run (`KOVA-040`); other entry
 /// points are logged in the *Run* tool window.
@@ -196,6 +196,7 @@ impl RunEntryPointRequested {
             EntryPointKind::KotlinMain => format!("Kotlin main: {}.main()", self.symbol_name),
             EntryPointKind::JvmTestMethod => format!("JUnit test: {}", self.symbol_name),
             EntryPointKind::JvmTestClass => format!("JUnit test class: {}", self.symbol_name),
+            EntryPointKind::DartTest => format!("Dart test: {}", self.symbol_name),
             EntryPointKind::HttpRequest => format!("HTTP request: {}", self.label),
             EntryPointKind::SqlStatement => format!("SQL statement: {}", self.label),
         };
@@ -301,6 +302,23 @@ public class OrderService {
             assert_eq!(request.kind, EntryPointKind::HttpRequest);
             assert!(request.log_line().contains("HTTP request:"));
         }
+    }
+
+    #[test]
+    fn dart_widget_test_gutter_request_routes_to_test_runner_target() {
+        let syntax = build(
+            SyntaxLanguage::Dart,
+            "void main() {\n  testWidgets('renders counter', (tester) async {});\n}\n",
+        );
+        let entry = syntax.entry_point_at(1).expect("Dart test gutter entry");
+        assert_eq!(entry.kind, EntryPointKind::DartTest);
+        let request = RunEntryPointRequested::from_entry_point(
+            entry,
+            Some(PathBuf::from("test/widget_test.dart")),
+        );
+        assert_eq!(request.symbol_name, "renders counter");
+        assert_eq!(request.kind, EntryPointKind::DartTest);
+        assert!(request.log_line().contains("Dart test: renders counter"));
     }
 
     #[test]

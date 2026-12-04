@@ -238,11 +238,11 @@ impl LanguageRegistry {
         Self::default()
     }
 
-    /// Creates a [`LanguageRegistry`] pre-populated with all 9 built-in languages
-    /// (`Java`, `Kotlin`, `Http`, `Toml`, `Json`, `Yaml`, `Xml`, `Groovy`, `Sql`), including compiled
+    /// Creates a [`LanguageRegistry`] pre-populated with all 10 built-in languages
+    /// (`Java`, `Kotlin`, `Http`, `Toml`, `Json`, `Yaml`, `Xml`, `Groovy`, `Sql`, `Dart`), including compiled
     /// `highlights.scm` and `folds.scm` queries for Tree-sitter grammars, entry-point queries
     /// (`entry_points.scm`) for `Java`, `Kotlin`, and `Http`, and built-in scanners for
-    /// `Yaml`, `Xml`, `Groovy`, and `Sql`.
+    /// `Yaml`, `Xml`, `Groovy`, `Sql`, and `Dart`.
     ///
     /// Prefer [`Self::builtin`] on hot paths to reuse the process-wide cached registry.
     ///
@@ -305,10 +305,11 @@ impl LanguageRegistry {
         registry.register_scanner(SyntaxLanguage::Xml);
         registry.register_scanner(SyntaxLanguage::Groovy);
         registry.register_scanner(SyntaxLanguage::Sql);
+        registry.register_scanner(SyntaxLanguage::Dart);
         Ok(registry)
     }
 
-    /// Returns a process-wide cached [`LanguageRegistry`] containing all 9 built-in languages
+    /// Returns a process-wide cached [`LanguageRegistry`] containing all 10 built-in languages
     /// and compiled highlight, fold, and entry-point queries, compiling them at most once per
     /// process.
     ///
@@ -502,7 +503,7 @@ fn validate_language_abi(
 ///
 /// Recognizes `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.java`, `.kt`, `.kts` (including `.gradle.kts`), `.http`, `.toml` (including
 /// `Cargo.toml`, `settings.toml`, `kova.toml`), `.json`, `.yaml`/`.yml`, `.xml`/`.pom`/`.xsd`,
-/// `.groovy`/`.gradle`, and `.sql`/`.ddl`/`.psql`/`.hql`.
+/// `.groovy`/`.gradle`, `.sql`/`.ddl`/`.psql`/`.hql`, and `.dart`.
 #[must_use]
 pub fn detect_language(path: &Path) -> Option<SyntaxLanguage> {
     if path.file_name().is_some_and(|name| name == "package.json") {
@@ -541,6 +542,8 @@ pub fn detect_language(path: &Path) -> Option<SyntaxLanguage> {
         || ext.eq_ignore_ascii_case("hql")
     {
         Some(SyntaxLanguage::Sql)
+    } else if ext.eq_ignore_ascii_case("dart") {
+        Some(SyntaxLanguage::Dart)
     } else {
         None
     }
@@ -654,6 +657,18 @@ mod tests {
     }
 
     #[test]
+    fn detect_language_handles_dart_extensions_and_case() {
+        assert_eq!(
+            detect_language(Path::new("lib/main.dart")),
+            Some(SyntaxLanguage::Dart)
+        );
+        assert_eq!(
+            detect_language(Path::new("Widget.DART")),
+            Some(SyntaxLanguage::Dart)
+        );
+    }
+
+    #[test]
     fn registry_registers_and_queries_json_grammar() {
         let mut registry = LanguageRegistry::new();
         assert!(registry.is_empty());
@@ -693,7 +708,7 @@ mod tests {
     #[test]
     fn builtin_registry_returns_all_languages() {
         let registry = LanguageRegistry::builtin().unwrap();
-        assert_eq!(registry.len(), 11);
+        assert_eq!(registry.len(), 12);
         for lang in [
             SyntaxLanguage::Java,
             SyntaxLanguage::Kotlin,
@@ -718,6 +733,7 @@ mod tests {
             SyntaxLanguage::Xml,
             SyntaxLanguage::Groovy,
             SyntaxLanguage::Sql,
+            SyntaxLanguage::Dart,
         ] {
             let entry = registry.get(lang).unwrap();
             assert!(!entry.is_tree_sitter());

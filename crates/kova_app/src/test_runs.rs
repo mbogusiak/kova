@@ -88,6 +88,10 @@ pub fn run_sinks(runtime: Handle, events: mpsc::UnboundedSender<AppEvent>) -> Ru
     run_sinks_with_grace(runtime, events, kova_lsp_dap::bsp::STOP_GRACE)
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the sender is cloned into separate asynchronous run sinks"
+)]
 fn run_sinks_with_grace(
     runtime: Handle,
     events: mpsc::UnboundedSender<AppEvent>,
@@ -137,6 +141,8 @@ fn run_sinks_with_grace(
     };
 
     let build_sink: BuildRunSink = {
+        let runtime = runtime.clone();
+        let events = events.clone();
         let active_build = Arc::clone(&active_build);
         Arc::new(move |request: BuildRunRequest| {
             let task = runtime.spawn(execute_build(request, events.clone()));
@@ -151,6 +157,20 @@ fn run_sinks_with_grace(
     };
 
     let cancel_sink: CancelRunSink = Arc::new(move |kind: CancelRunKind| {
+        if kind == CancelRunKind::HotReload {
+            let control = active_run
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .map(|run| run.control.clone());
+            if let Some(control) = control {
+                let runtime = runtime.clone();
+                drop(runtime.spawn(async move {
+                    let _ = control.hot_reload().await;
+                }));
+            }
+            return;
+        }
         if matches!(kind, CancelRunKind::Run | CancelRunKind::All) {
             let guard = active_run.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(run) = guard.as_ref() {

@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use kova_toolchain::resolve_executable;
 use kova_tools::junit::{BuildTool, OutputStream, RunEvent, RunPlan, RunStep};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::mpsc;
 
 use crate::bsp::runner::prepare_command_env;
@@ -35,6 +35,7 @@ struct ControlState {
 #[derive(Debug, Clone)]
 pub struct RunControl {
     state: Arc<Mutex<ControlState>>,
+    stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
     grace: Duration,
 }
 
@@ -50,6 +51,7 @@ impl RunControl {
     pub fn new(grace: Duration) -> Self {
         Self {
             state: Arc::new(Mutex::new(ControlState::default())),
+            stdin: Arc::new(tokio::sync::Mutex::new(None)),
             grace,
         }
     }
@@ -62,6 +64,21 @@ impl RunControl {
     #[must_use]
     pub fn is_stopped(&self) -> bool {
         self.lock().stopped
+    }
+
+    /// Sends Flutter's `r` hot-reload command to the active interactive run process.
+    ///
+    /// Returns `false` when the current run has no piped stdin or the process has exited.
+    pub async fn hot_reload(&self) -> bool {
+        let mut stdin = self.stdin.lock().await;
+        let Some(stdin) = stdin.as_mut() else {
+            return false;
+        };
+        stdin.write_all(b"r\n").await.is_ok() && stdin.flush().await.is_ok()
+    }
+
+    async fn set_stdin(&self, stdin: Option<ChildStdin>) {
+        *self.stdin.lock().await = stdin;
     }
 
     /// Stops the run: `SIGTERM` to the process group of the running step, then `SIGKILL` after
@@ -181,6 +198,10 @@ fn missing_tool_message(tool: BuildTool, step: &RunStep, resolved: &Path) -> Opt
             BuildTool::Node => format!(
                 "`{name}` not found on PATH: install Node.js and the selected package manager."
             ),
+            BuildTool::Flutter => {
+                format!("`{name}` not found on PATH: install the Flutter SDK.")
+            }
+            BuildTool::Dart => format!("`{name}` not found on PATH: install the Dart SDK."),
         }
     } else {
         format!("`{name}` not found on PATH: configure a JDK (kova.toml `jdk` or JAVA_HOME).")
@@ -265,7 +286,7 @@ pub async fn run_project(
         ensure_executable(&step.program, &plan.cwd);
         let prepared = prepare_command_env(&plan.cwd, &env, &step.program, &step.args);
         if index == 0
-            && !matches!(plan.tool, BuildTool::Cargo | BuildTool::Node)
+            && matches!(plan.tool, BuildTool::Gradle | BuildTool::Maven)
             && let Err(message) = announce_jdk(&prepared.env_vars, &sink)
         {
             return finish(&sink, None, Some(message));
@@ -284,7 +305,11 @@ pub async fn run_project(
             .args(&prepared.args)
             .envs(&prepared.env_vars)
             .current_dir(&plan.cwd)
-            .stdin(Stdio::null())
+            .stdin(if plan.kind == kova_tools::junit::RunKind::Flutter {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -303,6 +328,9 @@ pub async fn run_project(
                 );
             }
         };
+        if plan.kind == kova_tools::junit::RunKind::Flutter {
+            control.set_stdin(child.stdin.take()).await;
+        }
         let mut guard = child.id().map(|pgid| {
             control.set_pgid(Some(pgid));
             GroupGuard {
@@ -327,6 +355,7 @@ pub async fn run_project(
             .take()
             .map(|s| tokio::spawn(pump(s, OutputStream::Stderr, sink.clone())));
         let status = child.wait().await;
+        control.set_stdin(None).await;
         control.set_pgid(None);
         if let Some(g) = guard.as_mut() {
             g.armed = false;
@@ -397,6 +426,58 @@ mod tests {
             out.push(ev);
         }
         out
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flutter_run_control_sends_hot_reload_to_child_stdin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        script(
+            &bin.join("flutter"),
+            "IFS= read -r input\nprintf 'hot-reload=%s\\n' \"$input\"\n",
+        );
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PATH".to_owned(),
+            format!("{}:/bin:/usr/bin", bin.display()),
+        );
+        let plan = RunPlan {
+            tool: BuildTool::Flutter,
+            kind: RunKind::Flutter,
+            steps: vec![RunStep {
+                program: PathBuf::from("flutter"),
+                args: vec!["run".to_owned()],
+                is_build_tool: true,
+            }],
+            cwd: tmp.path().to_path_buf(),
+            env: BTreeMap::new(),
+            label: "Flutter".to_owned(),
+            notes: Vec::new(),
+        };
+        let control = RunControl::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run_project(plan, env, control.clone(), tx));
+        let mut reloaded = false;
+        for _ in 0..100 {
+            if control.hot_reload().await {
+                reloaded = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(reloaded, "Flutter process should accept hot reload input");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("Flutter run exits")
+                .unwrap(),
+            Some(0)
+        );
+        assert!(collect(&mut rx).iter().any(|event| matches!(
+            event,
+            RunEvent::Line { text, .. } if text == "hot-reload=r"
+        )));
     }
 
     fn lines(events: &[RunEvent]) -> Vec<String> {

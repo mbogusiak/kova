@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use kova_toolchain::{
-    ToolchainEnvOptions, build_augmented_path, resolve_executable, resolve_toolchain_env,
+    DartSdkKind, ToolchainEnvOptions, build_augmented_path, discover_dart_sdk, resolve_executable,
+    resolve_toolchain_env,
 };
 use kova_tools::junit::{
     BuildCommand, BuildTool, CargoTestOutputParser, CompilerOutputParser, DiagnosticLevel,
@@ -108,14 +109,11 @@ pub fn plan_build_backend(request: &BuildRequest) -> Option<BuildBackend> {
     let tool = request
         .build_tool
         .or_else(|| BuildTool::detect(&request.project_root));
-    // Node package builds are explicit `package.json` scripts. Do not select an unrelated JVM
-    // BSP merely because the same project directory happens to contain a BSP connection file.
-    if tool == Some(BuildTool::Node) {
-        return build_compile_command(BuildTool::Node, &request.project_root, &request.env)
-            .map(BuildBackend::Cli);
-    }
-    if tool != Some(BuildTool::Cargo)
-        && let Some(details) = BspConnectionDetails::discover_jvm(&request.project_root)
+    // CLI-only build tools must not select an unrelated JVM BSP from the same directory.
+    if !matches!(
+        tool,
+        Some(BuildTool::Cargo | BuildTool::Node | BuildTool::Flutter | BuildTool::Dart)
+    ) && let Some(details) = BspConnectionDetails::discover_jvm(&request.project_root)
     {
         return Some(BuildBackend::Bsp(details));
     }
@@ -134,6 +132,7 @@ pub fn resolve_submodule_for_file(project_root: &Path, file: Option<&Path>) -> O
     let build_files = match BuildTool::detect(project_root) {
         Some(BuildTool::Gradle) => ["build.gradle", "build.gradle.kts"].as_slice(),
         Some(BuildTool::Maven) => ["pom.xml"].as_slice(),
+        Some(BuildTool::Flutter | BuildTool::Dart) => return None,
         _ => ["build.gradle", "build.gradle.kts", "pom.xml"].as_slice(),
     };
     let mut cur = Some(target);
@@ -175,7 +174,7 @@ pub fn apply_submodule_scope(command: &mut TestCommand, project_root: &Path, sub
             command.args.insert(1, module_arg);
             command.args.insert(1, "-pl".to_owned());
         }
-        BuildTool::Cargo | BuildTool::Node => {}
+        BuildTool::Cargo | BuildTool::Node | BuildTool::Flutter | BuildTool::Dart => {}
     }
     for dir in report_dirs(submodule) {
         if !command.report_dirs.contains(&dir) {
@@ -207,11 +206,21 @@ pub fn plan_test_backend(request: &TestRunRequest) -> Option<TestBackend> {
         &request.vm_options,
         &request.env,
     );
-    command.report_dirs = if matches!(tool, BuildTool::Cargo | BuildTool::Node) {
+    command.report_dirs = if matches!(
+        tool,
+        BuildTool::Cargo | BuildTool::Node | BuildTool::Flutter | BuildTool::Dart
+    ) {
         Vec::new()
     } else {
         module_report_dirs(&request.project_root)
     };
+    if matches!(tool, BuildTool::Flutter | BuildTool::Dart)
+        && let Some(file) = request.file.as_deref()
+        && let Ok(relative) = file.strip_prefix(&request.project_root)
+        && !relative.as_os_str().is_empty()
+    {
+        command.args.push(relative.to_string_lossy().into_owned());
+    }
     if let Some(submodule) =
         resolve_submodule_for_file(&request.project_root, request.file.as_deref())
     {
@@ -534,7 +543,21 @@ pub(crate) fn prepare_command_env(
     let effective_path = env_vars
         .get("PATH")
         .map_or_else(OsString::new, OsString::from);
-    let mut resolved_program = resolve_executable(program, &effective_path);
+    let selected_dart_sdk = matches!(
+        program.file_name().and_then(|name| name.to_str()),
+        Some("dart" | "flutter")
+    )
+    .then(|| discover_dart_sdk(working_dir, &effective_path))
+    .flatten();
+    let resolved_program = match (
+        program.file_name().and_then(|name| name.to_str()),
+        selected_dart_sdk,
+    ) {
+        (Some("flutter"), Some(sdk)) if sdk.kind == DartSdkKind::Flutter => sdk.executable,
+        (Some("dart"), Some(sdk)) if sdk.kind == DartSdkKind::Dart => sdk.executable,
+        _ => resolve_executable(program, &effective_path),
+    };
+    let mut resolved_program = resolved_program;
     let mut resolved_args = args.to_vec();
     let mut wrapper_via_sh = false;
 
@@ -576,7 +599,7 @@ async fn run_cli_streaming(
     started: SystemTime,
 ) -> Result<bool, LspDapError> {
     let prepared = prepare_command_env(working_dir, extra_env, program, args);
-    if tool != BuildTool::Cargo
+    if matches!(tool, BuildTool::Gradle | BuildTool::Maven)
         && let Some(java_home) = prepared.env_vars.get("JAVA_HOME")
     {
         console(sink, format!("Using JAVA_HOME={java_home}"));
@@ -827,6 +850,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resolves_flutter_command_from_the_project_pubspec_sdk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            project.join("pubspec.yaml"),
+            "name: app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        let flutter = bin.join("flutter");
+        std::fs::write(&flutter, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&flutter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_owned(), bin.display().to_string());
+
+        let prepared =
+            prepare_command_env(&project, &env, Path::new("flutter"), &["test".to_owned()]);
+
+        assert_eq!(prepared.program, flutter);
+    }
+
+    #[test]
     fn plans_bsp_before_cli_and_skips_bsp_when_cargo_forced() {
         let tmp = tempfile::tempdir().unwrap();
         let mut request = TestRunRequest {
@@ -917,6 +968,119 @@ mod tests {
         assert_eq!(command.tool, BuildTool::Node);
         assert_eq!(command.program, PathBuf::from("pnpm"));
         assert_eq!(command.args, ["test"]);
+    }
+
+    #[test]
+    fn plans_flutter_and_dart_test_commands_with_gutter_file_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let test_file = tmp.path().join("test/widget_test.dart");
+        std::fs::create_dir_all(test_file.parent().unwrap()).unwrap();
+        std::fs::write(&test_file, "void main() {}\n").unwrap();
+        let mut request = TestRunRequest {
+            project_root: tmp.path().to_path_buf(),
+            targets: vec!["renders counter".to_owned()],
+            file: Some(test_file.clone()),
+            ..TestRunRequest::default()
+        };
+
+        std::fs::write(
+            tmp.path().join("pubspec.yaml"),
+            "name: widget_app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        let Some(TestBackend::Cli(flutter)) = plan_test_backend(&request) else {
+            panic!("expected Flutter CLI test backend");
+        };
+        assert_eq!(flutter.tool, BuildTool::Flutter);
+        assert_eq!(flutter.program, PathBuf::from("flutter"));
+        assert_eq!(
+            flutter.args,
+            vec![
+                "test",
+                "--reporter",
+                "expanded",
+                "--plain-name",
+                "renders counter",
+                "test/widget_test.dart"
+            ]
+        );
+        assert_eq!(flutter.report_dirs, Vec::<PathBuf>::new());
+
+        std::fs::write(
+            tmp.path().join("pubspec.yaml"),
+            "name: dart_package\ndependencies:\n  test: ^1.0.0\n",
+        )
+        .unwrap();
+        request.targets = vec!["parses input".to_owned()];
+        let Some(TestBackend::Cli(dart)) = plan_test_backend(&request) else {
+            panic!("expected Dart CLI test backend");
+        };
+        assert_eq!(dart.tool, BuildTool::Dart);
+        assert_eq!(dart.program, PathBuf::from("dart"));
+        assert_eq!(
+            dart.args,
+            vec![
+                "test",
+                "--reporter",
+                "expanded",
+                "--name",
+                "parses input",
+                "test/widget_test.dart"
+            ]
+        );
+        assert_eq!(dart.report_dirs, Vec::<PathBuf>::new());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn flutter_test_streams_output_and_completion_to_test_events() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let flutter = bin.join("flutter");
+        std::fs::write(
+            &flutter,
+            "#!/bin/sh\nprintf '%s\\n' '00:00 +1: All tests passed!'\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&flutter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            tmp.path().join("pubspec.yaml"),
+            "name: widget_app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_owned(), bin.display().to_string());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        assert!(
+            run_tests(
+                TestRunRequest {
+                    project_root: tmp.path().to_path_buf(),
+                    prefer_cli: true,
+                    env,
+                    ..TestRunRequest::default()
+                },
+                tx,
+            )
+            .await
+            .unwrap()
+        );
+
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(events.iter().any(|event| matches!(
+            event,
+            BspEvent::Test(TestEvent::Output { text, .. })
+                if text.contains("All tests passed")
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            BspEvent::Test(TestEvent::RunFinished { success: true, .. })
+        )));
     }
 
     #[test]

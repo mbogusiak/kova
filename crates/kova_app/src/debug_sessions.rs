@@ -139,8 +139,8 @@ fn plan_jvm_test_debug_command(
                 cmd.args.push("-Dmaven.surefire.debug".to_owned());
             }
         }
-        // Cargo and Node do not use the JVM test-debug launch mode handled here.
-        BuildTool::Cargo | BuildTool::Node => {}
+        // Only JVM build tools use the test-debug launch mode handled here.
+        BuildTool::Cargo | BuildTool::Node | BuildTool::Flutter | BuildTool::Dart => {}
     }
     Ok(cmd)
 }

@@ -173,7 +173,8 @@ pub fn extract_structure(tree: &SyntaxTree, snapshot: &BufferSnapshot) -> Struct
         | SyntaxLanguage::Groovy
         | SyntaxLanguage::JavaScript
         | SyntaxLanguage::TypeScript
-        | SyntaxLanguage::Sql => Vec::new(),
+        | SyntaxLanguage::Sql
+        | SyntaxLanguage::Dart => Vec::new(),
     };
 
     StructureOutline {

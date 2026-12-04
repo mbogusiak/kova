@@ -53,6 +53,8 @@ pub fn parse_code_language(language: Option<&str>) -> Option<SyntaxLanguage> {
         || raw.eq_ignore_ascii_case("kts")
     {
         Some(SyntaxLanguage::Kotlin)
+    } else if raw.eq_ignore_ascii_case("dart") {
+        Some(SyntaxLanguage::Dart)
     } else if raw.eq_ignore_ascii_case("http") || raw.eq_ignore_ascii_case("rest") {
         Some(SyntaxLanguage::Http)
     } else if raw.eq_ignore_ascii_case("toml") {
@@ -344,6 +346,10 @@ mod tests {
         assert_eq!(
             parse_code_language(Some("kt")),
             Some(SyntaxLanguage::Kotlin)
+        );
+        assert_eq!(
+            parse_code_language(Some("DART")),
+            Some(SyntaxLanguage::Dart)
         );
         assert_eq!(
             parse_code_language(Some("http")),
