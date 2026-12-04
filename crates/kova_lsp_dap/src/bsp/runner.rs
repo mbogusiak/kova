@@ -105,19 +105,22 @@ impl TestBackend {
 /// detected or configured build tool).
 #[must_use]
 pub fn plan_build_backend(request: &BuildRequest) -> Option<BuildBackend> {
-    if request.build_tool != Some(BuildTool::Cargo)
+    let tool = request
+        .build_tool
+        .or_else(|| BuildTool::detect(&request.project_root));
+    // Node package builds are explicit `package.json` scripts. Do not select an unrelated JVM
+    // BSP merely because the same project directory happens to contain a BSP connection file.
+    if tool == Some(BuildTool::Node) {
+        return build_compile_command(BuildTool::Node, &request.project_root, &request.env)
+            .map(BuildBackend::Cli);
+    }
+    if tool != Some(BuildTool::Cargo)
         && let Some(details) = BspConnectionDetails::discover_jvm(&request.project_root)
     {
         return Some(BuildBackend::Bsp(details));
     }
-    let tool = request
-        .build_tool
-        .or_else(|| BuildTool::detect(&request.project_root))?;
-    Some(BuildBackend::Cli(build_compile_command(
-        tool,
-        &request.project_root,
-        &request.env,
-    )))
+    let tool = tool?;
+    build_compile_command(tool, &request.project_root, &request.env).map(BuildBackend::Cli)
 }
 
 /// Finds the nearest enclosing Gradle/Maven submodule relative to `project_root` for `file`
@@ -253,7 +256,7 @@ pub async fn run_build(
     let Some(backend) = plan_build_backend(&request) else {
         let err = LspDapError::InvalidArgument {
             reason: format!(
-                "no BSP connection (.bsp/*.json) or Gradle/Maven/Cargo build found in {}",
+                "no BSP connection (.bsp/*.json), Gradle/Maven/Cargo build, or Node build script found in {}",
                 request.project_root.display()
             ),
         };
@@ -942,6 +945,53 @@ mod tests {
         };
         assert_eq!(cmd.tool, BuildTool::Gradle);
         assert_eq!(cmd.args, vec!["classes", "testClasses", "--console=plain"]);
+    }
+
+    #[test]
+    fn node_build_script_takes_priority_over_unrelated_jvm_bsp() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"scripts":{"build":"vite build"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.path().join(".bsp")).unwrap();
+        std::fs::write(
+            tmp.path().join(".bsp/gradle.json"),
+            r#"{"name":"gradle-bsp","argv":["gradle-bsp"],"languages":["java"]}"#,
+        )
+        .unwrap();
+
+        let request = BuildRequest {
+            project_root: tmp.path().to_path_buf(),
+            ..BuildRequest::default()
+        };
+        let Some(BuildBackend::Cli(command)) = plan_build_backend(&request) else {
+            panic!("expected Node build command before the unrelated JVM BSP");
+        };
+        assert_eq!(command.tool, BuildTool::Node);
+        assert_eq!(command.program, PathBuf::from("npm"));
+        assert_eq!(command.args, ["run", "build"]);
+    }
+
+    #[test]
+    fn bsp_build_backend_still_works_without_a_detected_cli_build_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".bsp")).unwrap();
+        std::fs::write(
+            tmp.path().join(".bsp/gradle.json"),
+            r#"{"name":"gradle-bsp","argv":["gradle-bsp"],"languages":["java"]}"#,
+        )
+        .unwrap();
+        let request = BuildRequest {
+            project_root: tmp.path().to_path_buf(),
+            ..BuildRequest::default()
+        };
+
+        assert!(matches!(
+            plan_build_backend(&request),
+            Some(BuildBackend::Bsp(_))
+        ));
     }
 
     #[cfg(unix)]

@@ -135,7 +135,7 @@ pub fn build_compile_command(
     tool: BuildTool,
     project_root: &Path,
     env: &BTreeMap<String, String>,
-) -> BuildCommand {
+) -> Option<BuildCommand> {
     let (program, args) = match tool {
         BuildTool::Gradle => (
             resolve_tool_wrapper(project_root, "gradlew", "gradlew.bat", "gradle"),
@@ -157,18 +157,27 @@ pub fn build_compile_command(
                 "--message-format=json".to_owned(),
             ],
         ),
-        BuildTool::Node => (
-            node_package_manager(project_root),
-            vec!["install".to_owned()],
-        ),
+        BuildTool::Node => {
+            let package = std::fs::read_to_string(project_root.join("package.json")).ok()?;
+            let manifest: serde_json::Value = serde_json::from_str(&package).ok()?;
+            manifest
+                .get("scripts")
+                .and_then(|scripts| scripts.get("build"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|script| !script.trim().is_empty())?;
+            (
+                node_package_manager(project_root),
+                vec!["run".to_owned(), "build".to_owned()],
+            )
+        }
     };
-    BuildCommand {
+    Some(BuildCommand {
         tool,
         program,
         args,
         working_dir: project_root.to_path_buf(),
         env: env.clone(),
-    }
+    })
 }
 
 /// Formats a `JUnit` or `Spock` test target (`Class`, `Class#method`, `Outer$Inner#method`, or
@@ -341,6 +350,46 @@ mod tests {
     }
 
     #[test]
+    fn node_build_command_runs_build_script_with_selected_package_manager() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"scripts":{"build":"vite build"}}"#,
+        )
+        .unwrap();
+        let cases = [
+            ("package-lock.json", "npm"),
+            ("pnpm-lock.yaml", "pnpm"),
+            ("yarn.lock", "yarn"),
+            ("bun.lock", "bun"),
+        ];
+        for (lockfile, expected_program) in cases {
+            for (other_lockfile, _) in cases {
+                let path = tmp.path().join(other_lockfile);
+                if path.exists() {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+            std::fs::write(tmp.path().join(lockfile), "").unwrap();
+            let command = build_compile_command(BuildTool::Node, tmp.path(), &BTreeMap::new())
+                .expect("Node build script should produce a command");
+            assert_eq!(command.program, PathBuf::from(expected_program));
+            assert_eq!(command.args, ["run", "build"]);
+        }
+    }
+
+    #[test]
+    fn node_build_command_without_build_script_does_not_install_dependencies() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+        assert!(build_compile_command(BuildTool::Node, tmp.path(), &BTreeMap::new()).is_none());
+    }
+
+    #[test]
     fn gradle_single_method_uses_tests_filter_and_wrapper() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("gradlew"), "#!/bin/sh").unwrap();
@@ -401,18 +450,21 @@ mod tests {
     fn build_compile_and_cargo_test_commands_match_expected_flags() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("gradlew"), "").unwrap();
-        let gradle = build_compile_command(BuildTool::Gradle, tmp.path(), &BTreeMap::new());
+        let gradle = build_compile_command(BuildTool::Gradle, tmp.path(), &BTreeMap::new())
+            .expect("Gradle command");
         assert_eq!(gradle.program, tmp.path().join("gradlew"));
         assert_eq!(
             gradle.args,
             vec!["classes", "testClasses", "--console=plain"]
         );
 
-        let maven = build_compile_command(BuildTool::Maven, tmp.path(), &BTreeMap::new());
+        let maven = build_compile_command(BuildTool::Maven, tmp.path(), &BTreeMap::new())
+            .expect("Maven command");
         assert_eq!(maven.program, PathBuf::from("mvn"));
         assert_eq!(maven.args, vec!["test-compile", "-B"]);
 
-        let cargo_build = build_compile_command(BuildTool::Cargo, tmp.path(), &BTreeMap::new());
+        let cargo_build = build_compile_command(BuildTool::Cargo, tmp.path(), &BTreeMap::new())
+            .expect("Cargo command");
         assert_eq!(cargo_build.program, PathBuf::from("cargo"));
         assert_eq!(
             cargo_build.args,

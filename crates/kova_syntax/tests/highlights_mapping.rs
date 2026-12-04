@@ -136,6 +136,41 @@ fn all_default_grammars_and_queries_compile() {
 }
 
 #[test]
+fn javascript_and_typescript_keyword_captures_cover_only_keyword_tokens() {
+    let source = "function greet(name) { const result = name; return result; }";
+    let (engine, highlighter) = setup();
+    for language in [SyntaxLanguage::JavaScript, SyntaxLanguage::TypeScript] {
+        let (snapshot, tree) = parse(&engine, language, source);
+        let spans = highlighter
+            .highlight_range(&tree, &snapshot, 0..snapshot.len_bytes())
+            .expect("highlight range succeeds");
+        assert_tokens(
+            &spans,
+            source,
+            &[
+                ("function", SyntaxTokenKind::Keyword),
+                ("const", SyntaxTokenKind::Keyword),
+                ("return", SyntaxTokenKind::Keyword),
+                ("greet", SyntaxTokenKind::Function),
+                ("result", SyntaxTokenKind::Variable),
+            ],
+        );
+        assert!(!has_token(
+            &spans,
+            source,
+            "greet",
+            SyntaxTokenKind::Keyword
+        ));
+        assert!(!has_token(
+            &spans,
+            source,
+            "result",
+            SyntaxTokenKind::Keyword
+        ));
+    }
+}
+
+#[test]
 fn all_query_captures_resolve_in_kova_theme() {
     let registry = LanguageRegistry::with_defaults().expect("with_defaults succeeds");
     for lang in TREE_SITTER_LANGUAGES {
