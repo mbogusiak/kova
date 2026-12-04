@@ -3,7 +3,7 @@
 //! The model stores physical worktree roots and their persisted workspace sessions without
 //! depending on UI state. Editor-tab presentation and restoration remain owned by the UI layer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -174,6 +174,7 @@ impl ProjectWorkspace {
         root: &Path,
         paths: &KovaPaths,
     ) -> Result<WorktreeId, ProjectError> {
+        validate_project(self, &self.id, paths, &mut BTreeSet::new())?;
         let canonical_root = ensure_canonical_dir(root)?;
         let id = WorktreeId::from_root(&canonical_root, paths)?;
         if self.worktrees.contains_key(&id) {
@@ -207,7 +208,9 @@ impl ProjectWorkspace {
     pub fn worktree_for_path(
         &self,
         path: &Path,
+        paths: &KovaPaths,
     ) -> Result<Option<&WorktreeWorkspace>, ProjectError> {
+        validate_project(self, &self.id, paths, &mut BTreeSet::new())?;
         let canonical_path = std::fs::canonicalize(path).map_err(|error| ProjectError::Io {
             path: path.to_path_buf(),
             message: error.to_string(),
@@ -267,6 +270,7 @@ impl WorkspaceContexts {
         root: &Path,
         paths: &KovaPaths,
     ) -> Result<ProjectId, ProjectError> {
+        self.validate(paths)?;
         let project = ProjectWorkspace::open(root, paths)?;
         if let Some(existing) = self.projects.get(&project.id) {
             if existing.root == project.root {
@@ -289,16 +293,25 @@ impl WorkspaceContexts {
             )));
         }
         let id = project.id.clone();
-        self.projects.insert(id.clone(), project);
+        self.register_project(project, paths)?;
         Ok(id)
     }
 
     /// Registers a prepared project context without replacing existing state.
     ///
+    /// Validates the project ID, worktree map keys, session roots and canonical paths before
+    /// insertion; it also rejects roots already owned elsewhere in the registry.
+    ///
     /// # Errors
     ///
-    /// Returns an invalid-context error when its identity or canonical root is already present.
-    pub fn register_project(&mut self, project: ProjectWorkspace) -> Result<(), ProjectError> {
+    /// Returns [`ProjectError::InvalidWorkspaceContext`] when any identity/root relationship is
+    /// inconsistent or duplicated.
+    pub fn register_project(
+        &mut self,
+        project: ProjectWorkspace,
+        paths: &KovaPaths,
+    ) -> Result<(), ProjectError> {
+        self.validate(paths)?;
         if let Some(existing) = self.projects.get(&project.id) {
             return Err(invalid_context(format!(
                 "project root `{}` is already registered as `{}`",
@@ -306,28 +319,13 @@ impl WorkspaceContexts {
                 existing.id
             )));
         }
-        if self.projects.values().any(|existing| {
-            existing.root == project.root
-                || existing
-                    .worktrees
-                    .values()
-                    .any(|worktree| worktree.root == project.root)
-                || project
-                    .worktrees
-                    .values()
-                    .any(|worktree| worktree.root == existing.root)
-                || project.worktrees.values().any(|new_worktree| {
-                    existing
-                        .worktrees
-                        .values()
-                        .any(|old_worktree| old_worktree.root == new_worktree.root)
-                })
-        }) {
-            return Err(invalid_context(format!(
-                "project root `{}` is already registered",
-                project.root.display()
-            )));
-        }
+        let mut roots = self
+            .projects
+            .values()
+            .flat_map(|existing| existing.worktrees.values())
+            .map(|worktree| worktree.root.clone())
+            .collect::<BTreeSet<_>>();
+        validate_project(&project, &project.id, paths, &mut roots)?;
         self.projects.insert(project.id.clone(), project);
         Ok(())
     }
@@ -343,6 +341,7 @@ impl WorkspaceContexts {
         root: &Path,
         paths: &KovaPaths,
     ) -> Result<WorktreeId, ProjectError> {
+        self.validate(paths)?;
         let canonical_root = ensure_canonical_dir(root)?;
         if self.projects.values().any(|project| {
             project
@@ -370,12 +369,15 @@ impl WorkspaceContexts {
     ///
     /// # Errors
     ///
-    /// Returns an invalid-context error if the project or worktree is not registered.
+    /// Returns [`ProjectError::InvalidWorkspaceContext`] for malformed registry data or when the
+    /// project/worktree pair is not registered. An error leaves the active context untouched.
     pub fn activate(
         &mut self,
+        paths: &KovaPaths,
         project_id: &ProjectId,
         worktree_id: &WorktreeId,
     ) -> Result<&ActiveWorkspaceContext, ProjectError> {
+        self.validate(paths)?;
         let project = self
             .projects
             .get(project_id)
@@ -400,14 +402,23 @@ impl WorkspaceContexts {
     }
 
     /// Returns the active worktree's persisted session, if a context is active.
-    #[must_use]
-    pub fn active_session(&self) -> Option<&WorkspaceSession> {
-        let active = self.active.as_ref()?;
-        self.projects
-            .get(&active.project_id)?
-            .worktrees
-            .get(&active.worktree_id)
-            .map(|worktree| &worktree.session)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProjectError::InvalidWorkspaceContext`] when stored context is inconsistent.
+    pub fn active_session(
+        &self,
+        paths: &KovaPaths,
+    ) -> Result<Option<&WorkspaceSession>, ProjectError> {
+        self.validate(paths)?;
+        let Some(active) = self.active.as_ref() else {
+            return Ok(None);
+        };
+        let project = self.projects.get(&active.project_id);
+        let session = project
+            .and_then(|project| project.worktrees.get(&active.worktree_id))
+            .map(|worktree| &worktree.session);
+        Ok(session)
     }
 
     /// Maps a physical path to the most specific registered project/worktree pair.
@@ -421,7 +432,9 @@ impl WorkspaceContexts {
     pub fn worktree_for_path(
         &self,
         path: &Path,
+        paths: &KovaPaths,
     ) -> Result<Option<(&ProjectWorkspace, &WorktreeWorkspace)>, ProjectError> {
+        self.validate(paths)?;
         let canonical_path = std::fs::canonicalize(path).map_err(|error| ProjectError::Io {
             path: path.to_path_buf(),
             message: error.to_string(),
@@ -447,14 +460,60 @@ impl WorkspaceContexts {
     pub fn save(&self, paths: &KovaPaths) -> Result<PathBuf, ProjectError> {
         save_workspace_contexts(paths, self)
     }
+
+    /// Validates stable IDs, map ownership, canonical roots, sessions and the active context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProjectError::InvalidWorkspaceContext`] when stored fields disagree, or a path
+    /// error when one of the registered physical roots cannot be resolved.
+    pub fn validate(&self, paths: &KovaPaths) -> Result<(), ProjectError> {
+        if self.schema_version != WORKSPACE_CONTEXTS_SCHEMA_VERSION {
+            return Err(invalid_context(format!(
+                "unsupported workspace context schema version {}",
+                self.schema_version
+            )));
+        }
+
+        let mut roots = BTreeSet::new();
+        for (project_key, project) in &self.projects {
+            validate_project(project, project_key, paths, &mut roots)?;
+        }
+
+        if let Some(active) = &self.active {
+            let project = self.projects.get(&active.project_id).ok_or_else(|| {
+                invalid_context(format!(
+                    "active project `{}` is not registered",
+                    active.project_id
+                ))
+            })?;
+            let worktree = project.worktrees.get(&active.worktree_id).ok_or_else(|| {
+                invalid_context(format!(
+                    "active worktree `{}` is not registered in project `{}`",
+                    active.worktree_id, active.project_id
+                ))
+            })?;
+            if active.project_id != project.id
+                || active.worktree_id != worktree.id
+                || active.project_root != project.root
+                || active.worktree_root != worktree.root
+            {
+                return Err(invalid_context(
+                    "active context IDs or roots do not match their registered owners".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Loads the persisted project/worktree context registry, if it exists.
 ///
 /// # Errors
 ///
-/// Returns [`ProjectError::Io`], [`ProjectError::CorruptedSession`] or
-/// [`ProjectError::UnsupportedSessionVersion`] for invalid persisted data.
+/// Returns [`ProjectError::Io`], [`ProjectError::CorruptedSession`],
+/// [`ProjectError::UnsupportedSessionVersion`] or [`ProjectError::InvalidWorkspaceContext`] for
+/// invalid persisted data.
 pub fn load_workspace_contexts(
     paths: &KovaPaths,
 ) -> Result<Option<WorkspaceContexts>, ProjectError> {
@@ -468,6 +527,7 @@ pub fn load_workspace_contexts(
             version: contexts.schema_version,
         });
     }
+    contexts.validate(paths)?;
     Ok(Some(contexts))
 }
 
@@ -475,17 +535,103 @@ pub fn load_workspace_contexts(
 ///
 /// # Errors
 ///
-/// Returns an I/O or serialization error.
+/// Returns an I/O or serialization error, or [`ProjectError::InvalidWorkspaceContext`] when the
+/// model contains inconsistent identities or roots.
 pub fn save_workspace_contexts(
     paths: &KovaPaths,
     contexts: &WorkspaceContexts,
 ) -> Result<PathBuf, ProjectError> {
+    contexts.validate(paths)?;
     let dir = paths.cache_dir();
     std::fs::create_dir_all(dir).map_err(|error| ProjectError::Io {
         path: dir.to_path_buf(),
         message: error.to_string(),
     })?;
     super::session::write_json_atomic(dir, WORKSPACE_CONTEXTS_FILE, "workspace-contexts", contexts)
+}
+
+fn validate_project(
+    project: &ProjectWorkspace,
+    map_key: &ProjectId,
+    paths: &KovaPaths,
+    registered_roots: &mut BTreeSet<PathBuf>,
+) -> Result<(), ProjectError> {
+    if &project.id != map_key {
+        return Err(invalid_context(format!(
+            "project map key `{map_key}` does not match object ID `{}`",
+            project.id
+        )));
+    }
+
+    let canonical_project_root = ensure_canonical_dir(&project.root)?;
+    if canonical_project_root != project.root {
+        return Err(invalid_context(format!(
+            "project root `{}` is not canonical (expected `{}`)",
+            project.root.display(),
+            canonical_project_root.display()
+        )));
+    }
+    let expected_project_id = ProjectId::from_root(&project.root, paths)?;
+    if project.id != expected_project_id {
+        return Err(invalid_context(format!(
+            "project ID `{}` does not match root `{}`",
+            project.id,
+            project.root.display()
+        )));
+    }
+    if !project
+        .worktrees
+        .values()
+        .any(|worktree| worktree.root == project.root)
+    {
+        return Err(invalid_context(format!(
+            "project `{}` has no worktree for its main root",
+            project.id
+        )));
+    }
+
+    for (worktree_key, worktree) in &project.worktrees {
+        if worktree_key != &worktree.id {
+            return Err(invalid_context(format!(
+                "worktree map key `{worktree_key}` does not match object ID `{}`",
+                worktree.id
+            )));
+        }
+        let canonical_worktree_root = ensure_canonical_dir(&worktree.root)?;
+        if canonical_worktree_root != worktree.root {
+            return Err(invalid_context(format!(
+                "worktree root `{}` is not canonical (expected `{}`)",
+                worktree.root.display(),
+                canonical_worktree_root.display()
+            )));
+        }
+        let expected_worktree_id = WorktreeId::from_root(&worktree.root, paths)?;
+        if worktree.id != expected_worktree_id {
+            return Err(invalid_context(format!(
+                "worktree ID `{}` does not match root `{}`",
+                worktree.id,
+                worktree.root.display()
+            )));
+        }
+        if !registered_roots.insert(worktree.root.clone()) {
+            return Err(invalid_context(format!(
+                "physical worktree root `{}` is registered more than once",
+                worktree.root.display()
+            )));
+        }
+
+        let session_root = ensure_canonical_dir(&worktree.session.project_root)?;
+        if session_root != worktree.root
+            || worktree.session.schema_version != super::session::SESSION_SCHEMA_VERSION
+            || worktree.session.workspace_hash != paths.workspace_hash(&worktree.root)?
+        {
+            return Err(invalid_context(format!(
+                "session metadata does not match worktree `{}`",
+                worktree.id
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn invalid_context(message: String) -> ProjectError {
@@ -626,7 +772,7 @@ mod tests {
         assert_eq!(contexts.projects[&a_id].worktrees.len(), 2);
 
         let initial = contexts
-            .activate(&a_id, &a_main)
+            .activate(&paths, &a_id, &a_main)
             .expect("activate project a main")
             .clone();
         assert_eq!(
@@ -634,22 +780,122 @@ mod tests {
             project_a.canonicalize().expect("canonical a")
         );
         contexts
-            .activate(&a_id, &a_feature)
+            .activate(&paths, &a_id, &a_feature)
             .expect("activate project a feature");
         assert_eq!(
             contexts.active.as_ref().expect("active").worktree_id,
             a_feature
         );
         contexts
-            .activate(&b_id, &b_main)
+            .activate(&paths, &b_id, &b_main)
             .expect("activate project b");
 
         let before_failure = contexts.active.clone();
         assert!(matches!(
-            contexts.activate(&a_id, &b_main),
+            contexts.activate(&paths, &a_id, &b_main),
             Err(ProjectError::InvalidWorkspaceContext { .. })
         ));
         assert_eq!(contexts.active, before_failure);
+    }
+
+    #[test]
+    fn registration_rejects_mismatched_project_worktree_ids_and_map_keys() {
+        let temp = TempDir::new().expect("temporary directory");
+        let paths = paths(&temp);
+        let root = temp.path().join("project");
+        std::fs::create_dir_all(&root).expect("project root");
+        let valid = ProjectWorkspace::open(&root, &paths).expect("valid project");
+        let mut contexts = WorkspaceContexts::default();
+
+        let mut bad_project_id = valid.clone();
+        bad_project_id.id = ProjectId("forged-project-id".to_owned());
+        assert!(matches!(
+            contexts.register_project(bad_project_id, &paths),
+            Err(ProjectError::InvalidWorkspaceContext { .. })
+        ));
+
+        let mut bad_worktree_id = valid.clone();
+        let (key, mut worktree) = bad_worktree_id
+            .worktrees
+            .iter()
+            .next()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .expect("main worktree");
+        worktree.id = WorktreeId("forged-worktree-id".to_owned());
+        bad_worktree_id.worktrees.insert(key, worktree);
+        assert!(matches!(
+            contexts.register_project(bad_worktree_id, &paths),
+            Err(ProjectError::InvalidWorkspaceContext { .. })
+        ));
+
+        let mut bad_worktree_key = valid.clone();
+        let (_, worktree) = bad_worktree_key
+            .worktrees
+            .pop_first()
+            .expect("main worktree");
+        bad_worktree_key
+            .worktrees
+            .insert(WorktreeId("forged-map-key".to_owned()), worktree);
+        assert!(matches!(
+            contexts.register_project(bad_worktree_key, &paths),
+            Err(ProjectError::InvalidWorkspaceContext { .. })
+        ));
+        assert!(contexts.projects.is_empty());
+    }
+
+    #[test]
+    fn malformed_active_context_is_rejected_by_activation_load_and_save() {
+        let temp = TempDir::new().expect("temporary directory");
+        let paths = paths(&temp);
+        let root = temp.path().join("project");
+        let other_root = temp.path().join("other");
+        std::fs::create_dir_all(&root).expect("project root");
+        std::fs::create_dir_all(&other_root).expect("other root");
+        let mut contexts = WorkspaceContexts::default();
+        let project_id = contexts.open_project(&root, &paths).expect("open project");
+        let worktree_id = contexts.projects[&project_id]
+            .worktrees
+            .keys()
+            .next()
+            .expect("main worktree")
+            .clone();
+        contexts
+            .activate(&paths, &project_id, &worktree_id)
+            .expect("activate project");
+        let valid_active = contexts.active.clone();
+        contexts
+            .active
+            .as_mut()
+            .expect("active context")
+            .worktree_root = other_root.canonicalize().expect("canonical other root");
+        let malformed_active = contexts.active.clone();
+
+        assert!(matches!(
+            contexts.active_session(&paths),
+            Err(ProjectError::InvalidWorkspaceContext { .. })
+        ));
+        assert!(matches!(
+            contexts.activate(&paths, &project_id, &worktree_id),
+            Err(ProjectError::InvalidWorkspaceContext { .. })
+        ));
+        assert_eq!(contexts.active, malformed_active);
+        assert!(matches!(
+            contexts.save(&paths),
+            Err(ProjectError::InvalidWorkspaceContext { .. })
+        ));
+
+        let cache_dir = paths.cache_dir();
+        std::fs::create_dir_all(cache_dir).expect("cache directory");
+        let serialized = serde_json::to_vec(&contexts).expect("serialize malformed context");
+        std::fs::write(cache_dir.join("workspace_contexts.json"), serialized)
+            .expect("write malformed context fixture");
+        assert!(matches!(
+            load_workspace_contexts(&paths),
+            Err(ProjectError::InvalidWorkspaceContext { .. })
+        ));
+
+        contexts.active = valid_active;
+        contexts.validate(&paths).expect("restored valid context");
     }
 
     #[test]
@@ -667,7 +913,7 @@ mod tests {
             .expect("register nested worktree");
 
         let matched = project
-            .worktree_for_path(&source)
+            .worktree_for_path(&source, &paths)
             .expect("resolve source path")
             .expect("matching worktree");
         assert_eq!(matched.id, nested_id);
@@ -699,9 +945,16 @@ mod tests {
             ProjectId::from_root(&root, &paths).expect("canonical project id"),
             ProjectId::from_root(&alias, &paths).expect("symlink project id")
         );
+        let mut noncanonical = contexts.projects[&project_id].clone();
+        noncanonical.root = alias.clone();
+        let mut another_context = WorkspaceContexts::default();
+        assert!(matches!(
+            another_context.register_project(noncanonical, &paths),
+            Err(ProjectError::InvalidWorkspaceContext { .. })
+        ));
 
         let (_, worktree) = contexts
-            .worktree_for_path(&alias.join("src/main.rs"))
+            .worktree_for_path(&alias.join("src/main.rs"), &paths)
             .expect("canonicalize alias path")
             .expect("path maps to a worktree");
         assert_eq!(worktree.id, worktree_id);
