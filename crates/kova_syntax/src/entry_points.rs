@@ -124,6 +124,8 @@ pub fn detect_entry_points(tree: &SyntaxTree, snapshot: &BufferSnapshot) -> Vec<
         | SyntaxLanguage::Json
         | SyntaxLanguage::Yaml
         | SyntaxLanguage::Xml
+        | SyntaxLanguage::JavaScript
+        | SyntaxLanguage::TypeScript
         | SyntaxLanguage::Sql => return Vec::new(),
     };
 

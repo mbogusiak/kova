@@ -1,6 +1,7 @@
 //! Floating code-completion popup controller and overlay renderer for [`WorkspaceShell`] (`KOVA-052`).
 
 use std::ops::Range;
+use std::path::Path;
 
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, HighlightStyle, Hsla,
@@ -161,7 +162,7 @@ impl WorkspaceShell {
         let workspace_files: Vec<std::path::PathBuf> = self
             .project_tree
             .file_paths()
-            .map(std::path::Path::to_path_buf)
+            .map(Path::to_path_buf)
             .collect();
         let source_text = snapshot.text();
 
@@ -224,7 +225,7 @@ impl WorkspaceShell {
 
     pub(super) fn resolve_sql_completion_outcome(
         &self,
-        source_path: &std::path::Path,
+        source_path: &Path,
         source_text: &str,
         cursor_byte: usize,
         trigger_kind: CompletionTriggerKind,
@@ -302,12 +303,14 @@ impl WorkspaceShell {
             let ed = editor.read(cx);
             (ed.snapshot(), ed.language_hint())
         };
+        let path = self.active_document_key();
+        let trigger_language = completion_auto_trigger_language(path.as_deref(), lang);
         if ch == '.' || ch == ':' {
-            if should_auto_trigger_completion(&snapshot, lang, cursor_byte, ch) {
+            if should_auto_trigger_completion(&snapshot, trigger_language, cursor_byte, ch) {
                 self.trigger_completion(CompletionTriggerKind::AutoChar(ch), cx);
             }
         } else if self.should_requery_identifier_completion()
-            && should_auto_trigger_identifier_completion(&snapshot, lang, cursor_byte)
+            && should_auto_trigger_identifier_completion(&snapshot, trigger_language, cursor_byte)
         {
             self.trigger_completion(CompletionTriggerKind::AutoIdentifier, cx);
         }
@@ -593,6 +596,20 @@ impl WorkspaceShell {
     }
 }
 
+fn completion_auto_trigger_language(
+    path: Option<&Path>,
+    fallback: SourceLanguageKind,
+) -> SourceLanguageKind {
+    // The local trigger filter only needs Java-like comment/string and identifier rules here;
+    // semantic completion itself is routed by extension to typescript-language-server.
+    match path.and_then(kova_syntax::detect_language) {
+        Some(kova_theme::SyntaxLanguage::JavaScript | kova_theme::SyntaxLanguage::TypeScript) => {
+            SourceLanguageKind::Java
+        }
+        _ => fallback,
+    }
+}
+
 /// Renders the `IntelliJ`-style round kind icon (`C`, `I`, `m`, ...) with an optional static
 /// diamond badge as a crisp `16×16` vector (`KOVA-074`).
 fn render_kind_icon(
@@ -786,6 +803,7 @@ mod tests {
         DatabaseExplorerModel, DbEngine, EnvironmentTag, LoadState, PasswordStorage, SchemaMeta,
         SchemaObjects, SecretRef, SshTunnelConfig, SslConfig, TableMeta,
     };
+    use kova_buffer::Buffer;
 
     #[test]
     fn sql_completion_catalog_bridge_resolves_alias_columns() {
@@ -860,6 +878,30 @@ mod tests {
             other @ CompletionOutcome::Empty { .. } => {
                 panic!("expected Ready SQL completion outcome, got {other:?}")
             }
+        }
+    }
+
+    #[test]
+    fn javascript_and_typescript_auto_completion_triggers_are_enabled() {
+        for path in [Path::new("app.js"), Path::new("component.tsx")] {
+            let language =
+                completion_auto_trigger_language(Some(path), SourceLanguageKind::Unknown);
+            assert_eq!(language, SourceLanguageKind::Java);
+
+            let member_access = Buffer::from_text("object.").snapshot();
+            assert!(should_auto_trigger_completion(
+                &member_access,
+                language,
+                member_access.len_bytes(),
+                '.'
+            ));
+
+            let identifier = Buffer::from_text("const value").snapshot();
+            assert!(should_auto_trigger_identifier_completion(
+                &identifier,
+                language,
+                identifier.len_bytes()
+            ));
         }
     }
 

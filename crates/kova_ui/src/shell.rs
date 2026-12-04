@@ -8670,6 +8670,8 @@ fn language_label(path: &Path) -> &'static str {
     match detect_language(path) {
         Some(SyntaxLanguage::Java) => "Java",
         Some(SyntaxLanguage::Kotlin) => "Kotlin",
+        Some(SyntaxLanguage::JavaScript) => "JavaScript",
+        Some(SyntaxLanguage::TypeScript) => "TypeScript",
         Some(SyntaxLanguage::Http) => "HTTP",
         Some(SyntaxLanguage::Toml) => "TOML",
         Some(SyntaxLanguage::Json) => "JSON",

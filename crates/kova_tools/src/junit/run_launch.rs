@@ -26,6 +26,8 @@ pub enum RunKind {
     MainClass,
     /// `cargo run`.
     Cargo,
+    /// Node package `dev` or `start` script.
+    Node,
 }
 
 impl RunKind {
@@ -38,6 +40,7 @@ impl RunKind {
             Self::Application => "Application",
             Self::MainClass => "Main Class",
             Self::Cargo => "Cargo",
+            Self::Node => "Node.js",
         }
     }
 }
@@ -183,6 +186,7 @@ pub fn detect_run_plan(
         BuildTool::Gradle => gradle_plan(project_root, main_class_override)?,
         BuildTool::Maven => maven_plan(project_root, main_class_override)?,
         BuildTool::Cargo => cargo_plan(project_root)?,
+        BuildTool::Node => node_plan(project_root)?,
     };
     notes.append(&mut plan.notes);
     plan.notes = notes;
@@ -200,6 +204,7 @@ pub fn detect_run_label(project_root: &Path, build_tool_override: Option<BuildTo
         BuildTool::Gradle => gradle_kind(&gradle_build_text(project_root)),
         BuildTool::Maven => maven_kind(&maven_build_text(project_root)),
         BuildTool::Cargo => Some(RunKind::Cargo),
+        BuildTool::Node => Some(RunKind::Node),
     };
     kind.map_or_else(|| tool.label().to_owned(), |k| k.label().to_owned())
 }
@@ -780,6 +785,35 @@ fn cargo_plan(root: &Path) -> Result<RunPlan, RunPlanError> {
     ))
 }
 
+fn node_plan(root: &Path) -> Result<RunPlan, RunPlanError> {
+    let package: serde_json::Value = std::fs::read_to_string(root.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .ok_or(RunPlanError::NoMainClass)?;
+    let scripts = package.get("scripts");
+    let script = ["dev", "start"]
+        .into_iter()
+        .find(|name| {
+            scripts
+                .and_then(|s| s.get(name))
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+        })
+        .ok_or(RunPlanError::NoMainClass)?;
+    let manager = crate::junit::launch::node_package_manager(root);
+    Ok(plan(
+        BuildTool::Node,
+        RunKind::Node,
+        vec![RunStep {
+            program: manager,
+            args: vec!["run".to_owned(), script.to_owned()],
+            is_build_tool: true,
+        }],
+        root,
+        script,
+    ))
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1097,6 +1131,30 @@ mod tests {
             detect_run_plan(lib_only.path(), None, None),
             Err(RunPlanError::NoMainClass)
         );
+    }
+
+    #[test]
+    fn node_run_uses_dev_then_start_and_lockfile_manager() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "package.json",
+            r#"{"scripts":{"start":"vite"}}"#,
+        );
+        write(tmp.path(), "yarn.lock", "");
+        let plan = detect_run_plan(tmp.path(), None, None).unwrap();
+        assert_eq!(plan.tool, BuildTool::Node);
+        assert_eq!(plan.kind, RunKind::Node);
+        assert_eq!(plan.steps[0].program, PathBuf::from("yarn"));
+        assert_eq!(args(&plan), ["run", "start"]);
+
+        write(
+            tmp.path(),
+            "package.json",
+            r#"{"scripts":{"dev":"vite","start":"vite"}}"#,
+        );
+        let plan = detect_run_plan(tmp.path(), None, None).unwrap();
+        assert_eq!(args(&plan), ["run", "dev"]);
     }
 
     #[test]

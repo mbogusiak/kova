@@ -473,6 +473,8 @@ pub(crate) fn parse_snapshot(
         | SyntaxLanguage::Kotlin
         | SyntaxLanguage::Http
         | SyntaxLanguage::Toml
+        | SyntaxLanguage::JavaScript
+        | SyntaxLanguage::TypeScript
         | SyntaxLanguage::Json => {
             return Err(SyntaxError::UnsupportedLanguage { language });
         }

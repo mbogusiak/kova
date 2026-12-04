@@ -293,6 +293,10 @@ pub enum SyntaxLanguage {
     Groovy,
     /// SQL, DDL, `PostgreSQL`, and `HiveQL` files (`.sql`, `.ddl`, `.psql`, `.hql`).
     Sql,
+    /// JavaScript and JSX source files.
+    JavaScript,
+    /// TypeScript and TSX source files.
+    TypeScript,
 }
 
 /// Resolves a Tree-sitter capture name (with or without leading `@`) into an Aether [`SyntaxTokenKind`].

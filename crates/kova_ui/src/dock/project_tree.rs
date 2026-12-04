@@ -47,6 +47,14 @@ pub enum FileIconKind {
     JavaTest,
     /// Kotlin source or script (`.kt`, `.kts`).
     Kotlin,
+    /// JavaScript source (`.js`, `.mjs`, `.cjs`).
+    JavaScript,
+    /// TypeScript source (`.ts`).
+    TypeScript,
+    /// React JSX / TSX component source.
+    React,
+    /// JavaScript package manifest.
+    PackageJson,
     /// YAML config (`.yml`, `.yaml`).
     Yaml,
     /// XML / Maven POM / XSD (`.xml`, `.pom`, `.xsd`).
@@ -81,6 +89,9 @@ pub fn file_icon_kind_for(name: &str) -> FileIconKind {
     if lower == "kova.toml" {
         return FileIconKind::KovaConfig;
     }
+    if lower == "package.json" {
+        return FileIconKind::PackageJson;
+    }
     if matches!(
         lower.as_str(),
         ".gitignore" | ".gitattributes" | ".gitmodules" | ".ignore" | ".editorconfig" | ".env"
@@ -108,6 +119,9 @@ pub fn file_icon_kind_for(name: &str) -> FileIconKind {
         "md" | "mdx" | "markdown" => FileIconKind::Markdown,
         "java" => FileIconKind::Java,
         "kt" | "kts" => FileIconKind::Kotlin,
+        "jsx" | "tsx" => FileIconKind::React,
+        "ts" => FileIconKind::TypeScript,
+        "js" | "mjs" | "cjs" => FileIconKind::JavaScript,
         "yaml" | "yml" => FileIconKind::Yaml,
         "xml" | "pom" | "xsd" => FileIconKind::Xml,
         "groovy" | "gradle" => FileIconKind::Groovy,
@@ -1482,6 +1496,15 @@ mod tests {
         assert_eq!(file_icon_kind_for("Order.java"), FileIconKind::Java);
         assert_eq!(file_icon_kind_for("OrderTest.java"), FileIconKind::JavaTest);
         assert_eq!(file_icon_kind_for("build.gradle.kts"), FileIconKind::Kotlin);
+        assert_eq!(file_icon_kind_for("app.js"), FileIconKind::JavaScript);
+        assert_eq!(file_icon_kind_for("app.mjs"), FileIconKind::JavaScript);
+        assert_eq!(file_icon_kind_for("app.ts"), FileIconKind::TypeScript);
+        assert_eq!(file_icon_kind_for("App.jsx"), FileIconKind::React);
+        assert_eq!(file_icon_kind_for("App.tsx"), FileIconKind::React);
+        assert_eq!(
+            file_icon_kind_for("package.json"),
+            FileIconKind::PackageJson
+        );
         assert_eq!(file_icon_kind_for("application.yml"), FileIconKind::Yaml);
         assert_eq!(file_icon_kind_for("pom.xml"), FileIconKind::Xml);
         assert_eq!(file_icon_kind_for("build.gradle"), FileIconKind::Groovy);
@@ -1490,7 +1513,6 @@ mod tests {
         assert_eq!(file_icon_kind_for("queries.psql"), FileIconKind::Sql);
         assert_eq!(file_icon_kind_for("analytics.HQL"), FileIconKind::Sql);
         assert_eq!(file_icon_kind_for("main.rs"), FileIconKind::Rust);
-        assert_eq!(file_icon_kind_for("package.json"), FileIconKind::Json);
         assert_eq!(file_icon_kind_for("Cargo.toml"), FileIconKind::Toml);
         assert_eq!(file_icon_kind_for("kova.toml"), FileIconKind::KovaConfig);
         assert_eq!(file_icon_kind_for("orders.http"), FileIconKind::Http);

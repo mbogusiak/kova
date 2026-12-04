@@ -105,19 +105,22 @@ impl TestBackend {
 /// detected or configured build tool).
 #[must_use]
 pub fn plan_build_backend(request: &BuildRequest) -> Option<BuildBackend> {
-    if request.build_tool != Some(BuildTool::Cargo)
+    let tool = request
+        .build_tool
+        .or_else(|| BuildTool::detect(&request.project_root));
+    // Node package builds are explicit `package.json` scripts. Do not select an unrelated JVM
+    // BSP merely because the same project directory happens to contain a BSP connection file.
+    if tool == Some(BuildTool::Node) {
+        return build_compile_command(BuildTool::Node, &request.project_root, &request.env)
+            .map(BuildBackend::Cli);
+    }
+    if tool != Some(BuildTool::Cargo)
         && let Some(details) = BspConnectionDetails::discover_jvm(&request.project_root)
     {
         return Some(BuildBackend::Bsp(details));
     }
-    let tool = request
-        .build_tool
-        .or_else(|| BuildTool::detect(&request.project_root))?;
-    Some(BuildBackend::Cli(build_compile_command(
-        tool,
-        &request.project_root,
-        &request.env,
-    )))
+    let tool = tool?;
+    build_compile_command(tool, &request.project_root, &request.env).map(BuildBackend::Cli)
 }
 
 /// Finds the nearest enclosing Gradle/Maven submodule relative to `project_root` for `file`
@@ -172,7 +175,7 @@ pub fn apply_submodule_scope(command: &mut TestCommand, project_root: &Path, sub
             command.args.insert(1, module_arg);
             command.args.insert(1, "-pl".to_owned());
         }
-        BuildTool::Cargo => {}
+        BuildTool::Cargo | BuildTool::Node => {}
     }
     for dir in report_dirs(submodule) {
         if !command.report_dirs.contains(&dir) {
@@ -189,8 +192,9 @@ pub fn plan_test_backend(request: &TestRunRequest) -> Option<TestBackend> {
         .build_tool
         .or_else(|| BuildTool::detect(&request.project_root));
     let cli_first = request.prefer_cli && detected.is_some();
+    let supports_jvm_bsp = matches!(detected, None | Some(BuildTool::Gradle | BuildTool::Maven));
     if !cli_first
-        && request.build_tool != Some(BuildTool::Cargo)
+        && supports_jvm_bsp
         && let Some(details) = BspConnectionDetails::discover_jvm(&request.project_root)
     {
         return Some(TestBackend::Bsp(details));
@@ -203,7 +207,7 @@ pub fn plan_test_backend(request: &TestRunRequest) -> Option<TestBackend> {
         &request.vm_options,
         &request.env,
     );
-    command.report_dirs = if tool == BuildTool::Cargo {
+    command.report_dirs = if matches!(tool, BuildTool::Cargo | BuildTool::Node) {
         Vec::new()
     } else {
         module_report_dirs(&request.project_root)
@@ -252,7 +256,7 @@ pub async fn run_build(
     let Some(backend) = plan_build_backend(&request) else {
         let err = LspDapError::InvalidArgument {
             reason: format!(
-                "no BSP connection (.bsp/*.json) or Gradle/Maven/Cargo build found in {}",
+                "no BSP connection (.bsp/*.json), Gradle/Maven/Cargo build, or Node build script found in {}",
                 request.project_root.display()
             ),
         };
@@ -888,6 +892,34 @@ mod tests {
     }
 
     #[test]
+    fn node_tests_use_lockfile_selected_cli_even_with_jvm_bsp_configured() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"scripts":{"test":"vitest"}}"#,
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("pnpm-lock.yaml"), "").unwrap();
+        std::fs::create_dir_all(tmp.path().join(".bsp")).unwrap();
+        std::fs::write(
+            tmp.path().join(".bsp/gradle.json"),
+            r#"{"name":"gradle-bsp","argv":["gradle-bsp"],"languages":["java"]}"#,
+        )
+        .unwrap();
+
+        let request = TestRunRequest {
+            project_root: tmp.path().to_path_buf(),
+            ..TestRunRequest::default()
+        };
+        let Some(TestBackend::Cli(command)) = plan_test_backend(&request) else {
+            panic!("expected Node CLI backend");
+        };
+        assert_eq!(command.tool, BuildTool::Node);
+        assert_eq!(command.program, PathBuf::from("pnpm"));
+        assert_eq!(command.args, ["test"]);
+    }
+
+    #[test]
     fn plans_build_backend_for_cargo_and_jvm() {
         let tmp = tempfile::tempdir().unwrap();
         let mut req = BuildRequest {
@@ -913,6 +945,53 @@ mod tests {
         };
         assert_eq!(cmd.tool, BuildTool::Gradle);
         assert_eq!(cmd.args, vec!["classes", "testClasses", "--console=plain"]);
+    }
+
+    #[test]
+    fn node_build_script_takes_priority_over_unrelated_jvm_bsp() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"scripts":{"build":"vite build"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.path().join(".bsp")).unwrap();
+        std::fs::write(
+            tmp.path().join(".bsp/gradle.json"),
+            r#"{"name":"gradle-bsp","argv":["gradle-bsp"],"languages":["java"]}"#,
+        )
+        .unwrap();
+
+        let request = BuildRequest {
+            project_root: tmp.path().to_path_buf(),
+            ..BuildRequest::default()
+        };
+        let Some(BuildBackend::Cli(command)) = plan_build_backend(&request) else {
+            panic!("expected Node build command before the unrelated JVM BSP");
+        };
+        assert_eq!(command.tool, BuildTool::Node);
+        assert_eq!(command.program, PathBuf::from("npm"));
+        assert_eq!(command.args, ["run", "build"]);
+    }
+
+    #[test]
+    fn bsp_build_backend_still_works_without_a_detected_cli_build_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".bsp")).unwrap();
+        std::fs::write(
+            tmp.path().join(".bsp/gradle.json"),
+            r#"{"name":"gradle-bsp","argv":["gradle-bsp"],"languages":["java"]}"#,
+        )
+        .unwrap();
+        let request = BuildRequest {
+            project_root: tmp.path().to_path_buf(),
+            ..BuildRequest::default()
+        };
+
+        assert!(matches!(
+            plan_build_backend(&request),
+            Some(BuildBackend::Bsp(_))
+        ));
     }
 
     #[cfg(unix)]

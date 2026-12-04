@@ -1,4 +1,4 @@
-//! Integration tests for KOVA-022: 5 Tree-sitter grammars, `highlights.scm` capture
+//! Integration tests for KOVA-022/KOVA-089: Tree-sitter grammars, `highlights.scm` capture
 //! completeness against `kova_theme`, visible line-range highlighting, and span invariants.
 #![allow(
     clippy::expect_used,
@@ -12,12 +12,14 @@ use kova_syntax::{
 };
 use kova_theme::{AetherTheme, BuiltinTheme, SyntaxLanguage, SyntaxTokenKind, resolve_capture};
 
-const TREE_SITTER_LANGUAGES: [SyntaxLanguage; 5] = [
+const TREE_SITTER_LANGUAGES: [SyntaxLanguage; 7] = [
     SyntaxLanguage::Java,
     SyntaxLanguage::Kotlin,
     SyntaxLanguage::Http,
     SyntaxLanguage::Toml,
     SyntaxLanguage::Json,
+    SyntaxLanguage::JavaScript,
+    SyntaxLanguage::TypeScript,
 ];
 
 const SCANNER_LANGUAGES: [SyntaxLanguage; 4] = [
@@ -113,7 +115,7 @@ fn assert_kinds(spans: &[HighlightSpan], expected: &[SyntaxTokenKind]) {
 #[test]
 fn all_default_grammars_and_queries_compile() {
     let registry = LanguageRegistry::with_defaults().expect("with_defaults succeeds");
-    assert_eq!(registry.len(), 9);
+    assert_eq!(registry.len(), 11);
     for lang in TREE_SITTER_LANGUAGES {
         assert!(registry.contains(lang), "missing {lang:?}");
         let entry = registry.get(lang).expect("entry exists");
@@ -130,6 +132,41 @@ fn all_default_grammars_and_queries_compile() {
         assert_eq!(entry.language(), lang);
         assert!(!entry.is_tree_sitter());
         assert!(entry.highlight_query().is_none());
+    }
+}
+
+#[test]
+fn javascript_and_typescript_keyword_captures_cover_only_keyword_tokens() {
+    let source = "function greet(name) { const result = name; return result; }";
+    let (engine, highlighter) = setup();
+    for language in [SyntaxLanguage::JavaScript, SyntaxLanguage::TypeScript] {
+        let (snapshot, tree) = parse(&engine, language, source);
+        let spans = highlighter
+            .highlight_range(&tree, &snapshot, 0..snapshot.len_bytes())
+            .expect("highlight range succeeds");
+        assert_tokens(
+            &spans,
+            source,
+            &[
+                ("function", SyntaxTokenKind::Keyword),
+                ("const", SyntaxTokenKind::Keyword),
+                ("return", SyntaxTokenKind::Keyword),
+                ("greet", SyntaxTokenKind::Function),
+                ("result", SyntaxTokenKind::Variable),
+            ],
+        );
+        assert!(!has_token(
+            &spans,
+            source,
+            "greet",
+            SyntaxTokenKind::Keyword
+        ));
+        assert!(!has_token(
+            &spans,
+            source,
+            "result",
+            SyntaxTokenKind::Keyword
+        ));
     }
 }
 
