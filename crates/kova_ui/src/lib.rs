@@ -80,15 +80,21 @@ pub use git::{
 };
 pub use markdown_preview::{MarkdownPreviewEvent, MarkdownPreviewView};
 pub use plugin_ui::{PluginToolWindow, PluginUiEventSink};
+pub use settings::{
+    ConfigModalError, ConfigModalErrorKind, ConfigSaveOutcome, ConfigTomlModal,
+    render_config_toml_modal,
+};
 pub use shell::{
-    BUILD_TOOLS_ACTION_TITLE, BUILD_TOOLS_TAB_KEY, BUILD_TOOLS_TAB_TITLE, BlockedQueueItem,
-    BlockedQueueKeyOutcome, BlockedQueueModel, BlockedQueueSnapshot, BuildEvent, BuildRunRequest,
-    BuildRunSink, BuildToolRow, BuildToolsEntryPoint, BuildToolsState, CancelRunKind,
-    CancelRunRequest, CancelRunSink, FinishActionKind, FinishActionState, FinishConfirmation,
-    FinishMenuModel, FinishOperationResult, FinishOutcome, NewEntryKind, NewItemKeyOutcome,
-    NewProjectItemState, NewTaskField, NewTaskKeyOutcome, NewTaskWorktreeModal, OpenProjectButton,
-    OpenProjectDirtyEntry, OpenProjectKeyOutcome, OpenProjectModal, OpenProjectModalMode,
-    OpenProjectRequestOutcome, PendingProjectSwitch, ProjectDropdownAction,
+    AddProjectField, AddProjectKeyOutcome, AddProjectModal, AddProjectPreview,
+    AddProjectSourceMode, AddProjectSubmit, BUILD_TOOLS_ACTION_TITLE, BUILD_TOOLS_TAB_KEY,
+    BUILD_TOOLS_TAB_TITLE, BlockedQueueItem, BlockedQueueKeyOutcome, BlockedQueueModel,
+    BlockedQueueSnapshot, BuildEvent, BuildRunRequest, BuildRunSink, BuildToolRow,
+    BuildToolsEntryPoint, BuildToolsState, CancelRunKind, CancelRunRequest, CancelRunSink,
+    FinishActionKind, FinishActionState, FinishConfirmation, FinishMenuModel,
+    FinishOperationResult, FinishOutcome, MAX_WORKTREE_PORT_OFFSET, NewEntryKind,
+    NewItemKeyOutcome, NewProjectItemState, NewTaskField, NewTaskKeyOutcome, NewTaskWorktreeModal,
+    OpenProjectButton, OpenProjectDirtyEntry, OpenProjectKeyOutcome, OpenProjectModal,
+    OpenProjectModalMode, OpenProjectRequestOutcome, PendingProjectSwitch, ProjectDropdownAction,
     ProjectDropdownKeyOutcome, ProjectDropdownModel, ProjectDropdownRow, ProjectHostCommand,
     ProjectHostSink, ProjectRunRequest, ProjectRunSink, RestoredSessionTab, StartupMetrics,
     SwitchProjectError, SwitchProjectMode, UpdateBannerAction, UpdateFailureKind,
@@ -96,7 +102,8 @@ pub use shell::{
     UpdateUiState, WorkspaceShell, WorktreeAccentSlot, WorktreeAgentStatus, WorktreeBarItem,
     WorktreeBarLayoutMetrics, WorktreeBarSnapshot, WorktreeHostCommand, WorktreeHostSink,
     WorktreeItemMenuAction, WorktreeTopBarModel, canonicalize_or_raw, create_project_item_on_disk,
-    format_bytes, open_build_tools_in_center_tabs, paths_match,
+    format_bytes, inspect_project_preview, open_build_tools_in_center_tabs, paths_match,
+    render_add_project_modal, stack_display_label,
 };
 pub use terminal::{TerminalDock, TerminalLaunch, TerminalView};
 pub use test_runner::{TestRunRequest, TestRunSink, TestRunnerAction, TestRunnerModel};

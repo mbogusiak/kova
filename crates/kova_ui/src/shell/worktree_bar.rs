@@ -7,7 +7,8 @@
 //! - Snapshots from a different `ProjectId` than the active window project are rejected to prevent
 //!   cross-project data mixing during rapid switches.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
@@ -16,7 +17,9 @@ use gpui::{
     MouseDownEvent, ParentElement as _, Stateful, StatefulInteractiveElement as _, Styled as _,
     Window, div, px,
 };
-use kova_config::redact_sensitive_text;
+use kova_config::{
+    ChildProcessEnvironment, contains_url_credentials, is_secret_key_name, redact_sensitive_text,
+};
 use kova_core::{ProjectId, WorktreeId};
 use kova_theme::{RgbaColor, StatusState, StatusTokens, WorktreeSlot, WorktreeTokens};
 
@@ -240,8 +243,16 @@ pub enum WorktreeHostCommand {
         branch: String,
         /// Optional base ref (defaults to `HEAD` / `main`).
         base: Option<String>,
-        /// Optional agent provider label.
+        /// Optional agent provider label (`"claude"`, `"codex"`, `"gemini"`, or custom).
         agent_provider: Option<String>,
+        /// Explicit external symlink root directories allowlisted before start (`KOVA-114`).
+        symlink_allowlist: Vec<PathBuf>,
+        /// Explicit non-secret environment overrides (`KEY=VALUE`) for child processes (`KOVA-114`).
+        env_overrides: BTreeMap<String, String>,
+        /// Optional explicit port offset (`1..=9999`) for the worktree (`KOVA-114`).
+        port_offset: Option<u16>,
+        /// Optional base TCP port (`>= 1024`) to validate with `port_offset` before start (`KOVA-114`).
+        base_port: Option<u16>,
     },
     /// Focus or open the terminal/agent pane for a worktree.
     OpenWorktreeTerminal {
@@ -511,14 +522,50 @@ pub enum NewTaskField {
     Branch,
     /// Optional base revision (e.g. `main`).
     BaseRef,
+    /// Optional agent provider (`None`, `claude`, `codex`, `gemini`, custom).
+    AgentProvider,
+    /// Comma- or newline-separated allowlisted external symlink root paths.
+    SymlinkAllowlist,
+    /// Comma- or newline-separated `KEY=VALUE` environment overrides (non-secret).
+    EnvOverrides,
+    /// Optional port offset (`1..=9999`).
+    PortOffset,
+    /// Optional base port (`>= 1024`) validated for overflow with `port_offset`.
+    BasePort,
 }
+
+impl NewTaskField {
+    const ALL: [Self; 7] = [
+        Self::Branch,
+        Self::BaseRef,
+        Self::AgentProvider,
+        Self::SymlinkAllowlist,
+        Self::EnvOverrides,
+        Self::PortOffset,
+        Self::BasePort,
+    ];
+
+    /// Next focusable field in modal tab order.
+    #[must_use]
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&f| f == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+}
+
+/// Built-in agent provider presets cycled in [`NewTaskWorktreeModal`].
+const AGENT_PROVIDER_PRESETS: [Option<&str>; 4] =
+    [None, Some("claude"), Some("codex"), Some("gemini")];
+
+/// Maximum explicit port offset accepted before start.
+pub const MAX_WORKTREE_PORT_OFFSET: u16 = 9999;
 
 /// Result of feeding one key to [`NewTaskWorktreeModal::handle_key`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewTaskKeyOutcome {
     /// `Esc`: close the modal without creating a worktree.
     Close,
-    /// `Enter` with a valid branch name: emit [`WorktreeHostCommand::CreateTaskWorktree`].
+    /// `Enter` with a valid configuration: emit [`WorktreeHostCommand::CreateTaskWorktree`].
     Submit(WorktreeHostCommand),
     /// Key was consumed (text input, backspace, field switch, or validation error shown).
     Consumed,
@@ -526,7 +573,7 @@ pub enum NewTaskKeyOutcome {
     Ignored,
 }
 
-/// Headless state for the `+ Task` (`⌘N`) modal dialog.
+/// Headless state for the `+ Task` (`⌘N`) modal dialog (`KOVA-097` / `KOVA-114`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewTaskWorktreeModal {
     /// Target project for the new linked worktree.
@@ -537,6 +584,18 @@ pub struct NewTaskWorktreeModal {
     pub base_ref: String,
     /// Optional agent provider label (e.g. `"claude"`, `"codex"`, `"gemini"`).
     pub agent_provider: Option<String>,
+    /// Comma- or newline-separated external symlink allowlist paths.
+    pub symlink_allowlist_input: String,
+    /// Comma- or newline-separated `KEY=VALUE` environment overrides.
+    pub env_overrides_input: String,
+    /// Optional explicit port offset (`1..=9999`).
+    pub port_offset_input: String,
+    /// Optional base port (`>= 1024`) to validate against `port_offset`.
+    pub base_port_input: String,
+    /// Existing branch names in this project (used for pre-start collision rejection).
+    pub existing_branches: Vec<String>,
+    /// Already reserved port offsets in this project (used for pre-start collision rejection).
+    pub used_port_offsets: Vec<u16>,
     /// Currently focused input field.
     pub active_field: NewTaskField,
     /// Inline validation error, if any.
@@ -552,44 +611,119 @@ impl NewTaskWorktreeModal {
             branch: String::new(),
             base_ref: default_base.unwrap_or_else(|| "main".to_owned()),
             agent_provider: None,
+            symlink_allowlist_input: String::new(),
+            env_overrides_input: String::new(),
+            port_offset_input: String::new(),
+            base_port_input: String::new(),
+            existing_branches: Vec::new(),
+            used_port_offsets: Vec::new(),
             active_field: NewTaskField::Branch,
             error: None,
         }
     }
 
-    /// Validates the form and builds [`WorktreeHostCommand::CreateTaskWorktree`].
+    /// Supplies existing branch names and port offsets for pre-start collision checks.
+    #[must_use]
+    pub fn with_existing_state(
+        mut self,
+        existing_branches: Vec<String>,
+        used_port_offsets: Vec<u16>,
+    ) -> Self {
+        self.existing_branches = existing_branches;
+        self.used_port_offsets = used_port_offsets;
+        self
+    }
+
+    /// Sets the selected agent provider (`None` for shell-only worktree).
+    pub fn set_agent_provider(&mut self, provider: Option<String>) {
+        self.agent_provider = provider.and_then(|value| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        self.error = None;
+    }
+
+    /// Cycles [`Self::agent_provider`] through `None -> claude -> codex -> gemini -> None`.
+    pub fn cycle_agent_provider(&mut self) {
+        let current = self.agent_provider.as_deref();
+        let idx = AGENT_PROVIDER_PRESETS
+            .iter()
+            .position(|&preset| preset == current)
+            .unwrap_or(0);
+        self.agent_provider =
+            AGENT_PROVIDER_PRESETS[(idx + 1) % AGENT_PROVIDER_PRESETS.len()].map(str::to_owned);
+        self.error = None;
+    }
+
+    /// Validates all pre-start settings (branch, symlink allowlist, environment, port offset)
+    /// and builds [`WorktreeHostCommand::CreateTaskWorktree`].
     ///
     /// # Errors
-    /// Returns a validation error message when the branch name is empty or invalid for Git.
+    /// Returns a validation error message when any field is malformed, unsafe, collides with
+    /// existing branches/ports, or attempts to pass a secret-bearing environment variable.
     pub fn try_submit(&mut self) -> Result<WorktreeHostCommand, String> {
         let branch = self.branch.trim();
         if branch.is_empty() {
-            let msg = "Branch name is required".to_owned();
-            self.error = Some(msg.clone());
-            return Err(msg);
+            return self.fail("Branch name is required");
         }
-        if branch.contains(char::is_whitespace)
-            || branch.contains("..")
-            || branch.starts_with('-')
-            || branch.ends_with('/')
-            || branch.starts_with('/')
+        if !is_valid_git_branch_name(branch) {
+            return self.fail("Invalid Git branch name");
+        }
+        if self
+            .existing_branches
+            .iter()
+            .any(|existing| existing == branch)
         {
-            let msg = "Invalid Git branch name".to_owned();
-            self.error = Some(msg.clone());
-            return Err(msg);
+            return self.fail(format!(
+                "Branch `{branch}` already exists in an active worktree"
+            ));
         }
+
         let base_trimmed = self.base_ref.trim();
         let base = if base_trimmed.is_empty() {
             None
         } else {
             Some(base_trimmed.to_owned())
         };
+
+        let symlink_allowlist = match parse_symlink_allowlist(&self.symlink_allowlist_input) {
+            Ok(list) => list,
+            Err(msg) => return self.fail(msg),
+        };
+
+        let env_overrides = match parse_env_overrides(&self.env_overrides_input) {
+            Ok(map) => map,
+            Err(msg) => return self.fail(msg),
+        };
+
+        let port_offset =
+            match parse_optional_port_offset(&self.port_offset_input, &self.used_port_offsets) {
+                Ok(offset) => offset,
+                Err(msg) => return self.fail(msg),
+            };
+
+        let base_port = match parse_optional_base_port(&self.base_port_input, port_offset) {
+            Ok(port) => port,
+            Err(msg) => return self.fail(msg),
+        };
+
+        let agent_provider = self
+            .agent_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
         self.error = None;
         Ok(WorktreeHostCommand::CreateTaskWorktree {
             project_id: self.project_id.clone(),
             branch: branch.to_owned(),
             base,
-            agent_provider: self.agent_provider.clone(),
+            agent_provider,
+            symlink_allowlist,
+            env_overrides,
+            port_offset,
+            base_port,
         })
     }
 
@@ -602,18 +736,24 @@ impl NewTaskWorktreeModal {
                 Err(_) => NewTaskKeyOutcome::Consumed,
             },
             "tab" => {
-                self.active_field = match self.active_field {
-                    NewTaskField::Branch => NewTaskField::BaseRef,
-                    NewTaskField::BaseRef => NewTaskField::Branch,
-                };
+                self.active_field = self.active_field.next();
+                NewTaskKeyOutcome::Consumed
+            }
+            "left" | "right" if self.active_field == NewTaskField::AgentProvider => {
+                self.cycle_agent_provider();
                 NewTaskKeyOutcome::Consumed
             }
             "backspace" => {
-                let target = match self.active_field {
-                    NewTaskField::Branch => &mut self.branch,
-                    NewTaskField::BaseRef => &mut self.base_ref,
-                };
-                target.pop();
+                if self.active_field == NewTaskField::AgentProvider {
+                    if let Some(provider) = &mut self.agent_provider {
+                        provider.pop();
+                        if provider.is_empty() {
+                            self.agent_provider = None;
+                        }
+                    }
+                } else if let Some(target) = self.active_text_mut() {
+                    target.pop();
+                }
                 self.error = None;
                 NewTaskKeyOutcome::Consumed
             }
@@ -622,11 +762,13 @@ impl NewTaskWorktreeModal {
                     && !ch.is_empty()
                     && !ch.chars().any(char::is_control)
                 {
-                    let target = match self.active_field {
-                        NewTaskField::Branch => &mut self.branch,
-                        NewTaskField::BaseRef => &mut self.base_ref,
-                    };
-                    target.push_str(ch);
+                    if self.active_field == NewTaskField::AgentProvider {
+                        self.agent_provider
+                            .get_or_insert_with(String::new)
+                            .push_str(ch);
+                    } else if let Some(target) = self.active_text_mut() {
+                        target.push_str(ch);
+                    }
                     self.error = None;
                     NewTaskKeyOutcome::Consumed
                 } else {
@@ -635,6 +777,151 @@ impl NewTaskWorktreeModal {
             }
         }
     }
+
+    fn active_text_mut(&mut self) -> Option<&mut String> {
+        match self.active_field {
+            NewTaskField::Branch => Some(&mut self.branch),
+            NewTaskField::BaseRef => Some(&mut self.base_ref),
+            NewTaskField::AgentProvider => None,
+            NewTaskField::SymlinkAllowlist => Some(&mut self.symlink_allowlist_input),
+            NewTaskField::EnvOverrides => Some(&mut self.env_overrides_input),
+            NewTaskField::PortOffset => Some(&mut self.port_offset_input),
+            NewTaskField::BasePort => Some(&mut self.base_port_input),
+        }
+    }
+
+    fn fail<T>(&mut self, msg: impl Into<String>) -> Result<T, String> {
+        let message = msg.into();
+        self.error = Some(message.clone());
+        Err(message)
+    }
+}
+
+fn is_valid_git_branch_name(branch: &str) -> bool {
+    !branch.contains(char::is_whitespace)
+        && !branch.contains("..")
+        && !branch.contains("//")
+        && !branch.contains("@{")
+        && !branch.starts_with('-')
+        && !branch.starts_with('/')
+        && !branch.ends_with('/')
+        && !branch.ends_with('.')
+        && !Path::new(branch)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+        && !branch
+            .chars()
+            .any(|ch| matches!(ch, '\\' | '~' | '^' | ':' | '?' | '*' | '[' | '\0'))
+}
+
+fn parse_symlink_allowlist(raw: &str) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::new();
+    for segment in raw.split([',', '\n']) {
+        let entry = segment.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.contains('\0') {
+            return Err("Symlink allowlist path must not contain NUL bytes".to_owned());
+        }
+        let path = Path::new(entry);
+        if path
+            .components()
+            .any(|component| component == Component::ParentDir)
+        {
+            return Err(format!(
+                "Unsafe symlink allowlist path `{entry}`: parent traversal (`..`) is forbidden"
+            ));
+        }
+        if !path.is_absolute() {
+            return Err(format!(
+                "Unsafe symlink allowlist path `{entry}`: must be an absolute directory path"
+            ));
+        }
+        let owned = path.to_path_buf();
+        if !paths.contains(&owned) {
+            paths.push(owned);
+        }
+    }
+    Ok(paths)
+}
+
+fn parse_env_overrides(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut overrides = BTreeMap::new();
+    for segment in raw.split([',', '\n']) {
+        let entry = segment.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((key_raw, val_raw)) = entry.split_once('=') else {
+            return Err(format!(
+                "Invalid environment entry `{entry}`: expected KEY=VALUE"
+            ));
+        };
+        let key = key_raw.trim();
+        let val = val_raw.trim();
+        if key.is_empty() {
+            return Err("Environment variable name must not be empty".to_owned());
+        }
+        if is_secret_key_name(key) {
+            return Err(format!(
+                "Secret-bearing environment variable `{key}` is forbidden; use OS keychain or runtime env references"
+            ));
+        }
+        if contains_url_credentials(val) {
+            return Err(format!(
+                "Environment variable `{key}` contains embedded URL credentials"
+            ));
+        }
+        overrides.insert(key.to_owned(), val.to_owned());
+    }
+    if !overrides.is_empty() {
+        ChildProcessEnvironment::with_lookup(&overrides, |_| None)
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(overrides)
+}
+
+fn parse_optional_port_offset(raw: &str, used_offsets: &[u16]) -> Result<Option<u16>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let offset = trimmed.parse::<u16>().map_err(|_| {
+        format!("Invalid port offset `{trimmed}`: expected integer 1..={MAX_WORKTREE_PORT_OFFSET}")
+    })?;
+    if offset == 0 || offset > MAX_WORKTREE_PORT_OFFSET {
+        return Err(format!(
+            "Port offset must be between 1 and {MAX_WORKTREE_PORT_OFFSET}"
+        ));
+    }
+    if used_offsets.contains(&offset) {
+        return Err(format!(
+            "Port offset `{offset}` collides with an existing worktree"
+        ));
+    }
+    Ok(Some(offset))
+}
+
+fn parse_optional_base_port(raw: &str, port_offset: Option<u16>) -> Result<Option<u16>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let base_port = trimmed
+        .parse::<u16>()
+        .map_err(|_| format!("Invalid base port `{trimmed}`: expected integer 1024..=65535"))?;
+    if base_port < 1024 {
+        return Err("Base port must be >= 1024 (unprivileged port)".to_owned());
+    }
+    if let Some(offset) = port_offset
+        && base_port.checked_add(offset).is_none()
+    {
+        return Err(format!(
+            "Base port {base_port} + offset {offset} exceeds TCP port range (65535)"
+        ));
+    }
+    Ok(Some(base_port))
 }
 
 impl WorkspaceShell {
@@ -735,10 +1022,19 @@ impl WorkspaceShell {
             .items()
             .first()
             .map(|item| item.branch.clone());
+        let existing_branches: Vec<String> = self
+            .worktree_bar
+            .items()
+            .iter()
+            .map(|item| item.branch.clone())
+            .collect();
         self.worktree_bar.close_item_menu();
         self.finish_menu.close();
         self.blocked_queue.close();
-        self.new_task_modal = Some(NewTaskWorktreeModal::new(project_id, default_base));
+        self.new_task_modal = Some(
+            NewTaskWorktreeModal::new(project_id, default_base)
+                .with_existing_state(existing_branches, Vec::new()),
+        );
         cx.notify();
     }
 
@@ -1296,6 +1592,41 @@ impl WorkspaceShell {
                 &modal.base_ref,
                 "main",
                 modal.active_field == NewTaskField::BaseRef,
+                p,
+            ))
+            .child(render_new_task_field(
+                "Agent provider (optional)",
+                modal.agent_provider.as_deref().unwrap_or(""),
+                "none (claude / codex / gemini)",
+                modal.active_field == NewTaskField::AgentProvider,
+                p,
+            ))
+            .child(render_new_task_field(
+                "Symlink allowlist (absolute paths, comma-separated)",
+                &modal.symlink_allowlist_input,
+                "/opt/shared-sdk",
+                modal.active_field == NewTaskField::SymlinkAllowlist,
+                p,
+            ))
+            .child(render_new_task_field(
+                "Environment (KEY=VALUE, non-secret)",
+                &modal.env_overrides_input,
+                "SPRING_PROFILES_ACTIVE=dev",
+                modal.active_field == NewTaskField::EnvOverrides,
+                p,
+            ))
+            .child(render_new_task_field(
+                "Port offset (1..=9999)",
+                &modal.port_offset_input,
+                "auto",
+                modal.active_field == NewTaskField::PortOffset,
+                p,
+            ))
+            .child(render_new_task_field(
+                "Base port (optional, >= 1024)",
+                &modal.base_port_input,
+                "8080",
+                modal.active_field == NewTaskField::BasePort,
                 p,
             ));
 

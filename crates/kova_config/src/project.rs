@@ -170,6 +170,7 @@ impl ProjectConfig {
             .map_err(|err| ConfigError::ParseToml {
                 message: err.to_string(),
             })?;
+        crate::secret_policy::validate_no_plaintext_secrets_in_toml(&doc)?;
         let config: Self =
             toml_edit::de::from_document(doc).map_err(|err| ConfigError::Deserialize {
                 message: err.to_string(),
@@ -365,6 +366,7 @@ impl ProjectConfigDocument {
 }
 
 pub(crate) fn deserialize_project(doc: &DocumentMut) -> Result<ProjectConfig, ConfigError> {
+    crate::secret_policy::validate_no_plaintext_secrets_in_toml(doc)?;
     let config: ProjectConfig =
         toml_edit::de::from_document(doc.clone()).map_err(|err| ConfigError::Deserialize {
             message: err.to_string(),

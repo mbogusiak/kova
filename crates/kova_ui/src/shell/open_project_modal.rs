@@ -9,7 +9,7 @@
 //! saving/error state, and keyboard navigation) rendered as a centered GPUI overlay by
 //! [`render_open_project_modal`].
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -19,9 +19,11 @@ use gpui::{
     ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
     Window, div, px,
 };
+use kova_config::validate_git_remote_url_no_credentials;
 use kova_core::WorkspaceSession;
-use kova_core::project::project_display_name;
+use kova_core::project::{BuildSystemKind, project_display_name};
 use kova_theme::PluginVariant;
+use kova_tools::git::{GitRepository, WorktreeRole};
 
 use crate::controls::{Badge, Button, ControlPalette};
 use crate::theme::{KovaTheme, hsla_from_rgba};
@@ -581,6 +583,671 @@ pub(super) fn render_open_project_modal(
                 }),
         )
         .child(card)
+}
+
+// ============================================================================
+// Intent-first Add Project modal (KOVA-114)
+// ============================================================================
+
+/// Source mode for [`AddProjectModal`]: open an existing local directory or clone a Git URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AddProjectSourceMode {
+    /// Open a local project directory already on disk.
+    #[default]
+    LocalDirectory,
+    /// Clone a Git repository into a local target directory.
+    GitRepository,
+}
+
+impl AddProjectSourceMode {
+    /// Human-readable caption for the source-mode toggle.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LocalDirectory => "Local Directory",
+            Self::GitRepository => "Git Repository",
+        }
+    }
+
+    /// Toggles between [`Self::LocalDirectory`] and [`Self::GitRepository`].
+    #[must_use]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::LocalDirectory => Self::GitRepository,
+            Self::GitRepository => Self::LocalDirectory,
+        }
+    }
+}
+
+/// Active focusable field inside [`AddProjectModal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AddProjectField {
+    /// Source-mode selector (`Local Directory` vs `Git Repository`).
+    SourceMode,
+    /// Local directory path input (used in [`AddProjectSourceMode::LocalDirectory`]).
+    #[default]
+    LocalPath,
+    /// Remote Git URL input (used in [`AddProjectSourceMode::GitRepository`]).
+    GitUrl,
+    /// Destination directory for cloning (used in [`AddProjectSourceMode::GitRepository`]).
+    CloneTargetDir,
+}
+
+/// Detected stack and `main BASE` metadata shown in [`AddProjectModal`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddProjectPreview {
+    /// Display name derived from the directory or Git repository URL.
+    pub display_name: String,
+    /// Detected build system (`Gradle`, `Maven`, `Cargo`, `Flutter`, `Dart`, `Mixed`, `Unknown`).
+    pub stack: BuildSystemKind,
+    /// Human-readable stack label shown as a badge.
+    pub stack_label: &'static str,
+    /// Primary branch name for the `main BASE` worktree (e.g. `"main"`).
+    pub main_base_branch: String,
+    /// Badge caption displayed in the modal (e.g. `"main BASE"`).
+    pub main_base_badge: String,
+    /// `true` when the project is backed by a Git repository (or will be cloned from Git).
+    pub is_git_repo: bool,
+}
+
+/// Validated submission payload produced by [`AddProjectModal::try_submit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddProjectSubmit {
+    /// Selected project source mode.
+    pub mode: AddProjectSourceMode,
+    /// Validated local project root (existing directory or clone destination).
+    pub target_root: PathBuf,
+    /// Sanitized Git remote URL when `mode == AddProjectSourceMode::GitRepository`.
+    pub git_url: Option<String>,
+    /// Detected stack and `main BASE` preview metadata.
+    pub preview: AddProjectPreview,
+}
+
+/// Outcome of feeding one key to [`AddProjectModal::handle_key`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddProjectKeyOutcome {
+    /// `Esc`: close the modal without adding a project.
+    Close,
+    /// `Enter` with valid inputs: submit [`AddProjectSubmit`].
+    Submit(AddProjectSubmit),
+    /// Key was consumed (navigation, mode toggle, text edit, or inline validation error).
+    Consumed,
+    /// Key ignored.
+    Ignored,
+}
+
+/// Maps a [`BuildSystemKind`] to a concise human-readable stack badge label.
+#[must_use]
+pub const fn stack_display_label(kind: BuildSystemKind) -> &'static str {
+    match kind {
+        BuildSystemKind::Gradle => "Gradle",
+        BuildSystemKind::Maven => "Maven",
+        BuildSystemKind::Cargo => "Cargo",
+        BuildSystemKind::Flutter => "Flutter",
+        BuildSystemKind::Dart => "Dart",
+        BuildSystemKind::Mixed => "Gradle / Maven",
+        BuildSystemKind::Unknown => "Workspace",
+    }
+}
+
+/// Inspects a local directory to detect its build stack and `main BASE` Git branch.
+#[must_use]
+pub fn inspect_project_preview(root: &Path) -> AddProjectPreview {
+    let display_name = project_display_name(root);
+    let stack = BuildSystemKind::detect(root);
+    let stack_label = stack_display_label(stack);
+    let (main_base_branch, is_git_repo) = match GitRepository::discover(root) {
+        Ok(repo) => {
+            let detected_branch = repo
+                .list_worktrees()
+                .ok()
+                .and_then(|entries| {
+                    entries
+                        .into_iter()
+                        .find(|entry| entry.role == WorktreeRole::MainBase)
+                        .and_then(|entry| entry.branch().map(str::to_owned))
+                })
+                .filter(|branch| !branch.trim().is_empty())
+                .unwrap_or_else(|| "main".to_owned());
+            (detected_branch, true)
+        }
+        Err(_) => ("main".to_owned(), false),
+    };
+    let main_base_badge = format!("{main_base_branch} BASE");
+    AddProjectPreview {
+        display_name,
+        stack,
+        stack_label,
+        main_base_branch,
+        main_base_badge,
+        is_git_repo,
+    }
+}
+
+/// Headless intent-first *Add Project* modal supporting Local Directory and Git Repository
+/// onboarding (`KOVA-114`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AddProjectModal {
+    mode: AddProjectSourceMode,
+    local_path: String,
+    git_url: String,
+    clone_target_dir: String,
+    active_field: AddProjectField,
+    preview: Option<AddProjectPreview>,
+    error: Option<String>,
+}
+
+impl AddProjectModal {
+    /// Creates a new *Add Project* modal defaulting to [`AddProjectSourceMode::LocalDirectory`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            mode: AddProjectSourceMode::LocalDirectory,
+            local_path: String::new(),
+            git_url: String::new(),
+            clone_target_dir: String::new(),
+            active_field: AddProjectField::LocalPath,
+            preview: None,
+            error: None,
+        }
+    }
+
+    /// Current source mode (`LocalDirectory` or `GitRepository`).
+    #[must_use]
+    pub const fn mode(&self) -> AddProjectSourceMode {
+        self.mode
+    }
+
+    /// Local directory path buffer.
+    #[must_use]
+    pub fn local_path(&self) -> &str {
+        &self.local_path
+    }
+
+    /// Git remote URL buffer.
+    #[must_use]
+    pub fn git_url(&self) -> &str {
+        &self.git_url
+    }
+
+    /// Destination directory buffer for Git clones.
+    #[must_use]
+    pub fn clone_target_dir(&self) -> &str {
+        &self.clone_target_dir
+    }
+
+    /// Currently focused field.
+    #[must_use]
+    pub const fn active_field(&self) -> AddProjectField {
+        self.active_field
+    }
+
+    /// Latest detected stack and `main BASE` preview, if available.
+    #[must_use]
+    pub const fn preview(&self) -> Option<&AddProjectPreview> {
+        self.preview.as_ref()
+    }
+
+    /// Current inline validation error, if any.
+    #[must_use]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Switches between [`AddProjectSourceMode::LocalDirectory`] and
+    /// [`AddProjectSourceMode::GitRepository`], keeping focus on a valid field for that mode.
+    pub fn set_mode(&mut self, mode: AddProjectSourceMode) {
+        self.mode = mode;
+        self.error = None;
+        self.active_field = match mode {
+            AddProjectSourceMode::LocalDirectory => AddProjectField::LocalPath,
+            AddProjectSourceMode::GitRepository => AddProjectField::GitUrl,
+        };
+        self.refresh_preview();
+    }
+
+    /// Updates the local directory input and refreshes stack + `main BASE` preview.
+    pub fn set_local_path(&mut self, path: impl Into<String>) {
+        self.local_path = path.into();
+        self.error = None;
+        self.refresh_preview();
+    }
+
+    /// Updates the Git URL and destination directory inputs and refreshes the preview.
+    pub fn set_git_source(&mut self, url: impl Into<String>, target_dir: impl Into<String>) {
+        self.mode = AddProjectSourceMode::GitRepository;
+        self.git_url = url.into();
+        self.clone_target_dir = target_dir.into();
+        self.error = None;
+        self.refresh_preview();
+    }
+
+    /// Recomputes [`Self::preview`] from the current local directory or Git URL.
+    pub fn refresh_preview(&mut self) {
+        match self.mode {
+            AddProjectSourceMode::LocalDirectory => {
+                let trimmed = self.local_path.trim();
+                if trimmed.is_empty() || has_unsafe_path_syntax(trimmed) {
+                    self.preview = None;
+                    return;
+                }
+                let path = Path::new(trimmed);
+                if path.is_dir() {
+                    self.preview = Some(inspect_project_preview(path));
+                } else {
+                    self.preview = None;
+                }
+            }
+            AddProjectSourceMode::GitRepository => {
+                let url = self.git_url.trim();
+                if url.is_empty() {
+                    self.preview = None;
+                    return;
+                }
+                let target = self.clone_target_dir.trim();
+                let target_path = if target.is_empty() || has_unsafe_path_syntax(target) {
+                    None
+                } else {
+                    let p = Path::new(target);
+                    p.is_dir().then_some(p)
+                };
+                if let Some(existing_dir) = target_path {
+                    let mut preview = inspect_project_preview(existing_dir);
+                    preview.is_git_repo = true;
+                    self.preview = Some(preview);
+                } else {
+                    let display_name = derive_git_repo_name(url);
+                    self.preview = Some(AddProjectPreview {
+                        display_name,
+                        stack: BuildSystemKind::Unknown,
+                        stack_label: stack_display_label(BuildSystemKind::Unknown),
+                        main_base_branch: "main".to_owned(),
+                        main_base_badge: "main BASE".to_owned(),
+                        is_git_repo: true,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Validates all fields and returns [`AddProjectSubmit`] ready for host execution.
+    ///
+    /// # Errors
+    /// Returns an inline validation message when paths are unsafe/missing, the Git URL is
+    /// malformed, or embedded plaintext credentials are present in the Git URL.
+    pub fn try_submit(&mut self) -> Result<AddProjectSubmit, String> {
+        match self.mode {
+            AddProjectSourceMode::LocalDirectory => {
+                let trimmed = self.local_path.trim();
+                if trimmed.is_empty() {
+                    return self.fail("Local project directory is required");
+                }
+                if has_unsafe_path_syntax(trimmed) {
+                    return self.fail("Project path must not contain `..` traversal or NUL bytes");
+                }
+                let path = PathBuf::from(trimmed);
+                if !path.is_dir() {
+                    return self.fail(format!("Directory does not exist: {}", path.display()));
+                }
+                let preview = inspect_project_preview(&path);
+                self.preview = Some(preview.clone());
+                self.error = None;
+                Ok(AddProjectSubmit {
+                    mode: AddProjectSourceMode::LocalDirectory,
+                    target_root: path,
+                    git_url: None,
+                    preview,
+                })
+            }
+            AddProjectSourceMode::GitRepository => {
+                let url = self.git_url.trim().to_owned();
+                if url.is_empty() {
+                    return self.fail("Git repository URL is required");
+                }
+                if url.chars().any(char::is_whitespace) {
+                    return self.fail("Git repository URL must not contain whitespace");
+                }
+                if !is_supported_git_url(&url) {
+                    return self.fail(
+                        "Unsupported Git URL (expected https://, ssh://, git://, file://, or git@host:repo)",
+                    );
+                }
+                if let Err(err) = validate_git_remote_url_no_credentials(&url) {
+                    return self.fail(err.to_string());
+                }
+                let target = self.clone_target_dir.trim().to_owned();
+                if target.is_empty() {
+                    return self.fail("Target clone directory is required");
+                }
+                if has_unsafe_path_syntax(&target) {
+                    return self
+                        .fail("Target directory must not contain `..` traversal or NUL bytes");
+                }
+                let target_root = PathBuf::from(&target);
+                self.refresh_preview();
+                let preview = self.preview.clone().unwrap_or_else(|| AddProjectPreview {
+                    display_name: derive_git_repo_name(&url),
+                    stack: BuildSystemKind::Unknown,
+                    stack_label: stack_display_label(BuildSystemKind::Unknown),
+                    main_base_branch: "main".to_owned(),
+                    main_base_badge: "main BASE".to_owned(),
+                    is_git_repo: true,
+                });
+                self.error = None;
+                Ok(AddProjectSubmit {
+                    mode: AddProjectSourceMode::GitRepository,
+                    target_root,
+                    git_url: Some(url),
+                    preview,
+                })
+            }
+        }
+    }
+
+    /// Handles a keyboard event inside [`AddProjectModal`].
+    pub fn handle_key(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        shift: bool,
+    ) -> AddProjectKeyOutcome {
+        match key {
+            "escape" => AddProjectKeyOutcome::Close,
+            "enter" => match self.try_submit() {
+                Ok(submit) => AddProjectKeyOutcome::Submit(submit),
+                Err(_) => AddProjectKeyOutcome::Consumed,
+            },
+            "tab" => {
+                self.cycle_field(!shift);
+                AddProjectKeyOutcome::Consumed
+            }
+            "left" | "right" if self.active_field == AddProjectField::SourceMode => {
+                self.set_mode(self.mode.toggled());
+                self.active_field = AddProjectField::SourceMode;
+                AddProjectKeyOutcome::Consumed
+            }
+            "backspace" => {
+                if let Some(target) = self.active_text_mut() {
+                    target.pop();
+                    self.error = None;
+                    self.refresh_preview();
+                    AddProjectKeyOutcome::Consumed
+                } else {
+                    AddProjectKeyOutcome::Ignored
+                }
+            }
+            _ => {
+                if let Some(ch) = key_char
+                    && !ch.is_empty()
+                    && !ch.chars().any(char::is_control)
+                    && let Some(target) = self.active_text_mut()
+                {
+                    target.push_str(ch);
+                    self.error = None;
+                    self.refresh_preview();
+                    AddProjectKeyOutcome::Consumed
+                } else {
+                    AddProjectKeyOutcome::Ignored
+                }
+            }
+        }
+    }
+
+    fn fields_for_mode(&self) -> &'static [AddProjectField] {
+        match self.mode {
+            AddProjectSourceMode::LocalDirectory => {
+                &[AddProjectField::SourceMode, AddProjectField::LocalPath]
+            }
+            AddProjectSourceMode::GitRepository => &[
+                AddProjectField::SourceMode,
+                AddProjectField::GitUrl,
+                AddProjectField::CloneTargetDir,
+            ],
+        }
+    }
+
+    fn cycle_field(&mut self, forward: bool) {
+        let fields = self.fields_for_mode();
+        let idx = fields
+            .iter()
+            .position(|&f| f == self.active_field)
+            .unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % fields.len()
+        } else {
+            (idx + fields.len() - 1) % fields.len()
+        };
+        self.active_field = fields[next];
+    }
+
+    fn active_text_mut(&mut self) -> Option<&mut String> {
+        match self.active_field {
+            AddProjectField::SourceMode => None,
+            AddProjectField::LocalPath => Some(&mut self.local_path),
+            AddProjectField::GitUrl => Some(&mut self.git_url),
+            AddProjectField::CloneTargetDir => Some(&mut self.clone_target_dir),
+        }
+    }
+
+    fn fail<T>(&mut self, msg: impl Into<String>) -> Result<T, String> {
+        let message = msg.into();
+        self.error = Some(message.clone());
+        Err(message)
+    }
+}
+
+fn has_unsafe_path_syntax(raw: &str) -> bool {
+    raw.contains('\0')
+        || Path::new(raw)
+            .components()
+            .any(|component| component == Component::ParentDir)
+}
+
+fn is_supported_git_url(url: &str) -> bool {
+    url.starts_with("https://")
+        || url.starts_with("http://")
+        || url.starts_with("ssh://")
+        || url.starts_with("git://")
+        || url.starts_with("file://")
+        || (url.starts_with("git@") && url.contains(':'))
+}
+
+fn derive_git_repo_name(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    let tail = trimmed.rsplit(['/', ':']).next().unwrap_or("project");
+    let stripped = tail.strip_suffix(".git").unwrap_or(tail);
+    if stripped.is_empty() {
+        "project".to_owned()
+    } else {
+        stripped.to_owned()
+    }
+}
+
+/// Renders [`AddProjectModal`] as a centered GPUI modal overlay reusing the Open Project visual
+/// surface (`KOVA-114`).
+#[must_use]
+#[allow(
+    clippy::too_many_lines,
+    reason = "declarative Add Project modal layout mirroring OpenProjectModal"
+)]
+pub fn render_add_project_modal(modal: &AddProjectModal, theme: &KovaTheme) -> Stateful<Div> {
+    let cp = ControlPalette::from_theme(theme);
+    let elevated = hsla_from_rgba(theme.surfaces().elevated);
+    let border_strong = hsla_from_rgba(theme.borders().island);
+    let border_subtle = hsla_from_rgba(theme.borders().subtle);
+    let mut backdrop = hsla_from_rgba(theme.surfaces().overlay);
+    backdrop.a = backdrop.a.min(0.55);
+
+    let mut card = div()
+        .id("add-project-card")
+        .w(px(MODAL_WIDTH_PX))
+        .max_w_full()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .p(px(16.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(border_strong)
+        .bg(elevated)
+        .shadow_lg()
+        .occlude()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(cp.text)
+                        .child("Add Project"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(cp.text_secondary)
+                        .child(format!("Source: {}", modal.mode().label())),
+                ),
+        );
+
+    match modal.mode() {
+        AddProjectSourceMode::LocalDirectory => {
+            card = card.child(render_add_project_input_row(
+                "Local directory",
+                modal.local_path(),
+                "/path/to/project",
+                modal.active_field() == AddProjectField::LocalPath,
+                &cp,
+                border_subtle,
+            ));
+        }
+        AddProjectSourceMode::GitRepository => {
+            card = card
+                .child(render_add_project_input_row(
+                    "Git repository URL",
+                    modal.git_url(),
+                    "https://github.com/org/repo.git",
+                    modal.active_field() == AddProjectField::GitUrl,
+                    &cp,
+                    border_subtle,
+                ))
+                .child(render_add_project_input_row(
+                    "Clone target directory",
+                    modal.clone_target_dir(),
+                    "/path/to/workspace/repo",
+                    modal.active_field() == AddProjectField::CloneTargetDir,
+                    &cp,
+                    border_subtle,
+                ));
+        }
+    }
+
+    if let Some(preview) = modal.preview() {
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(border_subtle)
+                .bg(cp.input)
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cp.text)
+                        .child(preview.display_name.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(Badge::new(preview.stack_label, PluginVariant::Primary).render(&cp))
+                        .child(
+                            Badge::new(preview.main_base_badge.clone(), PluginVariant::Muted)
+                                .render(&cp),
+                        ),
+                ),
+        );
+    }
+
+    if let Some(error) = modal.error() {
+        card = card.child(
+            div()
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(cp.danger.border)
+                .bg(cp.danger.subtle_bg)
+                .text_size(px(11.5))
+                .text_color(cp.danger.subtle_fg)
+                .child(error.to_owned()),
+        );
+    }
+
+    div()
+        .id("add-project-overlay")
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(backdrop)
+        .child(card)
+}
+
+fn render_add_project_input_row(
+    label: &'static str,
+    value: &str,
+    placeholder: &'static str,
+    focused: bool,
+    cp: &ControlPalette,
+    border_subtle: gpui::Hsla,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(cp.text_secondary)
+                .child(label),
+        )
+        .child(
+            div()
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if focused { cp.focus } else { border_subtle })
+                .bg(cp.input)
+                .flex()
+                .items_center()
+                .text_size(px(12.0))
+                .text_color(if value.is_empty() {
+                    cp.text_muted
+                } else {
+                    cp.text
+                })
+                .child(if value.is_empty() {
+                    placeholder.to_owned()
+                } else {
+                    value.to_owned()
+                }),
+        )
 }
 
 #[cfg(test)]

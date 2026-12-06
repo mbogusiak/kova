@@ -291,6 +291,10 @@ fn shortcuts_cmd_n_and_cmd_j_and_modals_emit_exact_commands() {
             branch: "feat/KOVA-097".to_owned(),
             base: Some("main".to_owned()),
             agent_provider: None,
+            symlink_allowlist: Vec::new(),
+            env_overrides: std::collections::BTreeMap::new(),
+            port_offset: None,
+            base_port: None,
         })
     );
     assert_eq!(modal.handle_key("escape", None), NewTaskKeyOutcome::Close);

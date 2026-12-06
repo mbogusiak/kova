@@ -91,6 +91,10 @@ fn make_blocked_session(
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "end-to-end two-project blocked-queue routing test"
+)]
 fn cross_project_blocked_queue_activates_exact_project_worktree_and_session() {
     let temp = TempDir::new().unwrap();
     let paths = KovaPaths::from_roots(
@@ -115,6 +119,10 @@ fn cross_project_blocked_queue_activates_exact_project_worktree_and_session() {
             branch: "feat/shared-task".to_owned(),
             base: Some("main".to_owned()),
             agent_provider: None,
+            symlink_allowlist: Vec::new(),
+            env_overrides: std::collections::BTreeMap::new(),
+            port_offset: None,
+            base_port: None,
         })
         .unwrap();
     let WorktreeUiDispatchOutcome::WorktreeCreated {
@@ -133,6 +141,10 @@ fn cross_project_blocked_queue_activates_exact_project_worktree_and_session() {
             branch: "feat/shared-task".to_owned(),
             base: Some("main".to_owned()),
             agent_provider: None,
+            symlink_allowlist: Vec::new(),
+            env_overrides: std::collections::BTreeMap::new(),
+            port_offset: None,
+            base_port: None,
         })
         .unwrap();
     let WorktreeUiDispatchOutcome::WorktreeCreated {
@@ -246,6 +258,10 @@ fn finish_cleanup_enforces_dirty_confirmation_and_returns_to_main_base() {
             branch: "feat/cleanup-test".to_owned(),
             base: Some("main".to_owned()),
             agent_provider: None,
+            symlink_allowlist: Vec::new(),
+            env_overrides: std::collections::BTreeMap::new(),
+            port_offset: None,
+            base_port: None,
         })
         .unwrap();
     let WorktreeUiDispatchOutcome::WorktreeCreated { active, .. } = created else {
@@ -318,6 +334,10 @@ fn finish_local_merge_merges_clean_task_branch_into_main_base() {
             branch: "feat/merge-me".to_owned(),
             base: Some("main".to_owned()),
             agent_provider: None,
+            symlink_allowlist: Vec::new(),
+            env_overrides: std::collections::BTreeMap::new(),
+            port_offset: None,
+            base_port: None,
         })
         .unwrap();
     let WorktreeUiDispatchOutcome::WorktreeCreated { active, .. } = created else {
