@@ -22,7 +22,8 @@ pub use bottom_panel::{
 };
 pub use focus::{
     Direction, DockRestoreSnapshot, FocusModeVariant, FocusTilingController, FocusToggle,
-    LayoutDensity, LayoutRect, compute_region_rects, find_neighbor_pane, region_visible,
+    LayoutDensity, LayoutRect, TITLEBAR_HEIGHT_PX, WORKTREE_BAR_HEIGHT_PX, compute_region_rects,
+    find_neighbor_pane, region_visible,
 };
 pub use layout::{
     DockLayoutState, DockSide, DockToolId, FocusedRegion, LEFT_STRIPE_BOTTOM_TOOLS,

@@ -137,6 +137,13 @@ impl WorkspaceShell {
             cx.notify();
             return;
         }
+        if self.worktree_bar.set_project(active.project_id.clone()) {
+            self.finish_menu.reset();
+            self.new_task_modal = None;
+        } else {
+            self.worktree_bar.close_item_menu();
+            self.finish_menu.close();
+        }
 
         // Snapshot outgoing worktree state without touching dock drawer modes.
         if let Some(prev_key) = self.active_worktree.take() {

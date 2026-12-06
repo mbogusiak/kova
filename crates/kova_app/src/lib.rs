@@ -24,6 +24,7 @@ pub mod theme_watch;
 pub mod typescript_lsp;
 pub mod updater;
 pub mod worktree;
+pub mod worktree_ui;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
@@ -41,8 +42,10 @@ use gpui::{
 use kova_config::KovaPaths;
 use kova_ui::settings::{SettingsWriteRequest, SettingsWriteSink};
 use kova_ui::{
-    KovaTheme, ProjectHostCommand, ProjectHostSink, SaveRequest, SaveSink, StartupMetrics,
-    StatusKind, UpdateHostCommand, UpdateHostSink, WorkspaceShell, canonicalize_or_raw,
+    BlockedQueueSnapshot, FinishOperationResult, KovaTheme, ProjectHostCommand, ProjectHostSink,
+    SaveRequest, SaveSink, StartupMetrics, StatusKind, UpdateHostCommand, UpdateHostSink,
+    WorkspaceShell, WorktreeBarSnapshot, WorktreeHostCommand, WorktreeHostSink,
+    canonicalize_or_raw,
 };
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{mpsc, oneshot};
@@ -292,6 +295,12 @@ pub enum AppEvent {
         /// Edits and optional status message.
         outcome: kova_ui::QuickFixExecuteOutcome,
     },
+    /// Updated per-project worktree top-bar snapshot (`KOVA-097`).
+    WorktreeBarUpdated(WorktreeBarSnapshot),
+    /// Updated global cross-project `Blocked` agent queue snapshot (`KOVA-097`).
+    BlockedQueueUpdated(BlockedQueueSnapshot),
+    /// Completed `Finish` menu operation (`KOVA-097`).
+    FinishOperationCompleted(FinishOperationResult),
 }
 
 /// Process-wide events independent of any single window's lifetime (`KOVA-054`).
@@ -325,6 +334,13 @@ pub enum ProcessEvent {
     UpdateHost(UpdateHostCommand),
     /// Background self-update worker progress or completion event (`KOVA-072`).
     UpdateWorker(updater::UpdateWorkerEvent),
+    /// A window emitted a worktree top-bar, blocked queue, or finish command (`KOVA-097`).
+    WorktreeHost {
+        /// Identifier of the originating window, if known.
+        source_window: Option<WindowId>,
+        /// Command to execute.
+        command: WorktreeHostCommand,
+    },
 }
 
 /// One registered workspace window and its dedicated event channel (`KOVA-054`).
@@ -714,6 +730,8 @@ pub(crate) struct AppHostState {
     pub(crate) session_writer: SessionWriteHandle,
     /// Process-wide self-update controller (`KOVA-072`).
     pub(crate) update_controller: updater::UpdateController,
+    /// Headless coordinator for worktree top bar, blocked queue, and finish actions (`KOVA-097`).
+    pub(crate) worktree_coordinator: worktree_ui::WorktreeUiCoordinator,
 }
 
 impl gpui::Global for AppHostState {}
@@ -1037,6 +1055,30 @@ pub fn handle_app_event(
         AppEvent::QuickFixExecuted { outcome } => {
             shell.apply_quick_fix_executed(outcome, window, cx);
         }
+        event @ (AppEvent::WorktreeBarUpdated(_)
+        | AppEvent::BlockedQueueUpdated(_)
+        | AppEvent::FinishOperationCompleted(_)) => {
+            apply_worktree_app_event(shell, event, cx);
+        }
+    }
+}
+
+fn apply_worktree_app_event(
+    shell: &mut WorkspaceShell,
+    event: AppEvent,
+    cx: &mut gpui::Context<'_, WorkspaceShell>,
+) {
+    match event {
+        AppEvent::WorktreeBarUpdated(snapshot) => {
+            shell.apply_worktree_bar_snapshot(snapshot, cx);
+        }
+        AppEvent::BlockedQueueUpdated(snapshot) => {
+            shell.apply_blocked_queue_snapshot(snapshot, cx);
+        }
+        AppEvent::FinishOperationCompleted(result) => {
+            shell.apply_finish_result(&result, cx);
+        }
+        _ => {}
     }
 }
 
@@ -1140,6 +1182,10 @@ fn handle_process_event(event: ProcessEvent, cx: &mut App) {
         }
         ProcessEvent::UpdateHost(command) => updater::handle_update_command(command, cx),
         ProcessEvent::UpdateWorker(worker_event) => updater::handle_worker_event(worker_event, cx),
+        ProcessEvent::WorktreeHost {
+            source_window,
+            command,
+        } => handle_worktree_host_command(source_window, command, cx),
     }
 }
 
@@ -1361,6 +1407,134 @@ fn window_project_host_sink(
     })
 }
 
+fn window_worktree_host_sink(
+    process_tx: mpsc::UnboundedSender<ProcessEvent>,
+    window_id: Arc<OnceLock<WindowId>>,
+) -> WorktreeHostSink {
+    Arc::new(move |command| {
+        drop(process_tx.send(ProcessEvent::WorktreeHost {
+            source_window: window_id.get().copied(),
+            command,
+        }));
+    })
+}
+
+fn handle_worktree_host_command(
+    source_window: Option<WindowId>,
+    command: WorktreeHostCommand,
+    cx: &mut App,
+) {
+    let outcome = cx
+        .global_mut::<AppHostState>()
+        .worktree_coordinator
+        .handle_command(command);
+    let blocked_snapshot = cx
+        .global::<AppHostState>()
+        .worktree_coordinator
+        .build_blocked_queue_snapshot();
+
+    let target_window_for = |project_root: &Path, cx: &mut App| {
+        find_window_by_project_root(project_root, cx).or_else(|| {
+            source_window
+                .and_then(|id| {
+                    cx.global::<AppHostState>()
+                        .registry
+                        .slots()
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| s.window)
+                })
+                .or_else(|| resolve_target_window(cx).map(|(w, _)| w))
+        })
+    };
+
+    match outcome {
+        Ok(
+            worktree_ui::WorktreeUiDispatchOutcome::Activated {
+                active,
+                bar_snapshot,
+            }
+            | worktree_ui::WorktreeUiDispatchOutcome::WorktreeCreated {
+                active,
+                bar_snapshot,
+            },
+        ) => {
+            if let Some(window) = target_window_for(&active.project_root, cx) {
+                drop(window.update(cx, |shell, window, cx| {
+                    shell.activate_worktree_context(&active, window, cx);
+                    shell.apply_worktree_bar_snapshot(bar_snapshot, cx);
+                }));
+            }
+        }
+        Ok(worktree_ui::WorktreeUiDispatchOutcome::FocusTerminal { active }) => {
+            if let Some(window) = target_window_for(&active.project_root, cx) {
+                drop(window.update(cx, |shell, window, cx| {
+                    shell.activate_worktree_context(&active, window, cx);
+                }));
+            }
+        }
+        Ok(worktree_ui::WorktreeUiDispatchOutcome::BlockedTargetActivated {
+            active,
+            bar_snapshot,
+            ..
+        }) => {
+            if let Some(window) = target_window_for(&active.project_root, cx) {
+                drop(window.update(cx, |shell, window, cx| {
+                    window.activate_window();
+                    shell.activate_worktree_context(&active, window, cx);
+                    shell.apply_worktree_bar_snapshot(bar_snapshot, cx);
+                }));
+            }
+        }
+        Ok(worktree_ui::WorktreeUiDispatchOutcome::FinishCompleted {
+            result,
+            active,
+            bar_snapshot,
+        }) => {
+            let root = active.as_ref().map(|a| a.project_root.as_path());
+            let target = if let Some(r) = root {
+                target_window_for(r, cx)
+            } else {
+                resolve_target_window(cx).map(|(w, _)| w)
+            };
+            if let Some(window) = target {
+                drop(window.update(cx, |shell, window, cx| {
+                    if let Some(active) = &active {
+                        shell.activate_worktree_context(active, window, cx);
+                    }
+                    shell.apply_worktree_bar_snapshot(bar_snapshot, cx);
+                    shell.apply_finish_result(&result, cx);
+                }));
+            }
+        }
+        Err(err) => {
+            if let Some((window, _)) = resolve_target_window(cx) {
+                drop(window.update(cx, |shell, _, cx| {
+                    shell.set_notice(StatusKind::Error, err.to_string(), cx);
+                }));
+            }
+        }
+    }
+
+    broadcast_blocked_queue_snapshot(&blocked_snapshot, cx);
+}
+
+fn broadcast_blocked_queue_snapshot(snapshot: &BlockedQueueSnapshot, cx: &mut App) {
+    let windows: Vec<WindowHandle<WorkspaceShell>> = cx
+        .global::<AppHostState>()
+        .registry
+        .slots()
+        .iter()
+        .map(|s| s.window)
+        .collect();
+    for window in windows {
+        let snap = snapshot.clone();
+        drop(window.update(cx, |shell, _, cx| {
+            shell.apply_blocked_queue_snapshot(snap, cx);
+        }));
+    }
+}
+
 fn attach_session_close_hook(
     window: &gpui::Window,
     shell_view: gpui::Entity<WorkspaceShell>,
@@ -1399,6 +1573,8 @@ pub fn open_workspace_window(
     let source_window_id = Arc::new(OnceLock::new());
     let project_host_sink =
         window_project_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
+    let worktree_host_sink =
+        window_worktree_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
     let update_host_sink: UpdateHostSink = Arc::new(move |cmd| {
         drop(process_tx.send(ProcessEvent::UpdateHost(cmd)));
     });
@@ -1423,6 +1599,7 @@ pub fn open_workspace_window(
                     &events_for_shell,
                     project_host_sink,
                     update_host_sink,
+                    worktree_host_sink,
                 );
                 shell.set_recent_projects(recent_projects, cx);
                 shell.apply_update_state(update_state, false, cx);
@@ -1539,6 +1716,16 @@ fn init_app_globals(
     kova_ui::editor::actions::bind_default_keys(cx);
     kova_ui::git::bind_default_keys(cx);
 
+    let paths = config_dir_override
+        .as_ref()
+        .map_or_else(KovaPaths::resolve, |dir| {
+            KovaPaths::from_roots(dir.clone(), dir.join("data"), dir.join("cache"))
+        })
+        .unwrap_or_else(|_| {
+            let base = std::env::temp_dir().join("kova");
+            KovaPaths::from_roots(base.join("config"), base.join("data"), base.join("cache"))
+                .unwrap_or_else(|_| unreachable!("temp_dir paths are absolute"))
+        });
     cx.set_global(AppHostState {
         runtime: runtime_handle.clone(),
         process_tx: process_tx.clone(),
@@ -1548,6 +1735,10 @@ fn init_app_globals(
         config_dir_override,
         session_writer,
         update_controller: updater::UpdateController::new(),
+        worktree_coordinator: worktree_ui::WorktreeUiCoordinator::new(
+            kova_core::WorkspaceContexts::default(),
+            paths,
+        ),
     });
 
     cx.on_window_closed(|cx| {
@@ -1599,6 +1790,8 @@ fn launch_initial_app(
     let source_window_id = Arc::new(OnceLock::new());
     let project_host_sink =
         window_project_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
+    let worktree_host_sink =
+        window_worktree_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
     let process_for_updates = process_tx.clone();
     let update_host_sink: UpdateHostSink = Arc::new(move |cmd| {
         drop(process_for_updates.send(ProcessEvent::UpdateHost(cmd)));
@@ -1628,6 +1821,7 @@ fn launch_initial_app(
                 &events_for_shell,
                 project_host_sink,
                 update_host_sink,
+                worktree_host_sink,
             );
             match project_root {
                 Some(root) => shell.with_project_root(root),
@@ -1735,6 +1929,7 @@ fn install_shell_sinks(
     events: &mpsc::UnboundedSender<AppEvent>,
     project_host_sink: ProjectHostSink,
     update_host_sink: UpdateHostSink,
+    worktree_host_sink: WorktreeHostSink,
 ) {
     shell.set_save_sink(save_sink(runtime.clone(), events.clone()));
     shell.set_settings_sink(settings_write_sink(runtime, events.clone()));
@@ -1780,6 +1975,7 @@ fn install_shell_sinks(
     shell.set_quick_fix_execute_sink(quick_fix_execute_sink);
     shell.set_project_host_sink(project_host_sink);
     shell.set_update_host_sink(update_host_sink);
+    shell.set_worktree_host_sink(worktree_host_sink);
 }
 
 fn default_window_options(cx: &App) -> WindowOptions {
