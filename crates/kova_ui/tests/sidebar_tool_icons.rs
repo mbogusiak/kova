@@ -1,5 +1,5 @@
-//! Integration tests for the `IntelliJ` New UI sidebar vector icons, stripe layout,
-//! and hover tooltips (`KOVA-059`).
+//! Integration tests for the `IntelliJ` New UI sidebar vector icons, Project Rail layout,
+//! and hover tooltips (`KOVA-059` / `KOVA-096`).
 
 use std::sync::Arc;
 
@@ -13,34 +13,28 @@ use kova_ui::dock::{
 use kova_ui::{KovaTheme, hsla_from_rgba};
 
 #[test]
-fn stripe_rails_include_debug_and_preserve_island_geometry() {
-    assert!(LEFT_STRIPE_TOP_TOOLS.contains(&DockToolId::Debug));
+fn stripe_rails_expose_left_modes_and_preserve_island_geometry() {
     assert_eq!(
         LEFT_STRIPE_TOP_TOOLS,
         [
             DockToolId::Project,
             DockToolId::Commit,
-            DockToolId::Run,
-            DockToolId::Debug,
+            DockToolId::Database
         ]
     );
     assert_eq!(
         LEFT_STRIPE_BOTTOM_TOOLS,
         [
+            DockToolId::Run,
+            DockToolId::Debug,
             DockToolId::Problems,
             DockToolId::Tests,
             DockToolId::Terminal,
+            DockToolId::DatabaseResults,
         ]
     );
-    assert_eq!(
-        RIGHT_STRIPE_TOP_TOOLS,
-        [
-            DockToolId::Structure,
-            DockToolId::Database,
-            DockToolId::BuildTools,
-        ]
-    );
-    assert_eq!(RIGHT_STRIPE_BOTTOM_TOOLS, [DockToolId::DatabaseResults]);
+    assert_eq!(RIGHT_STRIPE_TOP_TOOLS.as_slice(), []);
+    assert_eq!(RIGHT_STRIPE_BOTTOM_TOOLS.as_slice(), []);
 
     let mut layout = DockLayoutState::default();
     layout.toggle_tool(DockToolId::Debug, PaneId(1));
@@ -49,16 +43,17 @@ fn stripe_rails_include_debug_and_preserve_island_geometry() {
     assert!(layout.is_tool_active(DockToolId::Debug));
 
     layout.toggle_tool(DockToolId::Database, PaneId(1));
-    assert_eq!(layout.right_open, Some(DockToolId::Database));
-    assert_eq!(DockToolId::Database.side(), DockSide::Right);
+    assert_eq!(layout.left_open, Some(DockToolId::Database));
+    assert_eq!(layout.right_open, None);
+    assert_eq!(DockToolId::Database.side(), DockSide::Left);
 
     layout.toggle_tool(DockToolId::Structure, PaneId(1));
     assert_eq!(layout.right_open, Some(DockToolId::Structure));
     assert_eq!(DockToolId::Structure.side(), DockSide::Right);
 
+    // BuildTools is hosted in the center editor pane and never opens a dock column.
     layout.toggle_tool(DockToolId::BuildTools, PaneId(1));
-    assert_eq!(layout.right_open, Some(DockToolId::BuildTools));
-    assert_eq!(DockToolId::BuildTools.side(), DockSide::Right);
+    assert_eq!(layout.right_open, Some(DockToolId::Structure));
 
     let split = SplitTree::new(PaneId(1));
     let rects = compute_region_rects(

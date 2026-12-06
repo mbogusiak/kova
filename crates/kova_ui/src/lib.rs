@@ -49,12 +49,14 @@ pub use debugger::{
 };
 pub use dock::{
     BadgeVariant, BottomPanelModel, BottomTab, BuildLogKind, BuildLogLine, BuildRunStatus,
-    DockLayoutState, DockSide, DockToolId, FileIconKind, FocusedRegion, PaneId, PaneRect,
-    ProblemEntry, ProblemRow, ProblemSeverity, ProjectNode, ProjectNodeKind, ProjectTreeModel,
-    RunDebugActionAvailability, RunDebugWidgetAction, SplitAxis, SplitTree, StatusBarState,
-    StructureModel, StructureSymbolItem, TabBarRunContext, TabBarRunWidgetModel, TabGroupModel,
-    TabId, TabItem, TreeActivation, VimModeBadge, WorktreeDocumentEntry, WorktreeEditorManager,
-    WorktreeEditorState, format_breadcrumb_label,
+    DockLayoutState, DockSide, DockToolId, FileIconKind, FocusedRegion, LeftPanelMode,
+    PROJECT_BADGE_SIZE_PX, PROJECT_RAIL_WIDTH_PX, PROJECT_TILE_SIZE_PX, PaneId, PaneRect,
+    ProblemEntry, ProblemRow, ProblemSeverity, ProjectHealthStatus, ProjectNode, ProjectNodeKind,
+    ProjectRailEntry, ProjectRailModel, ProjectRailTooltip, ProjectRailTooltipSummary,
+    ProjectTreeModel, RunDebugActionAvailability, RunDebugWidgetAction, SplitAxis, SplitTree,
+    StatusBarState, StructureModel, StructureSymbolItem, TabBarRunContext, TabBarRunWidgetModel,
+    TabGroupModel, TabId, TabItem, TreeActivation, VimModeBadge, WorktreeDocumentEntry,
+    WorktreeEditorManager, WorktreeEditorState, format_breadcrumb_label,
 };
 pub use document::{
     CompletionOutcome, CompletionRequest, CompletionSink, DefinitionOutcome, DefinitionRequest,
@@ -75,15 +77,17 @@ pub use git::{
 pub use markdown_preview::{MarkdownPreviewEvent, MarkdownPreviewView};
 pub use plugin_ui::{PluginToolWindow, PluginUiEventSink};
 pub use shell::{
-    BuildEvent, BuildRunRequest, BuildRunSink, CancelRunKind, CancelRunRequest, CancelRunSink,
-    NewEntryKind, NewItemKeyOutcome, NewProjectItemState, OpenProjectButton, OpenProjectDirtyEntry,
-    OpenProjectKeyOutcome, OpenProjectModal, OpenProjectModalMode, OpenProjectRequestOutcome,
-    PendingProjectSwitch, ProjectDropdownAction, ProjectDropdownKeyOutcome, ProjectDropdownModel,
-    ProjectDropdownRow, ProjectHostCommand, ProjectHostSink, ProjectRunRequest, ProjectRunSink,
-    RestoredSessionTab, StartupMetrics, SwitchProjectError, SwitchProjectMode, UpdateBannerAction,
-    UpdateFailureKind, UpdateHostCommand, UpdateHostSink, UpdateKeyOutcome, UpdateModalButton,
-    UpdateModalModel, UpdateUiState, WorkspaceShell, canonicalize_or_raw,
-    create_project_item_on_disk, format_bytes, paths_match,
+    BUILD_TOOLS_ACTION_TITLE, BUILD_TOOLS_TAB_KEY, BUILD_TOOLS_TAB_TITLE, BuildEvent,
+    BuildRunRequest, BuildRunSink, BuildToolRow, BuildToolsEntryPoint, BuildToolsState,
+    CancelRunKind, CancelRunRequest, CancelRunSink, NewEntryKind, NewItemKeyOutcome,
+    NewProjectItemState, OpenProjectButton, OpenProjectDirtyEntry, OpenProjectKeyOutcome,
+    OpenProjectModal, OpenProjectModalMode, OpenProjectRequestOutcome, PendingProjectSwitch,
+    ProjectDropdownAction, ProjectDropdownKeyOutcome, ProjectDropdownModel, ProjectDropdownRow,
+    ProjectHostCommand, ProjectHostSink, ProjectRunRequest, ProjectRunSink, RestoredSessionTab,
+    StartupMetrics, SwitchProjectError, SwitchProjectMode, UpdateBannerAction, UpdateFailureKind,
+    UpdateHostCommand, UpdateHostSink, UpdateKeyOutcome, UpdateModalButton, UpdateModalModel,
+    UpdateUiState, WorkspaceShell, canonicalize_or_raw, create_project_item_on_disk, format_bytes,
+    open_build_tools_in_center_tabs, paths_match,
 };
 pub use terminal::{TerminalDock, TerminalLaunch, TerminalView};
 pub use test_runner::{TestRunRequest, TestRunSink, TestRunnerAction, TestRunnerModel};

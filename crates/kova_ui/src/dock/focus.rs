@@ -6,6 +6,7 @@
 //! picks the island to focus for a directional shortcut.
 
 use crate::dock::layout::{DockLayoutState, DockToolId, FocusedRegion};
+use crate::dock::project_rail::PROJECT_RAIL_WIDTH_PX;
 use crate::dock::split::{PaneId, PaneRect, SplitTree};
 
 /// Axis-aligned island rectangle in logical window pixels.
@@ -15,10 +16,10 @@ pub type LayoutRect = PaneRect;
 pub const TITLEBAR_HEIGHT_PX: f32 = 36.0;
 /// Height of the status bar island in logical pixels.
 pub const STATUSBAR_HEIGHT_PX: f32 = 28.0;
-/// Width of the left tool window stripe in logical pixels.
-pub const LEFT_STRIPE_WIDTH_PX: f32 = 32.0;
-/// Width of the right tool window stripe in logical pixels.
-pub const RIGHT_STRIPE_WIDTH_PX: f32 = 30.0;
+/// Width of the left Project Rail in logical pixels (`48 px`, `KOVA-096`).
+pub const LEFT_STRIPE_WIDTH_PX: f32 = PROJECT_RAIL_WIDTH_PX;
+/// Width of the right tool window stripe (`0 px` — removed in `KOVA-096`).
+pub const RIGHT_STRIPE_WIDTH_PX: f32 = 0.0;
 
 /// Tolerance used when comparing island edges (sub-pixel rounding of flex layout).
 const EDGE_EPSILON_PX: f32 = 0.5;
@@ -320,7 +321,9 @@ pub fn compute_region_rects(
     let mut right = (viewport_width - margin).max(left);
     if stripes_visible {
         left += LEFT_STRIPE_WIDTH_PX + gap;
-        right -= RIGHT_STRIPE_WIDTH_PX + gap;
+        if RIGHT_STRIPE_WIDTH_PX > 0.0 {
+            right -= RIGHT_STRIPE_WIDTH_PX + gap;
+        }
     }
 
     let mut out = Vec::with_capacity(split_tree.pane_count() + 3);

@@ -2072,7 +2072,7 @@ pub(crate) fn render_header_database_icon(color: Hsla) -> AnyElement {
 // ---------------------------------------------------------------------------
 
 impl WorkspaceShell {
-    /// Handles keyboard input when the right `Database` dock owns focus.
+    /// Handles keyboard input when the left `Database` mode owns focus.
     pub(crate) fn handle_database_key(
         &mut self,
         keystroke: &Keystroke,
@@ -2102,7 +2102,7 @@ impl WorkspaceShell {
 
     pub(super) fn hide_database_dock(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.db_explorer.set_filter_active(false);
-        if self.dock_layout.right_open == Some(DockToolId::Database) {
+        if self.dock_layout.left_open == Some(DockToolId::Database) {
             self.dock_layout
                 .toggle_tool(DockToolId::Database, self.active_pane());
         }
@@ -2118,7 +2118,7 @@ impl WorkspaceShell {
     ) {
         self.db_explorer.set_filter_active(false);
         self.db_explorer.select_index(row);
-        self.focus_dock(FocusedRegion::StructureDock, window, cx);
+        self.focus_dock(FocusedRegion::ProjectDock, window, cx);
         let Some(entry) = self.db_explorer.visible_rows().get(row).cloned() else {
             return;
         };
@@ -2347,7 +2347,7 @@ impl WorkspaceShell {
             .cursor_text()
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.db_explorer.set_filter_active(true);
-                this.focus_dock(FocusedRegion::StructureDock, window, cx);
+                this.focus_dock(FocusedRegion::ProjectDock, window, cx);
                 cx.notify();
             }))
             .child(render_search_icon(p.text_muted))
@@ -2395,7 +2395,7 @@ impl WorkspaceShell {
         let cp = ControlPalette::from_theme(theme);
         let icons = DbIconPalette::from_theme(theme);
         let selected = self.db_explorer.selected_index();
-        let dock_focused = self.dock_layout.focused == FocusedRegion::StructureDock;
+        let dock_focused = self.dock_layout.focused == FocusedRegion::ProjectDock;
         let show_indent_guides = self.show_indent_guides;
 
         let mut inactive_sel = p.active;

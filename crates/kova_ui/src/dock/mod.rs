@@ -7,6 +7,7 @@ pub mod bottom_panel;
 pub mod focus;
 pub mod layout;
 pub mod project_icons;
+pub mod project_rail;
 pub mod project_tree;
 pub mod split;
 pub mod status_bar;
@@ -32,6 +33,11 @@ pub use project_icons::{
     render_expand_all_icon, render_file_icon, render_folder_icon, render_header_chevron,
     render_hide_icon, render_kova_brand_icon, render_locate_file_icon, render_new_item_icon,
     render_options_icon, render_run_play_icon, render_run_tests_icon, render_stop_icon,
+};
+pub use project_rail::{
+    LeftPanelMode, PROJECT_BADGE_SIZE_PX, PROJECT_RAIL_WIDTH_PX, PROJECT_TILE_SIZE_PX,
+    ProjectHealthStatus, ProjectRailEntry, ProjectRailModel, ProjectRailTooltip,
+    ProjectRailTooltipSummary, render_add_project_icon, render_project_tile,
 };
 pub use project_tree::{
     FileIconKind, ProjectNode, ProjectNodeKind, ProjectTreeModel, TreeActivation,
