@@ -8,6 +8,7 @@
 //! reload from `settings.toml` through `kova_config::ConfigWatcher` ([`theme_watch`]).
 //! All background work starts only after the first frame, keeping cold start `< 120 ms`.
 
+pub mod agent_handoff;
 pub mod cli;
 pub mod completion;
 pub mod debug_sessions;
@@ -42,10 +43,11 @@ use gpui::{
 use kova_config::KovaPaths;
 use kova_ui::settings::{SettingsWriteRequest, SettingsWriteSink};
 use kova_ui::{
-    BlockedQueueSnapshot, FinishOperationResult, KovaTheme, MiniHerdrHostCommand,
-    MiniHerdrHostSink, ProjectHostCommand, ProjectHostSink, SaveRequest, SaveSink, StartupMetrics,
-    StatusKind, UpdateHostCommand, UpdateHostSink, WorkspaceShell, WorktreeBarSnapshot,
-    WorktreeHostCommand, WorktreeHostSink, canonicalize_or_raw,
+    AgentHandoffCommand, AgentHandoffResult, AgentHandoffSink, BlockedQueueSnapshot,
+    FinishOperationResult, KovaTheme, MiniHerdrHostCommand, MiniHerdrHostSink, ProjectHostCommand,
+    ProjectHostSink, SaveRequest, SaveSink, StartupMetrics, StatusKind, UpdateHostCommand,
+    UpdateHostSink, WorkspaceShell, WorktreeBarSnapshot, WorktreeHostCommand, WorktreeHostSink,
+    canonicalize_or_raw,
 };
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{mpsc, oneshot};
@@ -310,6 +312,8 @@ pub enum AppEvent {
     BlockedQueueUpdated(BlockedQueueSnapshot),
     /// Completed `Finish` menu operation (`KOVA-097`).
     FinishOperationCompleted(FinishOperationResult),
+    /// Completed Crash/Debug-to-Agent handoff delivery (`KOVA-106`).
+    AgentHandoffCompleted(AgentHandoffResult),
 }
 
 /// Process-wide events independent of any single window's lifetime (`KOVA-054`).
@@ -356,6 +360,13 @@ pub enum ProcessEvent {
         source_window: Option<WindowId>,
         /// Command emitted by Mini-Herdr (`LaunchSession`, `SendPrompt`, `RespondBlocked`, `OpenFileLink`).
         command: MiniHerdrHostCommand,
+    },
+    /// Confirmed Crash/Debug-to-Agent handoff command (`KOVA-106`).
+    AgentHandoff {
+        /// Identifier of the originating window, if known.
+        source_window: Option<WindowId>,
+        /// Confirmed redacted handoff payload targeting the active worktree agent.
+        command: AgentHandoffCommand,
     },
 }
 
@@ -1080,7 +1091,8 @@ pub fn handle_app_event(
         }
         event @ (AppEvent::WorktreeBarUpdated(_)
         | AppEvent::BlockedQueueUpdated(_)
-        | AppEvent::FinishOperationCompleted(_)) => {
+        | AppEvent::FinishOperationCompleted(_)
+        | AppEvent::AgentHandoffCompleted(_)) => {
             apply_worktree_app_event(shell, event, cx);
         }
     }
@@ -1100,6 +1112,9 @@ fn apply_worktree_app_event(
         }
         AppEvent::FinishOperationCompleted(result) => {
             shell.apply_finish_result(&result, cx);
+        }
+        AppEvent::AgentHandoffCompleted(result) => {
+            shell.apply_agent_handoff_result(result, cx);
         }
         _ => {}
     }
@@ -1213,6 +1228,10 @@ fn handle_process_event(event: ProcessEvent, cx: &mut App) {
             source_window,
             command,
         } => handle_mini_herdr_host_command(source_window, command, cx),
+        ProcessEvent::AgentHandoff {
+            source_window,
+            command,
+        } => handle_agent_handoff_command(source_window, &command, cx),
     }
 }
 
@@ -1456,6 +1475,45 @@ fn window_mini_herdr_host_sink(
             command,
         }));
     })
+}
+
+fn window_agent_handoff_sink(
+    process_tx: mpsc::UnboundedSender<ProcessEvent>,
+    window_id: Arc<OnceLock<WindowId>>,
+) -> AgentHandoffSink {
+    Arc::new(move |command| {
+        drop(process_tx.send(ProcessEvent::AgentHandoff {
+            source_window: window_id.get().copied(),
+            command,
+        }));
+    })
+}
+
+fn handle_agent_handoff_command(
+    source_window: Option<WindowId>,
+    command: &AgentHandoffCommand,
+    cx: &mut App,
+) {
+    let outcome = cx
+        .global::<AppHostState>()
+        .worktree_coordinator
+        .dispatch_agent_handoff(command);
+    let ui_result = agent_handoff::to_ui_result(command, &outcome);
+    let target_window = source_window
+        .and_then(|id| {
+            cx.global::<AppHostState>()
+                .registry
+                .slots()
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.window)
+        })
+        .or_else(|| resolve_target_window(cx).map(|(w, _)| w));
+    if let Some(window) = target_window {
+        drop(window.update(cx, |shell, _, cx| {
+            shell.apply_agent_handoff_result(ui_result, cx);
+        }));
+    }
 }
 
 fn handle_mini_herdr_host_command(
@@ -1709,6 +1767,8 @@ pub fn open_workspace_window(
         window_worktree_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
     let mini_herdr_host_sink =
         window_mini_herdr_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
+    let agent_handoff_sink =
+        window_agent_handoff_sink(process_tx.clone(), Arc::clone(&source_window_id));
     let update_host_sink: UpdateHostSink = Arc::new(move |cmd| {
         drop(process_tx.send(ProcessEvent::UpdateHost(cmd)));
     });
@@ -1735,6 +1795,7 @@ pub fn open_workspace_window(
                     update_host_sink,
                     worktree_host_sink,
                     mini_herdr_host_sink,
+                    agent_handoff_sink,
                 );
                 shell.set_recent_projects(recent_projects, cx);
                 shell.apply_update_state(update_state, false, cx);
@@ -1929,6 +1990,8 @@ fn launch_initial_app(
         window_worktree_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
     let mini_herdr_host_sink =
         window_mini_herdr_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
+    let agent_handoff_sink =
+        window_agent_handoff_sink(process_tx.clone(), Arc::clone(&source_window_id));
     let process_for_updates = process_tx.clone();
     let update_host_sink: UpdateHostSink = Arc::new(move |cmd| {
         drop(process_for_updates.send(ProcessEvent::UpdateHost(cmd)));
@@ -1960,6 +2023,7 @@ fn launch_initial_app(
                 update_host_sink,
                 worktree_host_sink,
                 mini_herdr_host_sink,
+                agent_handoff_sink,
             );
             match project_root {
                 Some(root) => shell.with_project_root(root),
@@ -2061,6 +2125,10 @@ fn register_app_quit_session_flush(cx: &mut App) {
     .detach();
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "central shell sink wiring receives one handle per independent host subsystem"
+)]
 fn install_shell_sinks(
     shell: &mut WorkspaceShell,
     runtime: &Handle,
@@ -2069,6 +2137,7 @@ fn install_shell_sinks(
     update_host_sink: UpdateHostSink,
     worktree_host_sink: WorktreeHostSink,
     mini_herdr_host_sink: MiniHerdrHostSink,
+    agent_handoff_sink: AgentHandoffSink,
 ) {
     shell.set_save_sink(save_sink(runtime.clone(), events.clone()));
     shell.set_settings_sink(settings_write_sink(runtime, events.clone()));
@@ -2116,6 +2185,7 @@ fn install_shell_sinks(
     shell.set_update_host_sink(update_host_sink);
     shell.set_worktree_host_sink(worktree_host_sink);
     shell.set_mini_herdr_host_sink(mini_herdr_host_sink);
+    shell.set_agent_handoff_sink(agent_handoff_sink);
 }
 
 fn default_window_options(cx: &App) -> WindowOptions {

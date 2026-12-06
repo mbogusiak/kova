@@ -299,6 +299,8 @@ pub enum ShellAction {
     FindPrev,
     /// Open workspace-wide *Find in Files* modal (`Cmd+Shift+F` / `Ctrl+Shift+F`).
     FindInFiles,
+    /// Open Crash/Debug-to-Agent handoff preview (`Cmd+Shift+F` / `Ctrl+Shift+F` in Run/Debug context, `KOVA-106`).
+    HandoffToAgent,
     /// Compile main and test targets of the active project (`Cmd+F9` / `Ctrl+F9`).
     BuildProject,
     /// Open Maven / Gradle `BuildTools` in the center editor host (`KOVA-096`).
@@ -622,9 +624,27 @@ impl KeyDispatchLayer {
         ctx: DispatchContext,
         now: Instant,
     ) -> DispatchOutcome {
+        self.dispatch_with_run_debug_context(stroke, ctx, false, now)
+    }
+
+    /// Feeds one key-down stroke and resolves it against the keymap, routing `Cmd+Shift+F`
+    /// (`Ctrl+Shift+F` on Linux) to [`ShellAction::HandoffToAgent`] when
+    /// `run_debug_context_active` is `true` and preserving [`ShellAction::FindInFiles`] outside
+    /// Run/Debug contexts (`KOVA-106`).
+    pub fn dispatch_with_run_debug_context(
+        &mut self,
+        stroke: KeyStroke,
+        ctx: DispatchContext,
+        run_debug_context_active: bool,
+        now: Instant,
+    ) -> DispatchOutcome {
         self.update_cached_context(ctx.leaf);
         let had_pending = self.has_pending();
         if !had_pending {
+            if run_debug_context_active && stroke == handoff_shortcut(self.resolver.platform()) {
+                self.epoch = self.epoch.wrapping_add(1);
+                return DispatchOutcome::Action(ShellAction::HandoffToAgent);
+            }
             let db_shortcut = match self.resolver.platform() {
                 Platform::MacOs => KeyStroke::new(Modifiers::META, KeyCode::Char('6')),
                 Platform::Linux => KeyStroke::new(Modifiers::ALT, KeyCode::Char('6')),
@@ -788,6 +808,29 @@ pub const fn key_route(flags: RouteFlags) -> KeyRoute {
         KeyRoute::TextInput
     } else {
         KeyRoute::Keymap
+    }
+}
+
+const fn handoff_shortcut(platform: Platform) -> KeyStroke {
+    match platform {
+        Platform::MacOs => KeyStroke::new(
+            Modifiers {
+                ctrl: false,
+                alt: false,
+                shift: true,
+                meta: true,
+            },
+            KeyCode::Char('f'),
+        ),
+        Platform::Linux => KeyStroke::new(
+            Modifiers {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                meta: false,
+            },
+            KeyCode::Char('f'),
+        ),
     }
 }
 
