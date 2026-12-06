@@ -218,6 +218,7 @@ impl SettingsDocument {
 }
 
 pub(crate) fn deserialize_and_validate(doc: &DocumentMut) -> Result<KovaSettings, ConfigError> {
+    crate::secret_policy::validate_no_plaintext_secrets_in_toml(doc)?;
     let settings: KovaSettings =
         toml_edit::de::from_document(doc.clone()).map_err(|err| ConfigError::Deserialize {
             message: err.to_string(),

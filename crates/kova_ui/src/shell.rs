@@ -85,8 +85,11 @@ pub use finish_menu::{
     FinishActionKind, FinishActionState, FinishConfirmation, FinishMenuModel, FinishOutcome,
 };
 pub use open_project_modal::{
-    MAX_DIRTY_PREVIEW_ITEMS, OpenProjectButton, OpenProjectDirtyEntry, OpenProjectKeyOutcome,
-    OpenProjectModal, OpenProjectModalMode, ProjectHostCommand, ProjectHostSink,
+    AddProjectField, AddProjectKeyOutcome, AddProjectModal, AddProjectPreview,
+    AddProjectSourceMode, AddProjectSubmit, MAX_DIRTY_PREVIEW_ITEMS, OpenProjectButton,
+    OpenProjectDirtyEntry, OpenProjectKeyOutcome, OpenProjectModal, OpenProjectModalMode,
+    ProjectHostCommand, ProjectHostSink, inspect_project_preview, render_add_project_modal,
+    stack_display_label,
 };
 pub use project::{
     OpenProjectRequestOutcome, PendingProjectSwitch, RestoredSessionTab, SwitchProjectError,
@@ -107,10 +110,10 @@ pub use update_modal::{
     UpdateModalButton, UpdateModalModel, UpdateUiState, format_bytes,
 };
 pub use worktree_bar::{
-    FinishOperationResult, NewTaskField, NewTaskKeyOutcome, NewTaskWorktreeModal,
-    WorktreeAccentSlot, WorktreeAgentStatus, WorktreeBarItem, WorktreeBarLayoutMetrics,
-    WorktreeBarSnapshot, WorktreeHostCommand, WorktreeHostSink, WorktreeItemMenuAction,
-    WorktreeTopBarModel,
+    FinishOperationResult, MAX_WORKTREE_PORT_OFFSET, NewTaskField, NewTaskKeyOutcome,
+    NewTaskWorktreeModal, WorktreeAccentSlot, WorktreeAgentStatus, WorktreeBarItem,
+    WorktreeBarLayoutMetrics, WorktreeBarSnapshot, WorktreeHostCommand, WorktreeHostSink,
+    WorktreeItemMenuAction, WorktreeTopBarModel,
 };
 
 use crate::app_menu::{OpenSettings, SearchEverywhere};

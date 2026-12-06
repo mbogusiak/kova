@@ -207,6 +207,17 @@ impl SettingsView {
         self.settings_path.as_ref()
     }
 
+    /// Opens a [`super::ConfigTomlModal`] seeded with this view's current document and path
+    /// (`KOVA-114`), reusing the Settings surface without duplicating configuration state.
+    #[must_use]
+    pub fn open_config_toml_modal(&self) -> super::ConfigTomlModal {
+        let path = self
+            .settings_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("config.toml"));
+        super::ConfigTomlModal::from_document(path, self.model.document().clone())
+    }
+
     /// Records a failed background write (banner) or clears it.
     pub fn set_write_error(&mut self, message: Option<String>) {
         self.write_error = message;

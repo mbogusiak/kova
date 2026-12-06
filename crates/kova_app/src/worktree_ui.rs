@@ -7,10 +7,13 @@
 //! they can be verified deterministically without a GPUI window.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use kova_config::{ChildProcessEnvironment, KovaPaths, redact_sensitive_text};
+use kova_config::{
+    ChildProcessEnvironment, KovaPaths, WorktreePathBoundary, contains_url_credentials,
+    is_secret_key_name, redact_sensitive_text,
+};
 use kova_core::{
     ActiveWorkspaceContext, ProjectError, ProjectId, WorkspaceContexts, WorktreeId,
     project_display_name,
@@ -24,9 +27,9 @@ use kova_tools::herdr::{
     SessionSnapshot,
 };
 use kova_ui::{
-    BlockedQueueItem, BlockedQueueSnapshot, FinishActionKind, FinishOperationResult,
-    WorktreeAccentSlot, WorktreeAgentStatus, WorktreeBarItem, WorktreeBarSnapshot,
-    WorktreeHostCommand,
+    AddProjectPreview, BlockedQueueItem, BlockedQueueSnapshot, FinishActionKind,
+    FinishOperationResult, WorktreeAccentSlot, WorktreeAgentStatus, WorktreeBarItem,
+    WorktreeBarSnapshot, WorktreeHostCommand, inspect_project_preview,
 };
 
 use crate::herdr::{HerdrCommand, HerdrEvent, HerdrHostService};
@@ -68,6 +71,34 @@ pub enum WorktreeUiError {
         /// Redacted error description.
         message: String,
     },
+    /// Pre-start validation rejected unsafe paths, secret env vars, or branch/port collisions (`KOVA-114`).
+    #[error("{message}")]
+    PreStartValidationFailed {
+        /// Redacted validation error description.
+        message: String,
+    },
+}
+
+/// Validated pre-start launch configuration stored per created task worktree (`KOVA-114`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorktreeLaunchConfig {
+    /// Optional agent provider selected for this worktree.
+    pub agent_provider: Option<String>,
+    /// Canonical external symlink root directories allowlisted via [`WorktreePathBoundary`].
+    pub symlink_allowlist: Vec<PathBuf>,
+    /// Validated non-secret environment overrides.
+    pub env_overrides: BTreeMap<String, String>,
+    /// Optional explicit port offset (`1..=9999`).
+    pub port_offset: Option<u16>,
+    /// Optional base TCP port (`>= 1024`).
+    pub base_port: Option<u16>,
+}
+
+/// Inspects a local directory for the *Add Project* workflow (`KOVA-114`), detecting build stack
+/// and `main BASE` branch metadata.
+#[must_use]
+pub fn inspect_project_for_add(root: &Path) -> AddProjectPreview {
+    inspect_project_preview(root)
 }
 
 /// Outcome returned by [`WorktreeUiCoordinator::handle_command`].
@@ -121,6 +152,7 @@ pub struct WorktreeUiCoordinator {
     sessions: BTreeMap<(ProjectId, WorktreeId), Vec<SessionSnapshot>>,
     project_names: BTreeMap<ProjectId, String>,
     worktree_branches: BTreeMap<(ProjectId, WorktreeId), String>,
+    launch_configs: BTreeMap<(ProjectId, WorktreeId), WorktreeLaunchConfig>,
     herdr: Option<HerdrHostService>,
 }
 
@@ -138,8 +170,31 @@ impl WorktreeUiCoordinator {
             sessions: BTreeMap::new(),
             project_names,
             worktree_branches: BTreeMap::new(),
+            launch_configs: BTreeMap::new(),
             herdr: None,
         }
+    }
+
+    /// Returns the validated [`WorktreeLaunchConfig`] stored for `(project_id, worktree_id)`,
+    /// if the worktree was created with pre-start configuration (`KOVA-114`).
+    #[must_use]
+    pub fn launch_config(
+        &self,
+        project_id: &ProjectId,
+        worktree_id: &WorktreeId,
+    ) -> Option<&WorktreeLaunchConfig> {
+        self.launch_configs
+            .get(&(project_id.clone(), worktree_id.clone()))
+    }
+
+    /// Returns all currently reserved explicit port offsets for `project_id`.
+    #[must_use]
+    pub fn used_port_offsets(&self, project_id: &ProjectId) -> Vec<u16> {
+        self.launch_configs
+            .iter()
+            .filter(|((pid, _), _)| pid == project_id)
+            .filter_map(|(_, cfg)| cfg.port_offset)
+            .collect()
     }
 
     /// Attaches a [`HerdrHostService`] handle so worktree switches notify Herdr Core.
@@ -396,47 +451,21 @@ impl WorktreeUiCoordinator {
                 project_id,
                 branch,
                 base,
-                ..
-            } => {
-                let project_root = self
-                    .contexts
-                    .projects
-                    .get(&project_id)
-                    .ok_or_else(|| ProjectError::InvalidWorkspaceContext {
-                        message: format!("project `{project_id}` is not registered"),
-                    })?
-                    .root
-                    .clone();
-                let target_path = default_task_worktree_path(&project_root, &branch);
-                let repo = GitRepository::discover(&project_root)?;
-                let request = WorktreeAddRequest {
-                    target_path,
-                    branch_spec: WorktreeBranchSpec::NewBranch { branch, base },
-                };
-                let created = create_task_worktree(
-                    &repo,
-                    &mut self.contexts,
-                    &project_id,
-                    &request,
-                    &self.paths,
-                )?;
-                let wt_id =
-                    created
-                        .worktree_id
-                        .ok_or_else(|| ProjectError::InvalidWorkspaceContext {
-                            message: "created worktree missing WorktreeId".to_owned(),
-                        })?;
-                let active = self
-                    .contexts
-                    .activate(&self.paths, &project_id, &wt_id)?
-                    .clone();
-                self.notify_herdr_switch(&active);
-                let bar_snapshot = self.build_worktree_bar_snapshot(&project_id)?;
-                Ok(WorktreeUiDispatchOutcome::WorktreeCreated {
-                    active,
-                    bar_snapshot,
-                })
-            }
+                agent_provider,
+                symlink_allowlist,
+                env_overrides,
+                port_offset,
+                base_port,
+            } => self.create_task_worktree_command(
+                &project_id,
+                branch,
+                base,
+                agent_provider.as_deref(),
+                &symlink_allowlist,
+                env_overrides,
+                port_offset,
+                base_port,
+            ),
             WorktreeHostCommand::OpenWorktreeTerminal {
                 project_id,
                 worktree_id,
@@ -539,6 +568,8 @@ impl WorktreeUiCoordinator {
                 )?;
                 self.sessions
                     .remove(&(project_id.clone(), worktree_id.clone()));
+                self.launch_configs
+                    .remove(&(project_id.clone(), worktree_id.clone()));
                 if let Some(active) = self.contexts.active.clone() {
                     self.notify_herdr_switch(&active);
                 }
@@ -570,6 +601,224 @@ impl WorktreeUiCoordinator {
             active,
             bar_snapshot,
         })
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors WorktreeHostCommand::CreateTaskWorktree fields cleanly"
+    )]
+    fn create_task_worktree_command(
+        &mut self,
+        project_id: &ProjectId,
+        branch: String,
+        base: Option<String>,
+        agent_provider: Option<&str>,
+        symlink_allowlist: &[PathBuf],
+        env_overrides: BTreeMap<String, String>,
+        port_offset: Option<u16>,
+        base_port: Option<u16>,
+    ) -> Result<WorktreeUiDispatchOutcome, WorktreeUiError> {
+        let project_root = self
+            .contexts
+            .projects
+            .get(project_id)
+            .ok_or_else(|| ProjectError::InvalidWorkspaceContext {
+                message: format!("project `{project_id}` is not registered"),
+            })?
+            .root
+            .clone();
+        let repo = GitRepository::discover(&project_root)?;
+
+        // Pre-start boundary checks (KOVA-114): reject collisions, unsafe paths, and
+        // disallowed/secret env overrides BEFORE creating any Git worktree or mutating
+        // WorkspaceContexts.
+        let validated_launch = self.validate_pre_start_config(
+            project_id,
+            &project_root,
+            &repo,
+            &branch,
+            agent_provider,
+            symlink_allowlist,
+            env_overrides,
+            port_offset,
+            base_port,
+        )?;
+
+        let target_path = default_task_worktree_path(&project_root, &branch);
+        let request = WorktreeAddRequest {
+            target_path,
+            branch_spec: WorktreeBranchSpec::NewBranch { branch, base },
+        };
+        let created =
+            create_task_worktree(&repo, &mut self.contexts, project_id, &request, &self.paths)?;
+        let wt_id = created
+            .worktree_id
+            .ok_or_else(|| ProjectError::InvalidWorkspaceContext {
+                message: "created worktree missing WorktreeId".to_owned(),
+            })?;
+        self.launch_configs
+            .insert((project_id.clone(), wt_id.clone()), validated_launch);
+        let active = self
+            .contexts
+            .activate(&self.paths, project_id, &wt_id)?
+            .clone();
+        self.notify_herdr_switch(&active);
+        let bar_snapshot = self.build_worktree_bar_snapshot(project_id)?;
+        Ok(WorktreeUiDispatchOutcome::WorktreeCreated {
+            active,
+            bar_snapshot,
+        })
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "pre-start boundary validator checks all CreateTaskWorktree fields atomically before Git mutation"
+    )]
+    fn validate_pre_start_config(
+        &self,
+        project_id: &ProjectId,
+        project_root: &Path,
+        repo: &GitRepository,
+        branch: &str,
+        agent_provider: Option<&str>,
+        symlink_allowlist: &[PathBuf],
+        env_overrides: BTreeMap<String, String>,
+        port_offset: Option<u16>,
+        base_port: Option<u16>,
+    ) -> Result<WorktreeLaunchConfig, WorktreeUiError> {
+        let trimmed_branch = branch.trim();
+        if trimmed_branch.is_empty()
+            || trimmed_branch.contains(char::is_whitespace)
+            || trimmed_branch.contains("..")
+            || trimmed_branch.starts_with('-')
+            || trimmed_branch.starts_with('/')
+            || trimmed_branch.ends_with('/')
+        {
+            return Err(WorktreeUiError::PreStartValidationFailed {
+                message: format!("invalid branch name `{branch}`"),
+            });
+        }
+
+        // Reject branch collisions against active worktrees before running `git worktree add`.
+        let existing_worktrees = repo.list_worktrees()?;
+        if existing_worktrees
+            .iter()
+            .any(|entry| entry.branch() == Some(trimmed_branch))
+        {
+            return Err(WorktreeUiError::PreStartValidationFailed {
+                message: format!("branch `{trimmed_branch}` already exists in an active worktree"),
+            });
+        }
+
+        // Reject unsafe symlink allowlist paths (traversal, relative, or non-directory roots).
+        for path in symlink_allowlist {
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|component| component == Component::ParentDir)
+            {
+                return Err(WorktreeUiError::PreStartValidationFailed {
+                    message: format!(
+                        "unsafe symlink allowlist path `{}`: must be an absolute path without `..`",
+                        path.display()
+                    ),
+                });
+            }
+        }
+        let boundary =
+            WorktreePathBoundary::new(project_root, symlink_allowlist).map_err(|err| {
+                WorktreeUiError::PreStartValidationFailed {
+                    message: redact_sensitive_text(&format!(
+                        "invalid symlink allowlist boundary: {err}"
+                    )),
+                }
+            })?;
+
+        // Reject secret-bearing env names, malformed names, or embedded URL credentials.
+        for (key, value) in &env_overrides {
+            if is_secret_key_name(key) {
+                return Err(WorktreeUiError::PreStartValidationFailed {
+                    message: format!(
+                        "secret-bearing environment variable `{key}` is forbidden; use OS keychain or runtime env references"
+                    ),
+                });
+            }
+            if contains_url_credentials(value) {
+                return Err(WorktreeUiError::PreStartValidationFailed {
+                    message: format!(
+                        "environment variable `{key}` contains embedded URL credentials"
+                    ),
+                });
+            }
+        }
+        ChildProcessEnvironment::from_process(&env_overrides).map_err(|err| {
+            WorktreeUiError::PreStartValidationFailed {
+                message: redact_sensitive_text(&format!("invalid environment override: {err}")),
+            }
+        })?;
+
+        self.validate_port_config(project_id, port_offset, base_port)?;
+
+        Ok(WorktreeLaunchConfig {
+            agent_provider: agent_provider
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            symlink_allowlist: boundary.allowed_symlink_roots().to_vec(),
+            env_overrides,
+            port_offset,
+            base_port,
+        })
+    }
+
+    fn validate_port_config(
+        &self,
+        project_id: &ProjectId,
+        port_offset: Option<u16>,
+        base_port: Option<u16>,
+    ) -> Result<(), WorktreeUiError> {
+        if let Some(offset) = port_offset {
+            if offset == 0 || offset > 9999 {
+                return Err(WorktreeUiError::PreStartValidationFailed {
+                    message: format!("port offset `{offset}` must be in 1..=9999"),
+                });
+            }
+            if self.used_port_offsets(project_id).contains(&offset) {
+                return Err(WorktreeUiError::PreStartValidationFailed {
+                    message: format!("port offset `{offset}` collides with an existing worktree"),
+                });
+            }
+        }
+        if let Some(bp) = base_port {
+            if bp < 1024 {
+                return Err(WorktreeUiError::PreStartValidationFailed {
+                    message: format!("base port `{bp}` must be >= 1024"),
+                });
+            }
+            if let Some(offset) = port_offset {
+                let effective = bp.checked_add(offset).ok_or_else(|| {
+                    WorktreeUiError::PreStartValidationFailed {
+                        message: format!(
+                            "base port {bp} + offset {offset} overflows TCP port range"
+                        ),
+                    }
+                })?;
+                let port_collides = self
+                    .launch_configs
+                    .iter()
+                    .filter(|((pid, _), _)| pid == project_id)
+                    .filter_map(|(_, cfg)| cfg.base_port?.checked_add(cfg.port_offset?))
+                    .any(|used_port| used_port == effective);
+                if port_collides {
+                    return Err(WorktreeUiError::PreStartValidationFailed {
+                        message: format!(
+                            "resolved port `{effective}` collides with an existing worktree"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     fn notify_herdr_switch(&self, active: &ActiveWorkspaceContext) {

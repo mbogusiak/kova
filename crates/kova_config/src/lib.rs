@@ -11,6 +11,7 @@ pub mod paths;
 pub mod process_boundary;
 pub mod project;
 pub mod run_config;
+pub mod secret_policy;
 pub mod watcher;
 
 pub use databases::{
@@ -32,6 +33,10 @@ pub use project::{
     EffectiveConfig, ProjectBuildTool, ProjectConfig, ProjectConfigDocument,
     ProjectEditorOverrides, ProjectHttpConfig, ProjectJvmOverrides, RunConfigKind,
     RunConfiguration,
+};
+pub use secret_policy::{
+    contains_url_credentials, is_secret_key_name, is_secret_reference,
+    validate_git_remote_url_no_credentials, validate_no_plaintext_secrets_in_toml,
 };
 pub use watcher::{
     ConfigReloadEvent, ConfigWatcher, ConfigWatcherHandle, ConfigWatcherOptions, LiveConfigState,

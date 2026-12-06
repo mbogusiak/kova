@@ -10,6 +10,7 @@
 //! [`SettingsWriteSink`]. External edits arrive as [`SettingsSource`] snapshots read by the
 //! host after each `kova_config::ConfigWatcher` reload.
 
+pub mod config_modal;
 pub mod model;
 pub mod view;
 
@@ -19,6 +20,10 @@ use std::sync::Arc;
 
 use kova_config::SettingsDocument;
 
+pub use config_modal::{
+    ConfigModalError, ConfigModalErrorKind, ConfigSaveOutcome, ConfigTomlModal,
+    render_config_toml_modal,
+};
 pub use model::{
     ControlKind, ReloadOutcome, SETTING_DESCRIPTORS, SelectSource, SettingDescriptor,
     SettingFieldError, SettingValue, SettingsCategory, SettingsFormModel,
