@@ -49,6 +49,7 @@ use kova_syntax::{
 };
 use kova_theme::{RgbaColor, StatusState, SyntaxLanguage, WorktreeSlot};
 
+mod agent_handoff;
 mod blocked_queue;
 mod build_tools;
 mod completion;
@@ -808,6 +809,10 @@ pub struct WorkspaceShell {
     debug_sink: Option<DebugCommandSink>,
     /// Sink receiving typed *Send Debug State* requests for `KOVA-106` (`KOVA-104`).
     debug_state_handoff_sink: Option<DebugStateHandoffSink>,
+    /// Crash/Debug-to-Agent preview/confirmation modal state (`KOVA-106`).
+    agent_handoff_modal: crate::agent_handoff::AgentHandoffModalModel,
+    /// Host callback delivering confirmed Crash/Debug-to-Agent handoffs (`KOVA-106`).
+    agent_handoff_sink: Option<crate::agent_handoff::AgentHandoffSink>,
     /// `.http` response panel shown right of the editor area once a request ran (`KOVA-042`).
     http_panel: Option<Entity<HttpResponseView>>,
     /// Lazily created `.http` request executor (owns its Tokio worker thread).
@@ -1093,6 +1098,8 @@ impl WorkspaceShell {
             debugger: DebuggerModel::default(),
             debug_sink: None,
             debug_state_handoff_sink: None,
+            agent_handoff_modal: crate::agent_handoff::AgentHandoffModalModel::new(),
+            agent_handoff_sink: None,
             http_panel: None,
             http_executor: None,
             git_repo: None,
@@ -3516,6 +3523,7 @@ impl WorkspaceShell {
             || self.find_in_files.is_open()
             || self.ex_line.is_some()
             || self.debugger.evaluate_modal().is_some()
+            || self.agent_handoff_modal.is_open()
             || self.query_history_overlay.is_open();
         let held = if modal_open || self.search_everywhere.is_open() {
             false
@@ -3642,6 +3650,10 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> bool {
+        if self.handle_agent_handoff_key(keystroke, cx) {
+            cx.stop_propagation();
+            return true;
+        }
         if self.handle_project_dropdown_key(keystroke, window, cx) {
             return true;
         }
@@ -3825,7 +3837,13 @@ impl WorkspaceShell {
         let Some(stroke) = shortcut_stroke(keystroke) else {
             return;
         };
-        match self.keymap.dispatch(stroke, ctx, Instant::now()) {
+        let run_debug_active = self.is_run_debug_handoff_context();
+        match self.keymap.dispatch_with_run_debug_context(
+            stroke,
+            ctx,
+            run_debug_active,
+            Instant::now(),
+        ) {
             DispatchOutcome::Action(action) => {
                 self.chord_hint = None;
                 cx.stop_propagation();
@@ -3924,6 +3942,7 @@ impl WorkspaceShell {
             | ShellAction::FindNext
             | ShellAction::FindPrev => self.run_editor_shell_action(action, window, cx),
             ShellAction::FindInFiles => self.open_find_in_files(window, cx),
+            ShellAction::HandoffToAgent => self.trigger_run_debug_handoff(cx),
             ShellAction::OpenSearchEverywhere => self.open_search_everywhere(window, cx),
             ShellAction::OpenSearchScope(scope) => self.open_search_scope(scope, window, cx),
             ShellAction::OpenRecentFiles => self.open_recent_files(window, cx),
@@ -9139,6 +9158,10 @@ impl WorkspaceShell {
             None => root,
         };
         let root = match self.render_update_overlay(cx) {
+            Some(overlay) => root.child(overlay),
+            None => root,
+        };
+        let root = match self.render_agent_handoff_overlay(p, cx) {
             Some(overlay) => root.child(overlay),
             None => root,
         };

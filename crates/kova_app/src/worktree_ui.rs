@@ -33,6 +33,9 @@ use kova_ui::{
     WorktreeHostCommand, inspect_project_preview, resolve_path_and_line_in_worktree,
 };
 
+use crate::agent_handoff::{
+    AgentHandoffDelivery, AgentHandoffError, resolve_active_worktree_agent,
+};
 use crate::herdr::{HerdrCommand, HerdrEvent, HerdrHostService};
 use crate::worktree::{
     WorktreeLifecycleError, create_task_worktree, list_managed_worktrees, remove_task_worktree,
@@ -1031,6 +1034,48 @@ impl WorktreeUiCoordinator {
             decision,
             next_lifecycle,
             blocked_snapshot,
+        })
+    }
+
+    /// Delivers a confirmed Crash/Debug-to-Agent handoff (`KOVA-106`) strictly to the active
+    /// `(ProjectId, WorktreeId)` live `Agent` session via Herdr without `force`.
+    ///
+    /// # Errors
+    /// Returns [`AgentHandoffError`] on missing active worktree, cross-project attempt,
+    /// wrong-worktree context, missing/shell-only/blocked agent, or Herdr delivery failure.
+    pub fn dispatch_agent_handoff(
+        &self,
+        command: &kova_ui::AgentHandoffCommand,
+    ) -> Result<AgentHandoffDelivery, AgentHandoffError> {
+        let target = resolve_active_worktree_agent(
+            self.contexts.active.as_ref(),
+            &self.sessions,
+            &command.payload,
+        )?;
+        let (redacted_prompt, _) = kova_ui::redact_handoff_text(&command.payload.formatted_prompt);
+        let Some(herdr) = &self.herdr else {
+            return Err(AgentHandoffError::HerdrDeliveryFailed {
+                reason: "Herdr host service is not connected".to_owned(),
+            });
+        };
+        herdr
+            .send(HerdrCommand::SendInput {
+                session_id: target.binding.session_id.clone(),
+                text: redacted_prompt.clone(),
+                wait_ms: None,
+            })
+            .map_err(|err| {
+                let (clean_reason, _) = kova_ui::redact_handoff_text(&err.to_string());
+                AgentHandoffError::HerdrDeliveryFailed {
+                    reason: clean_reason,
+                }
+            })?;
+        Ok(AgentHandoffDelivery {
+            project_id: command.payload.project_id.clone(),
+            worktree_id: command.payload.worktree_id.clone(),
+            session_id: target.binding.session_id,
+            mode: command.payload.mode,
+            sent_prompt: redacted_prompt,
         })
     }
 

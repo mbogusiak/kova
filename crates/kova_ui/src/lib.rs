@@ -3,6 +3,7 @@
 //! GPU presentation layer (GPUI) — one of the only two crates allowed to depend
 //! on windowing (`kova_ui` and `kova_app`).
 
+pub mod agent_handoff;
 pub mod app_menu;
 pub mod controls;
 pub mod database;
@@ -24,6 +25,14 @@ pub mod terminal;
 pub mod test_runner;
 pub mod theme;
 
+pub use agent_handoff::{
+    AgentHandoffCommand, AgentHandoffKeyOutcome, AgentHandoffModalModel, AgentHandoffResult,
+    AgentHandoffSink, DebugStateInput, DebugStatePayload, HandoffDebugFrame, HandoffDebugVariable,
+    HandoffMode, HandoffPayload, HandoffPayloadKind, MAX_DEBUG_CONSOLE_LINES,
+    MAX_HANDOFF_LOG_BYTES, MAX_HANDOFF_LOG_LINES, REDACTED_PLACEHOLDER, RunFailureInput,
+    RunFailurePayload, bound_log_tail, is_handoff_secret_env_key, redact_command_args,
+    redact_env_map, redact_handoff_text,
+};
 pub use database::{
     AddDataSourceModal, AddSourceField, AddSourceKeyOutcome, AddSourceTab, ColumnMeta,
     ConnectionStatus, ConnectionTestError, ConnectionTestSuccess, DataGridAction, DataGridState,

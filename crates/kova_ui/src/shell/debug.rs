@@ -393,6 +393,8 @@ impl WorkspaceShell {
                         "Start or suspend a debug session before sending debug state".to_owned(),
                         cx,
                     );
+                } else {
+                    self.open_debug_state_handoff_preview(cx);
                 }
             }
             DebuggerAction::JumpToBreakpoint { file, line } => {
