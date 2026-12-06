@@ -8,7 +8,7 @@ pub const SPLIT_MAX_RATIO: f32 = 0.85;
 pub const SPLIT_DEFAULT_RATIO: f32 = 0.50;
 
 /// Unique identifier for an editor split pane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PaneId(pub u64);
 
 /// Axis along which an editor pane is split.

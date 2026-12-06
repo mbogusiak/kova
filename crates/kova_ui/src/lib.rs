@@ -50,8 +50,10 @@ pub use dock::{
     BadgeVariant, BottomPanelModel, BottomTab, BuildLogKind, BuildLogLine, BuildRunStatus,
     DockLayoutState, DockSide, DockToolId, FileIconKind, FocusedRegion, PaneId, PaneRect,
     ProblemEntry, ProblemRow, ProblemSeverity, ProjectNode, ProjectNodeKind, ProjectTreeModel,
-    SplitAxis, SplitTree, StatusBarState, StructureModel, StructureSymbolItem, TabGroupModel,
-    TabId, TabItem, TreeActivation, VimModeBadge,
+    RunDebugActionAvailability, RunDebugWidgetAction, SplitAxis, SplitTree, StatusBarState,
+    StructureModel, StructureSymbolItem, TabBarRunContext, TabBarRunWidgetModel, TabGroupModel,
+    TabId, TabItem, TreeActivation, VimModeBadge, WorktreeDocumentEntry, WorktreeEditorManager,
+    WorktreeEditorState, format_breadcrumb_label,
 };
 pub use document::{
     CompletionOutcome, CompletionRequest, CompletionSink, DefinitionOutcome, DefinitionRequest,

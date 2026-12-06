@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use kova_core::EditorTabKind;
+
 use crate::dock::split::PaneId;
 
 /// Number of characters after which tab titles are compacted when many tabs are open.
@@ -28,6 +30,8 @@ pub struct TabItem {
     pub is_read_only: bool,
     /// Language label shown in the status bar (e.g. `"Java"`, `"TOML"`).
     pub language_label: String,
+    /// Tab kind (`File` or `SqlConsole`) sharing the worktree context identity contract.
+    pub kind: EditorTabKind,
 }
 
 impl TabItem {
@@ -110,6 +114,18 @@ impl TabGroupModel {
         title: impl Into<String>,
         language_label: impl Into<String>,
     ) -> TabId {
+        self.open_or_focus_with_kind(path, title, language_label, EditorTabKind::File)
+    }
+
+    /// Opens a tab of `kind` for `path` (or focuses the existing tab if already open) and returns
+    /// its [`TabId`].
+    pub fn open_or_focus_with_kind(
+        &mut self,
+        path: Option<&Path>,
+        title: impl Into<String>,
+        language_label: impl Into<String>,
+        kind: EditorTabKind,
+    ) -> TabId {
         if let Some(target_path) = path
             && let Some(existing) = self.find_by_path(target_path)
         {
@@ -127,6 +143,7 @@ impl TabGroupModel {
             is_dirty: false,
             is_read_only: false,
             language_label: language_label.into(),
+            kind,
         });
         self.activate(id);
         id
@@ -212,6 +229,13 @@ impl TabGroupModel {
     pub fn set_title(&mut self, id: TabId, title: impl Into<String>) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
             tab.title = title.into();
+        }
+    }
+
+    /// Updates the [`EditorTabKind`] of `id`.
+    pub fn set_kind(&mut self, id: TabId, kind: EditorTabKind) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.kind = kind;
         }
     }
 
