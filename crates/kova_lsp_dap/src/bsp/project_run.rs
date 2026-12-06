@@ -12,6 +12,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use kova_config::{ChildProcessEnvironment, WorktreePathBoundary, redact_sensitive_text};
 use kova_toolchain::resolve_executable;
 use kova_tools::junit::{BuildTool, OutputStream, RunEvent, RunPlan, RunStep};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
@@ -209,23 +210,23 @@ fn missing_tool_message(tool: BuildTool, step: &RunStep, resolved: &Path) -> Opt
 }
 
 #[cfg(unix)]
-fn ensure_executable(program: &Path, project_root: &Path) {
+fn ensure_executable(program: &Path, boundary: &WorktreePathBoundary) {
     use std::os::unix::fs::PermissionsExt;
-    if !program.starts_with(project_root) {
+    let Ok(canonical_program) = boundary.resolve_existing(program) else {
         return;
-    }
-    if let Ok(meta) = std::fs::metadata(program)
+    };
+    if let Ok(meta) = std::fs::metadata(&canonical_program)
         && meta.is_file()
         && meta.permissions().mode() & 0o111 == 0
     {
         let mut perms = meta.permissions();
         perms.set_mode(perms.mode() | 0o755);
-        drop(std::fs::set_permissions(program, perms));
+        drop(std::fs::set_permissions(&canonical_program, perms));
     }
 }
 
 #[cfg(not(unix))]
-fn ensure_executable(_program: &Path, _project_root: &Path) {}
+fn ensure_executable(_program: &Path, _boundary: &WorktreePathBoundary) {}
 
 /// Prints `Using JAVA_HOME=…`, or fails when neither `JAVA_HOME` nor `java` on `PATH` exists.
 fn announce_jdk(
@@ -277,14 +278,31 @@ pub async fn run_project(
     let mut env = plan.env.clone();
     env.extend(extra_env);
 
+    let boundary = match WorktreePathBoundary::new(&plan.cwd, &[]) {
+        Ok(boundary) => boundary,
+        Err(error) => {
+            return finish(&sink, None, Some(format!("invalid worktree root: {error}")));
+        }
+    };
+    let working_dir = boundary.root();
     let step_count = plan.steps.len();
     let mut last_code = None;
     for (index, step) in plan.steps.iter().enumerate() {
         if control.is_stopped() {
             return finish(&sink, None, Some("Process stopped by user.".to_owned()));
         }
-        ensure_executable(&step.program, &plan.cwd);
-        let prepared = prepare_command_env(&plan.cwd, &env, &step.program, &step.args);
+        ensure_executable(&step.program, &boundary);
+        let prepared = prepare_command_env(working_dir, &env, &step.program, &step.args);
+        let child_env = match ChildProcessEnvironment::from_process(&prepared.env_vars) {
+            Ok(environment) => environment,
+            Err(error) => {
+                return finish(
+                    &sink,
+                    None,
+                    Some(format!("child process environment rejected: {error}")),
+                );
+            }
+        };
         if index == 0
             && matches!(plan.tool, BuildTool::Gradle | BuildTool::Maven)
             && let Err(message) = announce_jdk(&prepared.env_vars, &sink)
@@ -297,14 +315,19 @@ pub async fn run_project(
         line(
             &sink,
             OutputStream::Stdout,
-            format!("$ {}    (cwd: {})", step.display(), plan.cwd.display()),
+            redact_sensitive_text(&format!(
+                "$ {}    (cwd: {})",
+                step.display(),
+                working_dir.display()
+            )),
         );
 
         let mut command = Command::new(&prepared.program);
         command
             .args(&prepared.args)
-            .envs(&prepared.env_vars)
-            .current_dir(&plan.cwd)
+            .env_clear()
+            .envs(child_env.variables())
+            .current_dir(working_dir)
             .stdin(if plan.kind == kova_tools::junit::RunKind::Flutter {
                 Stdio::piped()
             } else {
@@ -396,7 +419,7 @@ async fn pump<R: AsyncRead + Unpin>(
 ) {
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(text)) = lines.next_line().await {
-        line(&sink, stream, text);
+        line(&sink, stream, redact_sensitive_text(&text));
     }
 }
 
@@ -740,5 +763,58 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(!pid_alive(&pid), "child process {pid} survived abort");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_project_rejects_secret_env_and_redacts_child_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(tmp.path().join("src/main.rs"), "").unwrap();
+        let bin = tmp.path().join("fake_bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        script(
+            &bin.join("cargo"),
+            "echo \"token=supersecret123 Authorization: Bearer topsecret\"\n",
+        );
+
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert("OPENAI_API_KEY".to_owned(), "sk-leaked".to_owned());
+        let plan = detect_run_plan(tmp.path(), None, None).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let code = run_project(plan.clone(), bad_env, RunControl::default(), tx).await;
+        assert_eq!(code, None);
+        let events = collect(&mut rx);
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { message: Some(msg), .. }) if msg.contains("environment rejected")
+        ));
+
+        let mut good_env = BTreeMap::new();
+        good_env.insert(
+            "PATH".to_owned(),
+            format!("{}:/bin:/usr/bin", bin.display()),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let code = run_project(plan, good_env, RunControl::default(), tx).await;
+        assert_eq!(code, Some(0));
+        let output: String = collect(&mut rx)
+            .into_iter()
+            .filter_map(|event| match event {
+                RunEvent::Line { text, .. } => Some(text),
+                RunEvent::Started { .. } | RunEvent::Finished { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!output.contains("supersecret123"), "token leaked: {output}");
+        assert!(!output.contains("topsecret"), "bearer leaked: {output}");
+        assert!(
+            output.contains("[REDACTED]"),
+            "expected redaction: {output}"
+        );
     }
 }

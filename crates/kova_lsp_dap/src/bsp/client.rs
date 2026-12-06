@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use kova_config::{ChildProcessEnvironment, WorktreePathBoundary};
 use kova_toolchain::{ToolchainEnvOptions, resolve_executable, resolve_toolchain_env};
 use kova_tools::junit::TestId;
 use serde::{Deserialize, Serialize};
@@ -273,11 +274,23 @@ impl BspClient {
         details: &BspConnectionDetails,
         project_root: &Path,
     ) -> Result<Self, LspDapError> {
+        let boundary = WorktreePathBoundary::new(project_root, &[]).map_err(|error| {
+            LspDapError::InvalidArgument {
+                reason: format!("invalid worktree root for BSP process: {error}"),
+            }
+        })?;
+        let project_root = boundary.root();
         let program = details.argv.first().cloned().unwrap_or_default();
         let toolchain_env = resolve_toolchain_env(&ToolchainEnvOptions {
             project_root: Some(project_root.to_path_buf()),
             ..ToolchainEnvOptions::default()
         });
+        let child_env =
+            ChildProcessEnvironment::from_process(&toolchain_env.vars).map_err(|err| {
+                LspDapError::InvalidArgument {
+                    reason: format!("BSP child environment rejected: {err}"),
+                }
+            })?;
         let resolved_program = resolve_executable(Path::new(&program), &toolchain_env.path);
         let spawn_failed = |reason: String| LspDapError::SpawnFailed {
             program: program.clone(),
@@ -285,7 +298,8 @@ impl BspClient {
         };
         let mut child = Command::new(&resolved_program)
             .args(details.argv.iter().skip(1))
-            .envs(&toolchain_env.vars)
+            .env_clear()
+            .envs(child_env.variables())
             .current_dir(project_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

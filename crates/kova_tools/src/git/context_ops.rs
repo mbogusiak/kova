@@ -1,8 +1,11 @@
 //! Commands used by the Git context submenu. Callers schedule these synchronous operations on
 //! a background executor; command arguments are passed separately to avoid shell expansion.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+use kova_config::{ChildProcessEnvironment, WorktreePathBoundary, redact_sensitive_text};
 
 use super::{GitError, GitRepository, GitResult};
 
@@ -25,12 +28,46 @@ pub enum GitContextOperation {
     Unstash,
 }
 
+impl GitContextOperation {
+    /// Returns `true` when executing this operation against a dirty worktree risks losing local
+    /// changes unless explicitly confirmed by the caller.
+    #[must_use]
+    pub const fn is_destructive(&self) -> bool {
+        matches!(
+            self,
+            Self::Rollback(_) | Self::Merge(_) | Self::Rebase(_) | Self::Unstash
+        )
+    }
+}
+
 impl GitRepository {
     /// Executes one context-menu command and returns its output for the status bar.
     ///
+    /// Destructive operations against a dirty worktree fail with
+    /// [`GitError::ConfirmationRequired`]; call [`Self::run_context_operation_with_confirmation`]
+    /// with `confirmed = true` after explicit user confirmation.
+    ///
     /// # Errors
-    /// Returns an error when the command fails or its path/revision is invalid.
+    /// Returns an error when the command fails, its path/revision is invalid, or explicit
+    /// confirmation is required for a dirty worktree.
     pub fn run_context_operation(&self, operation: &GitContextOperation) -> GitResult<String> {
+        self.run_context_operation_with_confirmation(operation, false)
+    }
+
+    /// Executes one context-menu command, allowing destructive operations against a dirty worktree
+    /// only when `confirmed` is `true`.
+    ///
+    /// # Errors
+    /// Returns an error when the command fails, its path/revision is invalid, or `confirmed` is
+    /// `false` while the worktree has uncommitted changes that could be lost.
+    pub fn run_context_operation_with_confirmation(
+        &self,
+        operation: &GitContextOperation,
+        confirmed: bool,
+    ) -> GitResult<String> {
+        if operation.is_destructive() && !confirmed {
+            self.require_clean_worktree_or_confirm(operation)?;
+        }
         match operation {
             GitContextOperation::Add(path) => {
                 let path = self.relative_path(path)?;
@@ -70,6 +107,33 @@ impl GitRepository {
         }
     }
 
+    fn require_clean_worktree_or_confirm(&self, operation: &GitContextOperation) -> GitResult<()> {
+        let status = self.status()?;
+        let affected: Vec<String> = match operation {
+            GitContextOperation::Rollback(path) => {
+                let target = self.relative_path(path)?;
+                let prefix = format!("{target}/");
+                status
+                    .into_iter()
+                    .filter(|entry| {
+                        target == "." || entry.path == target || entry.path.starts_with(&prefix)
+                    })
+                    .map(|entry| entry.path)
+                    .collect()
+            }
+            GitContextOperation::Merge(_)
+            | GitContextOperation::Rebase(_)
+            | GitContextOperation::Unstash => status.into_iter().map(|entry| entry.path).collect(),
+            GitContextOperation::Add(_)
+            | GitContextOperation::Push
+            | GitContextOperation::Stash(_) => Vec::new(),
+        };
+        if !affected.is_empty() {
+            return Err(GitError::ConfirmationRequired { files: affected });
+        }
+        Ok(())
+    }
+
     /// Resolves a revision to a full commit ID for compare and history actions.
     ///
     /// # Errors
@@ -89,15 +153,18 @@ impl GitRepository {
     pub fn revision_contents(&self, revision: &str, path: impl AsRef<Path>) -> GitResult<Vec<u8>> {
         let revision = self.resolve_revision(revision)?;
         let path = self.relative_path(path)?;
+        let (working_dir, child_env) = self.git_process_boundary("show")?;
         let output = Command::new("git")
             .args(["show", &format!("{revision}:{path}")])
-            .current_dir(self.workdir())
+            .env_clear()
+            .envs(child_env.variables())
+            .current_dir(working_dir)
             .stdin(Stdio::null())
             .output()?;
         if !output.status.success() {
             return Err(GitError::RemoteCommandFailed {
                 op: "show",
-                message: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+                message: redact_sensitive_text(String::from_utf8_lossy(&output.stderr).trim()),
             });
         }
         Ok(output.stdout)
@@ -135,19 +202,42 @@ impl GitRepository {
         Ok(output.lines().map(str::to_owned).collect())
     }
 
+    fn git_process_boundary(
+        &self,
+        op: &'static str,
+    ) -> GitResult<(std::path::PathBuf, ChildProcessEnvironment)> {
+        let boundary = WorktreePathBoundary::new(self.workdir(), &[]).map_err(|error| {
+            GitError::RemoteCommandFailed {
+                op,
+                message: format!("invalid worktree root: {error}"),
+            }
+        })?;
+        let mut overrides = BTreeMap::new();
+        overrides.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
+        let child_env = ChildProcessEnvironment::from_process(&overrides).map_err(|error| {
+            GitError::RemoteCommandFailed {
+                op,
+                message: format!("git child environment rejected: {error}"),
+            }
+        })?;
+        Ok((boundary.root().to_path_buf(), child_env))
+    }
+
     fn run_context_git(&self, op: &'static str, args: &[&str]) -> GitResult<String> {
+        let (working_dir, child_env) = self.git_process_boundary(op)?;
         let output = Command::new("git")
             .args(args)
-            .current_dir(self.workdir())
-            .env("GIT_TERMINAL_PROMPT", "0")
+            .env_clear()
+            .envs(child_env.variables())
+            .current_dir(working_dir)
             .stdin(Stdio::null())
             .output()
             .map_err(|error| GitError::RemoteCommandFailed {
                 op,
-                message: error.to_string(),
+                message: redact_sensitive_text(&error.to_string()),
             })?;
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = redact_sensitive_text(String::from_utf8_lossy(&output.stdout).trim());
+        let stderr = redact_sensitive_text(String::from_utf8_lossy(&output.stderr).trim());
         if !output.status.success() {
             return Err(GitError::RemoteCommandFailed {
                 op,

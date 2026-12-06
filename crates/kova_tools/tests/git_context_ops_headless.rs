@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use kova_tools::git::{DiffTarget, GitContextOperation, GitRepository};
+use kova_tools::git::{DiffTarget, GitContextOperation, GitError, GitRepository};
 
 fn git(root: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -57,8 +57,21 @@ fn stages_compares_and_rolls_back_a_file() {
         repo.revision_contents(&first, "note.txt").unwrap(),
         b"first\n"
     );
-    repo.run_context_operation(&GitContextOperation::Rollback("note.txt".to_owned()))
-        .unwrap();
+    let unconfirmed =
+        repo.run_context_operation(&GitContextOperation::Rollback("note.txt".to_owned()));
+    assert!(matches!(
+        unconfirmed,
+        Err(GitError::ConfirmationRequired { ref files }) if files.iter().any(|f| f == "note.txt")
+    ));
+    assert_eq!(
+        fs::read_to_string(root.join("note.txt")).unwrap(),
+        "second\n"
+    );
+    repo.run_context_operation_with_confirmation(
+        &GitContextOperation::Rollback("note.txt".to_owned()),
+        true,
+    )
+    .unwrap();
     assert_eq!(
         fs::read_to_string(root.join("note.txt")).unwrap(),
         "first\n"
@@ -100,4 +113,61 @@ fn file_history_and_stash_respect_path_and_selection() {
         fs::read_to_string(root.join("note.txt")).unwrap(),
         "working\n"
     );
+}
+
+#[test]
+fn merge_and_rebase_require_confirmation_when_worktree_is_dirty() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = GitRepository::init(root).unwrap();
+    fs::write(root.join("base.txt"), "base\n").unwrap();
+    git(root, &["add", "base.txt"]);
+    git(root, &["commit", "-m", "base"]);
+
+    let default_branch = git(root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    git(root, &["checkout", "-b", "feature"]);
+    fs::write(root.join("feature.txt"), "from feature\n").unwrap();
+    git(root, &["add", "feature.txt"]);
+    git(root, &["commit", "-m", "feature commit"]);
+    git(root, &["checkout", &default_branch]);
+
+    // Dirty worktree blocks unconfirmed merge and rebase.
+    fs::write(root.join("base.txt"), "local dirty edit\n").unwrap();
+    assert!(matches!(
+        repo.run_context_operation(&GitContextOperation::Merge("feature".to_owned())),
+        Err(GitError::ConfirmationRequired { ref files }) if files.iter().any(|f| f == "base.txt")
+    ));
+    assert!(matches!(
+        repo.run_context_operation(&GitContextOperation::Rebase("feature".to_owned())),
+        Err(GitError::ConfirmationRequired { ref files }) if files.iter().any(|f| f == "base.txt")
+    ));
+    assert!(!root.join("feature.txt").exists());
+
+    // Explicit confirmation allows merge on non-conflicting dirty worktree.
+    repo.run_context_operation_with_confirmation(
+        &GitContextOperation::Merge("feature".to_owned()),
+        true,
+    )
+    .unwrap();
+    assert!(root.join("feature.txt").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("base.txt")).unwrap(),
+        "local dirty edit\n"
+    );
+
+    // Clean worktree allows merge without confirmation.
+    repo.run_context_operation_with_confirmation(
+        &GitContextOperation::Rollback("base.txt".to_owned()),
+        true,
+    )
+    .unwrap();
+    git(root, &["checkout", "-b", "feature-two"]);
+    fs::write(root.join("two.txt"), "two\n").unwrap();
+    git(root, &["add", "two.txt"]);
+    git(root, &["commit", "-m", "feature two"]);
+    git(root, &["checkout", &default_branch]);
+
+    repo.run_context_operation(&GitContextOperation::Merge("feature-two".to_owned()))
+        .unwrap();
+    assert!(root.join("two.txt").exists());
 }

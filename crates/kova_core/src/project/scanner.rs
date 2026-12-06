@@ -39,6 +39,9 @@ pub struct ProjectScanOptions {
     pub skip_git_dir: bool,
     /// Follow symbolic links while traversing directories (defaults to `false` to prevent symlink loops).
     pub follow_symlinks: bool,
+    /// Canonical external roots permitted when [`Self::follow_symlinks`] is enabled.
+    /// Symlinks resolving outside both the project and these roots are skipped.
+    pub allowed_symlink_roots: Vec<PathBuf>,
     /// Additional directory/file names, `*.ext` globs, or relative paths to exclude.
     pub extra_excludes: Vec<String>,
     /// Optional maximum traversal depth relative to `project_root`.
@@ -57,6 +60,7 @@ impl Default for ProjectScanOptions {
             include_hidden: true,
             skip_git_dir: true,
             follow_symlinks: false,
+            allowed_symlink_roots: Vec::new(),
             extra_excludes: Vec::new(),
             max_depth: None,
             max_entries: DEFAULT_MAX_ENTRIES,
@@ -256,10 +260,11 @@ impl ProjectTree {
                         path: target_abs.clone(),
                         message: err.to_string(),
                     })?;
-                if !options.follow_symlinks && !canonical_target.starts_with(&canonical_root) {
+                if !path_target_is_allowed(&canonical_target, &canonical_root, options) {
                     return Err(ProjectError::InvalidProjectPath {
                         path: dir_rel_path.to_path_buf(),
-                        reason: "subtree symlink resolves outside project root".to_owned(),
+                        reason: "subtree path resolves outside the project and allowlisted roots"
+                            .to_owned(),
                     });
                 }
 
@@ -536,16 +541,8 @@ fn collect_walk_entries(
     collect_walk_entries_with_seed(project_root, scan_root, options, max_new_entries, None)
 }
 
-fn collect_walk_entries_with_seed(
-    project_root: &Path,
-    scan_root: &Path,
-    options: &ProjectScanOptions,
-    max_new_entries: usize,
-    seed_ignored_depth: Option<usize>,
-) -> Result<(BTreeMap<PathBuf, RawEntry>, bool), ProjectError> {
-    let track_ignored = options.include_git_ignored && options.respect_gitignore;
+fn build_walk_builder(scan_root: &Path, options: &ProjectScanOptions) -> WalkBuilder {
     let use_builder_gitignore = options.respect_gitignore && !options.include_git_ignored;
-
     let mut builder = WalkBuilder::new(scan_root);
     builder
         .hidden(!options.include_hidden)
@@ -556,10 +553,24 @@ fn collect_walk_entries_with_seed(
         .require_git(false)
         .follow_links(options.follow_symlinks)
         .max_depth(options.max_depth);
+    builder
+}
+
+fn collect_walk_entries_with_seed(
+    project_root: &Path,
+    scan_root: &Path,
+    options: &ProjectScanOptions,
+    max_new_entries: usize,
+    seed_ignored_depth: Option<usize>,
+) -> Result<(BTreeMap<PathBuf, RawEntry>, bool), ProjectError> {
+    let track_ignored = options.include_git_ignored && options.respect_gitignore;
+    let mut builder = build_walk_builder(scan_root, options);
+    let allowed_symlink_roots = canonical_allowed_symlink_roots(project_root, options)?;
 
     let skip_git_dir = options.skip_git_dir;
     let extra_excludes = options.extra_excludes.clone();
     let filter_root = project_root.to_path_buf();
+    let symlink_following = options.follow_symlinks;
     let ignored_max_depth = options.ignored_max_depth;
 
     let tracker = if track_ignored {
@@ -579,6 +590,11 @@ fn collect_walk_entries_with_seed(
         }
         let file_name = entry.file_name();
         if skip_git_dir && file_name == ".git" {
+            return false;
+        }
+        if symlink_following
+            && !symlink_entry_is_allowed(entry.path(), &filter_root, &allowed_symlink_roots)
+        {
             return false;
         }
         if !extra_excludes.is_empty() {
@@ -655,6 +671,45 @@ fn collect_walk_entries_with_seed(
     }
 
     Ok((collected, truncated))
+}
+
+fn canonical_allowed_symlink_roots(
+    project_root: &Path,
+    options: &ProjectScanOptions,
+) -> Result<Vec<PathBuf>, ProjectError> {
+    let mut allowed = Vec::new();
+    for root in &options.allowed_symlink_roots {
+        let canonical = ensure_canonical_dir(root)?;
+        if canonical != project_root && !canonical.starts_with(project_root) {
+            allowed.push(canonical);
+        }
+    }
+    Ok(allowed)
+}
+
+fn symlink_entry_is_allowed(
+    entry_path: &Path,
+    project_root: &Path,
+    allowed_symlink_roots: &[PathBuf],
+) -> bool {
+    let Ok(canonical_target) = std::fs::canonicalize(entry_path) else {
+        return true;
+    };
+    canonical_target.starts_with(project_root)
+        || allowed_symlink_roots
+            .iter()
+            .any(|allowed| canonical_target.starts_with(allowed))
+}
+
+fn path_target_is_allowed(
+    canonical_target: &Path,
+    project_root: &Path,
+    options: &ProjectScanOptions,
+) -> bool {
+    canonical_target.starts_with(project_root)
+        || options.allowed_symlink_roots.iter().any(|allowed| {
+            std::fs::canonicalize(allowed).is_ok_and(|root| canonical_target.starts_with(root))
+        })
 }
 
 fn is_excluded_rel_path(rel_path: &Path, options: &ProjectScanOptions) -> bool {
@@ -890,6 +945,49 @@ mod tests {
         assert_eq!(
             child_names,
             vec!["Alpha", "zeta", "a.txt", "build.gradle.kts", "README.md"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn following_symlinks_requires_a_canonical_allowlisted_target_root() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().expect("temp dir");
+        let root = temp.path().join("worktree");
+        let external = temp.path().join("shared");
+        std::fs::create_dir_all(&root).expect("worktree");
+        std::fs::create_dir_all(&external).expect("external root");
+        std::fs::write(external.join("Shared.rs"), "pub struct Shared;").expect("shared file");
+        symlink(&external, root.join("vendor")).expect("external symlink");
+
+        let rejected = scan_project(
+            &root,
+            &ProjectScanOptions {
+                follow_symlinks: true,
+                ..ProjectScanOptions::default()
+            },
+        )
+        .expect("scan without an allowlist");
+        assert!(
+            rejected
+                .find_by_rel_path(Path::new("vendor/Shared.rs"))
+                .is_none()
+        );
+
+        let allowed = scan_project(
+            &root,
+            &ProjectScanOptions {
+                follow_symlinks: true,
+                allowed_symlink_roots: vec![external],
+                ..ProjectScanOptions::default()
+            },
+        )
+        .expect("scan with an allowlisted target");
+        assert!(
+            allowed
+                .find_by_rel_path(Path::new("vendor/Shared.rs"))
+                .is_some()
         );
     }
 

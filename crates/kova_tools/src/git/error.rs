@@ -30,6 +30,12 @@ pub enum GitError {
         /// Repository-relative paths blocking checkout.
         files: Vec<String>,
     },
+    /// A destructive Git context operation would run against a dirty worktree without explicit confirmation.
+    #[error("Git operation requires explicit confirmation because the worktree has changes: {}", .files.join(", "))]
+    ConfirmationRequired {
+        /// Repository-relative paths that may be affected.
+        files: Vec<String>,
+    },
     /// Branch name fails Git reference naming rules.
     #[error("invalid branch name `{0}`")]
     InvalidBranchName(String),

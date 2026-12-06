@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use kova_buffer::Buffer;
-use kova_config::{ProjectBuildTool, ProjectConfig, RunConfigKind};
+use kova_config::{
+    ChildProcessEnvironment, ProjectBuildTool, ProjectConfig, RunConfigKind, WorktreePathBoundary,
+    redact_sensitive_text,
+};
 use kova_lsp_dap::bsp::{
     BspEvent, BspMessageLevel, BuildRequest as BspBuildRequest, RunControl,
     TestRunRequest as BspRunRequest, run_build, run_project, run_tests,
@@ -312,16 +315,26 @@ async fn execute_build(request: BuildRunRequest, events: mpsc::UnboundedSender<A
     runner.finish().await;
 }
 
-async fn execute_explicit_build(
-    run_id: u64,
-    label: &str,
+struct PreparedExplicitBuild {
+    working_directory: PathBuf,
+    program: PathBuf,
+    args: Vec<String>,
+    env: std::collections::BTreeMap<String, String>,
+}
+
+fn prepare_explicit_build_process(
     command: kova_core::BuildToolCommand,
     env: std::collections::BTreeMap<String, String>,
-    events: mpsc::UnboundedSender<AppEvent>,
-) {
-    let started = Instant::now();
+) -> Result<PreparedExplicitBuild, (String, &'static str)> {
+    let boundary = WorktreePathBoundary::new(&command.working_directory, &[]).map_err(|error| {
+        (
+            format!("invalid worktree root: {error}"),
+            "invalid worktree root",
+        )
+    })?;
+    let working_directory = boundary.root().to_path_buf();
     let toolchain = resolve_toolchain_env(&ToolchainEnvOptions {
-        project_root: Some(command.working_directory.clone()),
+        project_root: Some(working_directory.clone()),
         ..ToolchainEnvOptions::default()
     });
     let mut env_vars = toolchain.vars;
@@ -331,10 +344,69 @@ async fn execute_explicit_build(
         .map_or_else(OsString::new, OsString::from);
     let (program, args) =
         resolve_explicit_build_program(&command.program, command.args, &effective_path);
+    let child_env = ChildProcessEnvironment::from_process(&env_vars)
+        .map_err(|error| (error.to_string(), "process environment rejected"))?;
+    Ok(PreparedExplicitBuild {
+        working_directory,
+        program,
+        args,
+        env: child_env.variables().clone(),
+    })
+}
+
+fn send_explicit_build_failure(
+    events: &mpsc::UnboundedSender<AppEvent>,
+    run_id: u64,
+    label: &str,
+    detail: String,
+    summary: String,
+) {
+    drop(events.send(AppEvent::BuildEvents {
+        run_id,
+        events: vec![
+            BuildEvent::Started {
+                label: label.to_owned(),
+            },
+            BuildEvent::Output {
+                stream: OutputStream::Stderr,
+                text: detail,
+                target: None,
+            },
+            BuildEvent::Finished {
+                success: false,
+                duration_ms: 0,
+                message: Some(summary),
+            },
+        ],
+    }));
+}
+
+async fn execute_explicit_build(
+    run_id: u64,
+    label: &str,
+    command: kova_core::BuildToolCommand,
+    env: std::collections::BTreeMap<String, String>,
+    events: mpsc::UnboundedSender<AppEvent>,
+) {
+    let started = Instant::now();
+    let prepared = match prepare_explicit_build_process(command, env) {
+        Ok(prepared) => prepared,
+        Err((detail, summary)) => {
+            send_explicit_build_failure(&events, run_id, label, detail, summary.to_owned());
+            return;
+        }
+    };
+    let PreparedExplicitBuild {
+        working_directory,
+        program,
+        args,
+        env: child_env,
+    } = prepared;
     let mut child = match Command::new(&program)
         .args(&args)
-        .current_dir(&command.working_directory)
-        .envs(&env_vars)
+        .current_dir(&working_directory)
+        .env_clear()
+        .envs(&child_env)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -343,24 +415,13 @@ async fn execute_explicit_build(
     {
         Ok(child) => child,
         Err(error) => {
-            drop(events.send(AppEvent::BuildEvents {
+            send_explicit_build_failure(
+                &events,
                 run_id,
-                events: vec![
-                    BuildEvent::Started {
-                        label: label.to_owned(),
-                    },
-                    BuildEvent::Output {
-                        stream: OutputStream::Stderr,
-                        text: format!("Failed to start {}: {error}", program.display()),
-                        target: None,
-                    },
-                    BuildEvent::Finished {
-                        success: false,
-                        duration_ms: 0,
-                        message: Some(error.to_string()),
-                    },
-                ],
-            }));
+                label,
+                format!("Failed to start {}: {error}", program.display()),
+                error.to_string(),
+            );
             return;
         }
     };
@@ -386,7 +447,7 @@ async fn execute_explicit_build(
                 run_id,
                 events: vec![BuildEvent::Output {
                     stream,
-                    text,
+                    text: redact_sensitive_text(&text),
                     target: None,
                 }],
             })
