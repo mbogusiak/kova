@@ -14,8 +14,9 @@ pub mod run_config;
 pub mod watcher;
 
 pub use databases::{
-    ConnectionProfile, ConnectionScope, DatabaseDialect, DatabasesDocument, EnvironmentTag,
-    PasswordStorage, PoolConfig, SshAuthMethod, SshTunnelConfig, SslConfig, SslMode,
+    ConnectionProfile, ConnectionScope, DatabaseDialect, DatabasesDocument, DbDriverIsolationMode,
+    DbDriverLifecyclePolicy, EnvironmentTag, PasswordStorage, PoolConfig, SshAuthMethod,
+    SshTunnelConfig, SslConfig, SslMode,
 };
 pub use document::SettingsDocument;
 pub use model::{
