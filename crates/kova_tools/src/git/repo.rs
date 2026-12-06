@@ -419,7 +419,7 @@ impl GitRepository {
 
 /// Canonicalizes `path`, falling back to canonicalizing its parent for files that do not
 /// exist (yet or anymore).
-fn canonicalize_lenient(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_lenient(path: &Path) -> PathBuf {
     if let Ok(canonical) = path.canonicalize() {
         return canonical;
     }

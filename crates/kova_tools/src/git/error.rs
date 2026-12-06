@@ -54,6 +54,43 @@ pub enum GitError {
     /// Cannot create a branch in an unborn repository with no commits yet.
     #[error("cannot create a branch before the initial commit")]
     UnbornHead,
+    /// Attempted to remove the main `BASE` worktree.
+    #[error("cannot remove main BASE worktree `{}`", .0.display())]
+    CannotRemoveMainWorktree(PathBuf),
+    /// Requested worktree path is not registered in the repository.
+    #[error("worktree `{}` not found", .0.display())]
+    WorktreeNotFound(PathBuf),
+    /// Target directory for a new worktree already exists.
+    #[error("worktree target path `{}` already exists", .0.display())]
+    WorktreePathAlreadyExists(PathBuf),
+    /// Requested branch is already checked out in another worktree.
+    #[error("branch `{branch}` is already checked out at `{}`", .worktree.display())]
+    BranchAlreadyCheckedOut {
+        /// Branch name already in use.
+        branch: String,
+        /// Existing worktree where the branch is checked out.
+        worktree: PathBuf,
+    },
+    /// Uncommitted or untracked changes block removing a worktree without confirmation.
+    #[error("worktree `{}` has uncommitted changes: {}", .path.display(), .files.join(", "))]
+    DirtyWorktree {
+        /// Canonical root of the dirty worktree.
+        path: PathBuf,
+        /// Repository-relative paths blocking removal.
+        files: Vec<String>,
+    },
+    /// Worktree is locked and cannot be removed until unlocked.
+    #[error(
+        "worktree `{}` is locked{}",
+        .path.display(),
+        .reason.as_deref().map_or_else(String::new, |r| format!(": {r}"))
+    )]
+    WorktreeLocked {
+        /// Canonical root of the locked worktree.
+        path: PathBuf,
+        /// Optional lock reason recorded by Git.
+        reason: Option<String>,
+    },
     /// External `git` remote command (`fetch` / `pull`) failed.
     #[error("git {op} failed: {message}")]
     RemoteCommandFailed {

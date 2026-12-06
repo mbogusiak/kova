@@ -748,7 +748,7 @@ fn untracked_collides_with_tree(tree: &gix::Tree<'_>, path: &str) -> GitResult<b
     Ok(false)
 }
 
-fn validate_branch_short_name(name: &str) -> GitResult<()> {
+pub(crate) fn validate_branch_short_name(name: &str) -> GitResult<()> {
     if name.is_empty()
         || name.starts_with('-')
         || name == "HEAD"
