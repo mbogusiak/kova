@@ -15,21 +15,22 @@ use kova_config::{
     is_secret_key_name, redact_sensitive_text,
 };
 use kova_core::{
-    ActiveWorkspaceContext, ProjectError, ProjectId, WorkspaceContexts, WorktreeId,
-    project_display_name,
+    ActiveWorkspaceContext, ProjectError, ProjectId, WorkspaceContexts, WorktreeContextKey,
+    WorktreeId, project_display_name,
 };
 use kova_tools::git::{
     GitError, GitRepository, WorktreeAddRequest, WorktreeBranchSpec, WorktreeRemoveOptions,
     WorktreeRole,
 };
 use kova_tools::herdr::{
-    AgentProviderKind, BlockedKind, SessionAvailability, SessionKind, SessionLifecycle,
-    SessionSnapshot,
+    AgentProviderKind, AgentProviderSpec, BlockedKind, SessionAvailability, SessionId, SessionKind,
+    SessionLifecycle, SessionSnapshot, StartSessionRequest,
 };
 use kova_ui::{
-    AddProjectPreview, BlockedQueueItem, BlockedQueueSnapshot, FinishActionKind,
-    FinishOperationResult, WorktreeAccentSlot, WorktreeAgentStatus, WorktreeBarItem,
-    WorktreeBarSnapshot, WorktreeHostCommand, inspect_project_preview,
+    AddProjectPreview, BlockedDecision, BlockedQueueItem, BlockedQueueSnapshot, FileLinkError,
+    FinishActionKind, FinishOperationResult, MiniHerdrHostCommand, MiniHerdrLaunchItem,
+    WorktreeAccentSlot, WorktreeAgentStatus, WorktreeBarItem, WorktreeBarSnapshot,
+    WorktreeHostCommand, inspect_project_preview, resolve_path_and_line_in_worktree,
 };
 
 use crate::herdr::{HerdrCommand, HerdrEvent, HerdrHostService};
@@ -77,6 +78,9 @@ pub enum WorktreeUiError {
         /// Redacted validation error description.
         message: String,
     },
+    /// Mini-Herdr `File:line` validation or physical worktree routing error (`KOVA-103`).
+    #[error(transparent)]
+    FileLink(#[from] FileLinkError),
 }
 
 /// Validated pre-start launch configuration stored per created task worktree (`KOVA-114`).
@@ -99,6 +103,66 @@ pub struct WorktreeLaunchConfig {
 #[must_use]
 pub fn inspect_project_for_add(root: &Path) -> AddProjectPreview {
     inspect_project_preview(root)
+}
+
+/// Outcome returned by [`WorktreeUiCoordinator::handle_mini_herdr_command`] (`KOVA-103`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MiniHerdrDispatchOutcome {
+    /// Requested starting a new `Claude`, `Codex`, `Gemini`, or `Shell` session in the active worktree.
+    SessionLaunchRequested {
+        /// Activated target workspace context.
+        active: ActiveWorkspaceContext,
+        /// Selected Mini-Herdr launch menu item.
+        item: MiniHerdrLaunchItem,
+    },
+    /// Sent prompt or shell text to a worktree session without `force`.
+    PromptSent {
+        /// Owning project identity.
+        project_id: ProjectId,
+        /// Owning worktree identity.
+        worktree_id: WorktreeId,
+        /// Target session identifier.
+        session_id: SessionId,
+    },
+    /// Processed an explicit human `Y` / `N` decision on a blocked session and refreshed the global queue.
+    BlockedResolved {
+        /// Owning project identity.
+        project_id: ProjectId,
+        /// Owning worktree identity.
+        worktree_id: WorktreeId,
+        /// Resolved session identifier.
+        session_id: SessionId,
+        /// Explicit human `Y` or `N` decision.
+        decision: BlockedDecision,
+        /// Resulting session lifecycle after the explicit decision.
+        next_lifecycle: SessionLifecycle,
+        /// Updated global cross-project `Blocked` queue snapshot.
+        blocked_snapshot: BlockedQueueSnapshot,
+    },
+    /// Validated and routed a `File:line[:col]` link strictly inside the matching physical worktree.
+    OpenFileInWorktree {
+        /// Owning project root (for window lookup).
+        project_root: PathBuf,
+        /// Matching physical worktree root.
+        worktree_root: PathBuf,
+        /// Matching worktree identity.
+        worktree_id: WorktreeId,
+        /// Verified absolute path inside `worktree_root`.
+        absolute_path: PathBuf,
+        /// 1-based line number.
+        line: usize,
+        /// 1-based column number.
+        column: usize,
+    },
+    /// Requested non-escalating `terminal.interrupt` on a session.
+    InterruptRequested {
+        /// Owning project identity.
+        project_id: ProjectId,
+        /// Owning worktree identity.
+        worktree_id: WorktreeId,
+        /// Target session identifier.
+        session_id: SessionId,
+    },
 }
 
 /// Outcome returned by [`WorktreeUiCoordinator::handle_command`].
@@ -825,6 +889,205 @@ impl WorktreeUiCoordinator {
         if let Some(herdr) = &self.herdr {
             drop(herdr.send(HerdrCommand::SwitchWorktree(active.clone())));
         }
+    }
+
+    /// Executes a [`MiniHerdrHostCommand`] coming from the right Mini-Herdr panel (`KOVA-103`).
+    ///
+    /// Enforces worktree scoping for session launches, explicit human `Y/N` blocked decisions
+    /// (updating the global `Blocked` queue), and physical worktree routing for `File:line`.
+    ///
+    /// # Errors
+    /// Returns [`WorktreeUiError`] if the target `(ProjectId, WorktreeId)` is unknown or if a
+    /// `File:line` target escapes the matching physical worktree root.
+    pub fn handle_mini_herdr_command(
+        &mut self,
+        command: MiniHerdrHostCommand,
+    ) -> Result<MiniHerdrDispatchOutcome, WorktreeUiError> {
+        match command {
+            MiniHerdrHostCommand::LaunchSession {
+                project_id,
+                worktree_id,
+                item,
+            } => {
+                let active = self
+                    .contexts
+                    .activate(&self.paths, &project_id, &worktree_id)?
+                    .clone();
+                let kind = launch_item_to_session_kind(item);
+                let request = StartSessionRequest {
+                    project_id,
+                    worktree_id,
+                    worktree_root: active.worktree_root.clone(),
+                    cwd: Some(active.worktree_root.clone()),
+                    kind,
+                    name: Some(item.label().to_owned()),
+                    argv: Vec::new(),
+                    env_overrides: BTreeMap::new(),
+                };
+                if let Some(herdr) = &self.herdr {
+                    drop(herdr.send(HerdrCommand::StartSession(request)));
+                }
+                Ok(MiniHerdrDispatchOutcome::SessionLaunchRequested { active, item })
+            }
+            MiniHerdrHostCommand::SendPrompt {
+                project_id,
+                worktree_id,
+                session_id,
+                text,
+            } => {
+                self.validate_registered_worktree(&project_id, &worktree_id)?;
+                if let Some(herdr) = &self.herdr {
+                    drop(herdr.send(HerdrCommand::SendInput {
+                        session_id: session_id.clone(),
+                        text,
+                        wait_ms: None,
+                    }));
+                }
+                Ok(MiniHerdrDispatchOutcome::PromptSent {
+                    project_id,
+                    worktree_id,
+                    session_id,
+                })
+            }
+            MiniHerdrHostCommand::RespondBlocked {
+                project_id,
+                worktree_id,
+                session_id,
+                decision,
+            } => self.respond_blocked_in_mini_herdr(project_id, worktree_id, session_id, decision),
+            MiniHerdrHostCommand::OpenFileLink {
+                project_id,
+                worktree_id,
+                path,
+                line,
+                column,
+            } => {
+                let (project_root, worktree_root) =
+                    self.resolve_worktree_roots(&project_id, &worktree_id)?;
+                let key = WorktreeContextKey::new(project_id, worktree_id.clone());
+                let resolved =
+                    resolve_path_and_line_in_worktree(&key, &worktree_root, &path, line, column)?;
+                Ok(MiniHerdrDispatchOutcome::OpenFileInWorktree {
+                    project_root,
+                    worktree_root,
+                    worktree_id,
+                    absolute_path: resolved.absolute_path,
+                    line: resolved.line,
+                    column: resolved.column,
+                })
+            }
+            MiniHerdrHostCommand::InterruptSession {
+                project_id,
+                worktree_id,
+                session_id,
+            } => {
+                self.validate_registered_worktree(&project_id, &worktree_id)?;
+                if let Some(herdr) = &self.herdr {
+                    drop(herdr.send(HerdrCommand::StopInterrupt {
+                        session_id: session_id.clone(),
+                        timeout_ms: None,
+                    }));
+                }
+                Ok(MiniHerdrDispatchOutcome::InterruptRequested {
+                    project_id,
+                    worktree_id,
+                    session_id,
+                })
+            }
+        }
+    }
+
+    fn respond_blocked_in_mini_herdr(
+        &mut self,
+        project_id: ProjectId,
+        worktree_id: WorktreeId,
+        session_id: SessionId,
+        decision: BlockedDecision,
+    ) -> Result<MiniHerdrDispatchOutcome, WorktreeUiError> {
+        self.validate_registered_worktree(&project_id, &worktree_id)?;
+        if let Some(herdr) = &self.herdr {
+            drop(herdr.send(HerdrCommand::SendInput {
+                session_id: session_id.clone(),
+                text: decision.wire_input().to_owned(),
+                wait_ms: None,
+            }));
+        }
+        let next_lifecycle = match decision {
+            BlockedDecision::Approve => SessionLifecycle::Working,
+            BlockedDecision::Deny => SessionLifecycle::Idle,
+        };
+        if let Some(list) = self
+            .sessions
+            .get_mut(&(project_id.clone(), worktree_id.clone()))
+            && let Some(snap) = list.iter_mut().find(|s| s.binding.session_id == session_id)
+        {
+            snap.lifecycle = next_lifecycle.clone();
+        }
+        let blocked_snapshot = self.build_blocked_queue_snapshot();
+        Ok(MiniHerdrDispatchOutcome::BlockedResolved {
+            project_id,
+            worktree_id,
+            session_id,
+            decision,
+            next_lifecycle,
+            blocked_snapshot,
+        })
+    }
+
+    fn validate_registered_worktree(
+        &self,
+        project_id: &ProjectId,
+        worktree_id: &WorktreeId,
+    ) -> Result<(), WorktreeUiError> {
+        drop(self.resolve_worktree_roots(project_id, worktree_id)?);
+        Ok(())
+    }
+
+    fn resolve_worktree_roots(
+        &self,
+        project_id: &ProjectId,
+        worktree_id: &WorktreeId,
+    ) -> Result<(PathBuf, PathBuf), WorktreeUiError> {
+        let project = self.contexts.projects.get(project_id).ok_or_else(|| {
+            ProjectError::InvalidWorkspaceContext {
+                message: format!("project `{project_id}` is not registered"),
+            }
+        })?;
+        let worktree = project.worktrees.get(worktree_id).ok_or_else(|| {
+            ProjectError::InvalidWorkspaceContext {
+                message: format!(
+                    "worktree `{worktree_id}` is not registered in project `{project_id}`"
+                ),
+            }
+        })?;
+        Ok((project.root.clone(), worktree.root.clone()))
+    }
+}
+
+fn launch_item_to_session_kind(item: MiniHerdrLaunchItem) -> SessionKind {
+    match item {
+        MiniHerdrLaunchItem::Shell => SessionKind::Shell,
+        MiniHerdrLaunchItem::Claude => SessionKind::Agent(AgentProviderSpec {
+            provider: AgentProviderKind::Claude,
+            template: Some("claude".to_owned()),
+            argv: vec!["claude".to_owned()],
+            initial_task: None,
+            verified_template: false,
+        }),
+        MiniHerdrLaunchItem::Codex => SessionKind::Agent(AgentProviderSpec {
+            provider: AgentProviderKind::Codex,
+            template: Some("codex".to_owned()),
+            argv: vec!["codex".to_owned(), "--no-daemon".to_owned()],
+            initial_task: None,
+            verified_template: false,
+        }),
+        MiniHerdrLaunchItem::Gemini => SessionKind::Agent(AgentProviderSpec {
+            provider: AgentProviderKind::Gemini,
+            template: Some("gemini".to_owned()),
+            argv: vec!["gemini".to_owned()],
+            initial_task: None,
+            verified_template: false,
+        }),
     }
 }
 

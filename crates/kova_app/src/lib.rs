@@ -42,10 +42,10 @@ use gpui::{
 use kova_config::KovaPaths;
 use kova_ui::settings::{SettingsWriteRequest, SettingsWriteSink};
 use kova_ui::{
-    BlockedQueueSnapshot, FinishOperationResult, KovaTheme, ProjectHostCommand, ProjectHostSink,
-    SaveRequest, SaveSink, StartupMetrics, StatusKind, UpdateHostCommand, UpdateHostSink,
-    WorkspaceShell, WorktreeBarSnapshot, WorktreeHostCommand, WorktreeHostSink,
-    canonicalize_or_raw,
+    BlockedQueueSnapshot, FinishOperationResult, KovaTheme, MiniHerdrHostCommand,
+    MiniHerdrHostSink, ProjectHostCommand, ProjectHostSink, SaveRequest, SaveSink, StartupMetrics,
+    StatusKind, UpdateHostCommand, UpdateHostSink, WorkspaceShell, WorktreeBarSnapshot,
+    WorktreeHostCommand, WorktreeHostSink, canonicalize_or_raw,
 };
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{mpsc, oneshot};
@@ -349,6 +349,13 @@ pub enum ProcessEvent {
         source_window: Option<WindowId>,
         /// Command to execute.
         command: WorktreeHostCommand,
+    },
+    /// Mini-Herdr right-panel command (`KOVA-103`).
+    MiniHerdrHost {
+        /// Identifier of the originating window, if known.
+        source_window: Option<WindowId>,
+        /// Command emitted by Mini-Herdr (`LaunchSession`, `SendPrompt`, `RespondBlocked`, `OpenFileLink`).
+        command: MiniHerdrHostCommand,
     },
 }
 
@@ -1202,6 +1209,10 @@ fn handle_process_event(event: ProcessEvent, cx: &mut App) {
             source_window,
             command,
         } => handle_worktree_host_command(source_window, command, cx),
+        ProcessEvent::MiniHerdrHost {
+            source_window,
+            command,
+        } => handle_mini_herdr_host_command(source_window, command, cx),
     }
 }
 
@@ -1435,6 +1446,109 @@ fn window_worktree_host_sink(
     })
 }
 
+fn window_mini_herdr_host_sink(
+    process_tx: mpsc::UnboundedSender<ProcessEvent>,
+    window_id: Arc<OnceLock<WindowId>>,
+) -> MiniHerdrHostSink {
+    Arc::new(move |command| {
+        drop(process_tx.send(ProcessEvent::MiniHerdrHost {
+            source_window: window_id.get().copied(),
+            command,
+        }));
+    })
+}
+
+fn handle_mini_herdr_host_command(
+    source_window: Option<WindowId>,
+    command: MiniHerdrHostCommand,
+    cx: &mut App,
+) {
+    let outcome = cx
+        .global_mut::<AppHostState>()
+        .worktree_coordinator
+        .handle_mini_herdr_command(command);
+
+    let resolve_window = |project_root: Option<&Path>, cx: &mut App| {
+        project_root
+            .and_then(|root| find_window_by_project_root(root, cx))
+            .or_else(|| {
+                source_window
+                    .and_then(|id| {
+                        cx.global::<AppHostState>()
+                            .registry
+                            .slots()
+                            .iter()
+                            .find(|s| s.id == id)
+                            .map(|s| s.window)
+                    })
+                    .or_else(|| resolve_target_window(cx).map(|(w, _)| w))
+            })
+    };
+
+    match outcome {
+        Ok(worktree_ui::MiniHerdrDispatchOutcome::SessionLaunchRequested { active, .. }) => {
+            if let Some(window) = resolve_window(Some(&active.project_root), cx) {
+                drop(window.update(cx, |shell, window, cx| {
+                    shell.activate_worktree_context(&active, window, cx);
+                    shell.open_mini_herdr(cx);
+                }));
+            }
+        }
+        Ok(worktree_ui::MiniHerdrDispatchOutcome::BlockedResolved {
+            project_id,
+            worktree_id,
+            session_id,
+            next_lifecycle,
+            blocked_snapshot,
+            ..
+        }) => {
+            let key = kova_core::WorktreeContextKey::new(project_id, worktree_id);
+            let windows: Vec<WindowHandle<WorkspaceShell>> = cx
+                .global::<AppHostState>()
+                .registry
+                .slots()
+                .iter()
+                .map(|s| s.window)
+                .collect();
+            for window in windows {
+                let k = key.clone();
+                let sid = session_id.clone();
+                let lifecycle = next_lifecycle.clone();
+                drop(window.update(cx, |shell, _, cx| {
+                    shell.clear_mini_herdr_blocked(&k, &sid, lifecycle, cx);
+                }));
+            }
+            broadcast_blocked_queue_snapshot(&blocked_snapshot, cx);
+        }
+        Ok(worktree_ui::MiniHerdrDispatchOutcome::OpenFileInWorktree {
+            project_root,
+            absolute_path,
+            line,
+            column,
+            ..
+        }) => {
+            if let Some(window) = resolve_window(Some(&project_root), cx) {
+                let target_line = line.saturating_sub(1);
+                let target_col = column.saturating_sub(1);
+                drop(window.update(cx, |shell, window, cx| {
+                    shell.open_path(&absolute_path, Some((target_line, target_col)), window, cx);
+                }));
+            }
+        }
+        Ok(
+            worktree_ui::MiniHerdrDispatchOutcome::PromptSent { .. }
+            | worktree_ui::MiniHerdrDispatchOutcome::InterruptRequested { .. },
+        ) => {}
+        Err(err) => {
+            if let Some(window) = resolve_window(None, cx) {
+                drop(window.update(cx, |shell, _, cx| {
+                    shell.set_notice(StatusKind::Error, err.to_string(), cx);
+                }));
+            }
+        }
+    }
+}
+
 fn handle_worktree_host_command(
     source_window: Option<WindowId>,
     command: WorktreeHostCommand,
@@ -1486,19 +1600,21 @@ fn handle_worktree_host_command(
             if let Some(window) = target_window_for(&active.project_root, cx) {
                 drop(window.update(cx, |shell, window, cx| {
                     shell.activate_worktree_context(&active, window, cx);
+                    shell.open_mini_herdr(cx);
                 }));
             }
         }
         Ok(worktree_ui::WorktreeUiDispatchOutcome::BlockedTargetActivated {
             active,
+            session_id,
             bar_snapshot,
-            ..
         }) => {
             if let Some(window) = target_window_for(&active.project_root, cx) {
                 drop(window.update(cx, |shell, window, cx| {
                     window.activate_window();
                     shell.activate_worktree_context(&active, window, cx);
                     shell.apply_worktree_bar_snapshot(bar_snapshot, cx);
+                    shell.focus_mini_herdr_session(&session_id, cx);
                 }));
             }
         }
@@ -1591,6 +1707,8 @@ pub fn open_workspace_window(
         window_project_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
     let worktree_host_sink =
         window_worktree_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
+    let mini_herdr_host_sink =
+        window_mini_herdr_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
     let update_host_sink: UpdateHostSink = Arc::new(move |cmd| {
         drop(process_tx.send(ProcessEvent::UpdateHost(cmd)));
     });
@@ -1616,6 +1734,7 @@ pub fn open_workspace_window(
                     project_host_sink,
                     update_host_sink,
                     worktree_host_sink,
+                    mini_herdr_host_sink,
                 );
                 shell.set_recent_projects(recent_projects, cx);
                 shell.apply_update_state(update_state, false, cx);
@@ -1808,6 +1927,8 @@ fn launch_initial_app(
         window_project_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
     let worktree_host_sink =
         window_worktree_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
+    let mini_herdr_host_sink =
+        window_mini_herdr_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
     let process_for_updates = process_tx.clone();
     let update_host_sink: UpdateHostSink = Arc::new(move |cmd| {
         drop(process_for_updates.send(ProcessEvent::UpdateHost(cmd)));
@@ -1838,6 +1959,7 @@ fn launch_initial_app(
                 project_host_sink,
                 update_host_sink,
                 worktree_host_sink,
+                mini_herdr_host_sink,
             );
             match project_root {
                 Some(root) => shell.with_project_root(root),
@@ -1946,6 +2068,7 @@ fn install_shell_sinks(
     project_host_sink: ProjectHostSink,
     update_host_sink: UpdateHostSink,
     worktree_host_sink: WorktreeHostSink,
+    mini_herdr_host_sink: MiniHerdrHostSink,
 ) {
     shell.set_save_sink(save_sink(runtime.clone(), events.clone()));
     shell.set_settings_sink(settings_write_sink(runtime, events.clone()));
@@ -1992,6 +2115,7 @@ fn install_shell_sinks(
     shell.set_project_host_sink(project_host_sink);
     shell.set_update_host_sink(update_host_sink);
     shell.set_worktree_host_sink(worktree_host_sink);
+    shell.set_mini_herdr_host_sink(mini_herdr_host_sink);
 }
 
 fn default_window_options(cx: &App) -> WindowOptions {
