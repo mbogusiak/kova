@@ -20,6 +20,32 @@ use crate::document::StatusKind;
 use crate::mini_herdr::MiniHerdrTabKind;
 use crate::theme::hsla_from_rgba;
 
+/// Pure headless eligibility predicate for contextual `⌘⇧F` (`Ctrl+Shift+F` on Linux)
+/// Crash/Debug-to-Agent handoff routing (`KOVA-106`, `KOVA-115`).
+///
+/// Returns `true` **only** when keyboard focus is in the bottom panel on `Run`, `Tests`, or
+/// `Debug` **and** that surface currently has an eligible failure or active/suspended debug
+/// state. In every other state (including idle Run/Tests/Debug tabs), `⌘⇧F` routes to
+/// *Find in Files*.
+#[must_use]
+pub const fn is_run_debug_handoff_eligible(
+    focused: FocusedRegion,
+    bottom_open: Option<DockToolId>,
+    run_exit_code: Option<i32>,
+    has_test_failures: bool,
+    has_active_or_suspended_debug: bool,
+) -> bool {
+    if !matches!(focused, FocusedRegion::BottomPanel) {
+        return false;
+    }
+    match bottom_open {
+        Some(DockToolId::Debug) => has_active_or_suspended_debug,
+        Some(DockToolId::Tests) => has_test_failures,
+        Some(DockToolId::Run) => matches!(run_exit_code, Some(code) if code != 0),
+        _ => false,
+    }
+}
+
 impl WorkspaceShell {
     /// Installs the host callback delivering confirmed [`AgentHandoffCommand`]s (`KOVA-106`).
     pub fn set_agent_handoff_sink(&mut self, sink: AgentHandoffSink) {
@@ -32,15 +58,28 @@ impl WorkspaceShell {
         &self.agent_handoff_modal
     }
 
-    /// Returns `true` when keyboard focus is inside a Run/Tests/Debug context where `⌘⇧F`
-    /// (`Ctrl+Shift+F` on Linux) dispatches Crash/Debug-to-Agent handoff instead of Find in Files.
+    /// Returns `true` when keyboard focus is inside a Run/Tests/Debug context **and** there is an
+    /// eligible failure or active/suspended debug state where `⌘⇧F` (`Ctrl+Shift+F` on Linux)
+    /// dispatches Crash/Debug-to-Agent handoff instead of Find in Files (`KOVA-106`, `KOVA-115`).
     #[must_use]
-    pub const fn is_run_debug_handoff_context(&self) -> bool {
-        matches!(self.dock_layout.focused, FocusedRegion::BottomPanel)
-            && matches!(
-                self.dock_layout.bottom_open,
-                Some(DockToolId::Run | DockToolId::Tests | DockToolId::Debug)
-            )
+    pub fn is_run_debug_handoff_context(&self) -> bool {
+        let run_exit_code = match &self.project_run_status {
+            Some(ProjectRunStatus::Finished { exit_code }) => *exit_code,
+            _ => None,
+        };
+        let has_test_failures = self
+            .test_runner
+            .run()
+            .is_some_and(|run| !run.failed_targets().is_empty());
+        let has_active_or_suspended_debug =
+            self.debugger.status().is_active() || !self.debugger.frames().is_empty();
+        is_run_debug_handoff_eligible(
+            self.dock_layout.focused,
+            self.dock_layout.bottom_open,
+            run_exit_code,
+            has_test_failures,
+            has_active_or_suspended_debug,
+        )
     }
 
     /// Dispatches `⌘⇧F` (`ShellAction::HandoffToAgent`) based on the active Run/Tests/Debug tab.

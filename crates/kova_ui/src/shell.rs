@@ -76,6 +76,7 @@ mod worktree_tabs;
 use context_menu::ContextMenuState;
 use worktree_tabs::WorktreeLiveSnapshot;
 
+pub use agent_handoff::is_run_debug_handoff_eligible;
 pub use blocked_queue::{
     BlockedQueueItem, BlockedQueueKeyOutcome, BlockedQueueModel, BlockedQueueSnapshot,
 };
@@ -3950,6 +3951,7 @@ impl WorkspaceShell {
             ShellAction::FindInFiles => self.open_find_in_files(window, cx),
             ShellAction::HandoffToAgent => self.trigger_run_debug_handoff(cx),
             ShellAction::OpenSearchEverywhere => self.open_search_everywhere(window, cx),
+            ShellAction::OpenCommandPalette => self.open_command_palette(window, cx),
             ShellAction::OpenSearchScope(scope) => self.open_search_scope(scope, window, cx),
             ShellAction::OpenRecentFiles => self.open_recent_files(window, cx),
             ShellAction::GoToLine => {
@@ -4003,6 +4005,8 @@ impl WorkspaceShell {
             ShellAction::DatabaseShowHistory => {
                 self.toggle_query_history_overlay(cx);
             }
+            ShellAction::NewTaskWorktree => self.open_new_task_modal(cx),
+            ShellAction::OpenBlockedQueue => self.toggle_blocked_queue(cx),
             ShellAction::Debug(action) => self.run_debug_action(action, window, cx),
         }
     }
@@ -5316,6 +5320,13 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    /// Opens the explicit *Command Palette* (`⌘K` / `Ctrl+K`, `KOVA-115`) by reusing the
+    /// existing Search Everywhere overlay pre-focused on [`SearchScope::Actions`] (no second
+    /// search palette is created).
+    pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.open_search_scope(SearchScope::Actions, window, cx);
+    }
+
     /// Opens *Search Everywhere* pre-focused on `scope` (`Cmd+O`, `Cmd+Shift+O`, `Cmd+Alt+O`, `Cmd+Shift+A`).
     pub fn open_search_scope(
         &mut self,
@@ -5795,7 +5806,9 @@ impl WorkspaceShell {
             };
             if matches!(
                 action,
-                ShellAction::OpenSearchEverywhere | ShellAction::EditorEscape
+                ShellAction::OpenSearchEverywhere
+                    | ShellAction::OpenCommandPalette
+                    | ShellAction::EditorEscape
             ) {
                 continue;
             }
@@ -9042,6 +9055,7 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::open_settings_action))
             .on_action(cx.listener(Self::check_for_updates_action))
             .on_action(cx.listener(Self::search_everywhere_action))
+            .on_action(cx.listener(Self::command_palette_action))
             .on_action(cx.listener(Self::toggle_project_tree_action))
             .on_action(cx.listener(Self::toggle_terminal_action))
             .on_action(cx.listener(Self::toggle_git_action))
@@ -9063,22 +9077,7 @@ impl Render for WorkspaceShell {
             .on_scroll_wheel(cx.listener(|this, _, _, cx| {
                 this.close_context_menu(cx);
             }))
-            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                this.handle_context_menu_outside_click(event, cx);
-                this.handle_project_dropdown_outside_click(event, cx);
-                this.handle_completion_outside_click(event, window, cx);
-                this.handle_quick_fix_outside_click(event, window, cx);
-                this.handle_refactor_outside_click(event, cx);
-                this.handle_hover_doc_outside_click(event, cx);
-                this.handle_parameter_info_outside_click(event, cx);
-                this.handle_project_overlay_outside_click(event, window, cx);
-                this.handle_worktree_bar_outside_click(event, cx);
-                this.close_tab_bar_run_dropdown();
-                if this.build_menu_open {
-                    this.build_menu_open = false;
-                    cx.notify();
-                }
-            }))
+            .capture_any_mouse_down(cx.listener(Self::handle_capture_any_mouse_down))
             .child(self.render_titlebar(p, cx))
             .child(self.render_worktree_bar(p, cx))
             .child(workspace);
@@ -9087,6 +9086,27 @@ impl Render for WorkspaceShell {
 }
 
 impl WorkspaceShell {
+    fn handle_capture_any_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.handle_context_menu_outside_click(event, cx);
+        self.handle_project_dropdown_outside_click(event, cx);
+        self.handle_completion_outside_click(event, window, cx);
+        self.handle_quick_fix_outside_click(event, window, cx);
+        self.handle_refactor_outside_click(event, cx);
+        self.handle_hover_doc_outside_click(event, cx);
+        self.handle_parameter_info_outside_click(event, cx);
+        self.handle_project_overlay_outside_click(event, window, cx);
+        self.handle_worktree_bar_outside_click(event, cx);
+        self.close_tab_bar_run_dropdown();
+        if self.build_menu_open {
+            self.build_menu_open = false;
+            cx.notify();
+        }
+    }
     fn attach_overlays(
         &self,
         root: Div,

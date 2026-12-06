@@ -14,17 +14,22 @@ action = "navigation.search_everywhere"
 
 [[bindings]]
 context = "Global"
+key = "ctrl+k"
+action = "navigation.command_palette"
+
+[[bindings]]
+context = "Global"
 key = "ctrl+shift+a"
 action = "navigation.find_action"
 
 [[bindings]]
 context = "Workspace"
-key = "ctrl+n"
+key = "ctrl+o"
 action = "navigation.go_to_class"
 
 [[bindings]]
 context = "Workspace"
-key = "ctrl+shift+n"
+key = ["ctrl+shift+n", "ctrl+shift+o"]
 action = "navigation.go_to_file"
 
 [[bindings]]
@@ -259,6 +264,12 @@ action = "editor.find_in_files"
 
 [[bindings]]
 context = "Workspace"
+key = "ctrl+shift+f"
+action = "run.handoff_to_agent"
+when = "run_debug_handoff_eligible"
+
+[[bindings]]
+context = "Workspace"
 key = "ctrl+shift+r"
 action = "editor.replace_in_files"
 
@@ -412,7 +423,7 @@ action = "tool_window.project"
 [[bindings]]
 context = "Workspace"
 key = "alt+2"
-action = "tool_window.database"
+action = "tool_window.problems"
 
 [[bindings]]
 context = "Workspace"
@@ -432,7 +443,7 @@ action = "tool_window.debug"
 [[bindings]]
 context = "Workspace"
 key = "alt+6"
-action = "tool_window.problems"
+action = "tool_window.database"
 
 [[bindings]]
 context = "Workspace"
@@ -471,7 +482,7 @@ action = "view.close_tab"
 
 [[bindings]]
 context = "Workspace"
-key = "ctrl+k"
+key = "ctrl+shift+k"
 action = "git.commit"
 
 [[bindings]]
@@ -481,7 +492,7 @@ action = "git.branches"
 
 [[bindings]]
 context = "Workspace"
-key = "ctrl+shift+k"
+key = "ctrl+alt+k"
 action = "git.push"
 
 [[bindings]]
@@ -635,3 +646,17 @@ when = "sql_console_active"
 context = "Workspace"
 key = "ctrl+alt+e"
 action = "database.show_history"
+
+# ==============================================================================
+# Worktree & Agent Orchestration (KOVA-097 / KOVA-115)
+# ==============================================================================
+
+[[bindings]]
+context = "Workspace"
+key = "ctrl+n"
+action = "worktree.new_task"
+
+[[bindings]]
+context = "Workspace"
+key = "ctrl+j"
+action = "worktree.open_blocked_queue"

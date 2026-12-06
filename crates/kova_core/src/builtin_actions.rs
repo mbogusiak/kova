@@ -17,6 +17,8 @@ pub mod ids {
 
     /// Open *Search Everywhere* modal.
     pub const NAVIGATION_SEARCH_EVERYWHERE: &str = "navigation.search_everywhere";
+    /// Open explicit *Command Palette* (`Cmd+K` / `Ctrl+K`, `KOVA-115`).
+    pub const NAVIGATION_COMMAND_PALETTE: &str = "navigation.command_palette";
     /// Open *Find Action* command palette.
     pub const NAVIGATION_FIND_ACTION: &str = "navigation.find_action";
     /// Open *Go to Class* popup.
@@ -182,6 +184,9 @@ pub mod ids {
     pub const DEBUG_RESUME: &str = "debug.resume";
     /// Evaluate expression in active debug frame.
     pub const DEBUG_EVALUATE_EXPRESSION: &str = "debug.evaluate_expression";
+    /// Send redacted Run/Test failure or Debug state context to the active worktree agent
+    /// (`KOVA-106`, `KOVA-115`).
+    pub const RUN_HANDOFF_TO_AGENT: &str = "run.handoff_to_agent";
 
     // --- Tool Windows, View, Git & Vim ---
 
@@ -275,6 +280,13 @@ pub mod ids {
     pub const DATABASE_CANCEL_QUERY: &str = "database.cancel_query";
     /// Open or close the SQL Query History overlay.
     pub const DATABASE_SHOW_HISTORY: &str = "database.show_history";
+
+    // --- Worktree & Agent Orchestration (KOVA-097 / KOVA-115) ---
+
+    /// Open the `+ Task` new worktree modal (`Cmd+N` / `Ctrl+N`).
+    pub const WORKTREE_NEW_TASK: &str = "worktree.new_task";
+    /// Open or close the global cross-project `Blocked` agent queue (`Cmd+J` / `Ctrl+J`).
+    pub const WORKTREE_OPEN_BLOCKED_QUEUE: &str = "worktree.open_blocked_queue";
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -332,6 +344,13 @@ const BUILTIN_SPECS: &[BuiltinActionSpec] = &[
         "Search Everywhere",
         ActionCategory::Navigation,
         "Search classes, files, symbols, and IDE actions in one popup",
+        WhenScope::Global,
+    ),
+    spec(
+        ids::NAVIGATION_COMMAND_PALETTE,
+        "Command Palette",
+        ActionCategory::Navigation,
+        "Open the Command Palette to search and execute registered IDE actions",
         WhenScope::Global,
     ),
     spec(
@@ -883,6 +902,13 @@ const BUILTIN_SPECS: &[BuiltinActionSpec] = &[
         "Evaluate an expression in the suspended debug frame",
         WhenScope::Workspace,
     ),
+    spec(
+        ids::RUN_HANDOFF_TO_AGENT,
+        "Send Crash / Debug Context to Agent",
+        ActionCategory::RunDebug,
+        "Send redacted Run/Test failure or Debug state context to the active worktree agent",
+        WhenScope::Workspace,
+    ),
     // Tool Windows, View, Git & Vim
     spec(
         ids::TOOL_WINDOW_PROJECT,
@@ -1176,6 +1202,20 @@ const BUILTIN_SPECS: &[BuiltinActionSpec] = &[
         "SQL Query History",
         ActionCategory::Navigation,
         "Open or close the SQL Query History overlay",
+        WhenScope::Workspace,
+    ),
+    spec(
+        ids::WORKTREE_NEW_TASK,
+        "New Task Worktree...",
+        ActionCategory::Project,
+        "Create a new task worktree and optionally launch a worktree agent",
+        WhenScope::Workspace,
+    ),
+    spec(
+        ids::WORKTREE_OPEN_BLOCKED_QUEUE,
+        "Blocked Queue",
+        ActionCategory::ToolWindow,
+        "Open or close the global cross-project Blocked agent queue",
         WhenScope::Workspace,
     ),
 ];

@@ -104,6 +104,7 @@ fn trigger_double_shift(
 
 const EXPECTED_REQUIRED_IDS: &[&str] = &[
     ids::NAVIGATION_SEARCH_EVERYWHERE,
+    ids::NAVIGATION_COMMAND_PALETTE,
     ids::NAVIGATION_FIND_ACTION,
     ids::NAVIGATION_GO_TO_CLASS,
     ids::NAVIGATION_GO_TO_FILE,
@@ -182,6 +183,7 @@ const EXPECTED_REQUIRED_IDS: &[&str] = &[
     ids::DEBUG_STEP_OUT,
     ids::DEBUG_RESUME,
     ids::DEBUG_EVALUATE_EXPRESSION,
+    ids::RUN_HANDOFF_TO_AGENT,
     ids::TOOL_WINDOW_PROJECT,
     ids::TOOL_WINDOW_STRUCTURE,
     ids::TOOL_WINDOW_DATABASE,
@@ -224,6 +226,8 @@ const EXPECTED_REQUIRED_IDS: &[&str] = &[
     ids::DATABASE_EXECUTE_QUERY,
     ids::DATABASE_CANCEL_QUERY,
     ids::DATABASE_SHOW_HISTORY,
+    ids::WORKTREE_NEW_TASK,
+    ids::WORKTREE_OPEN_BLOCKED_QUEUE,
 ];
 
 #[test]
@@ -279,6 +283,7 @@ fn exhaustive_focus_context_matrix_is_unambiguous_on_both_platforms() {
 
         let sql_state = ContextState::new().with_flag("sql_console_active", true);
         let diff_state = ContextState::new().with_flag("diff_viewer_active", true);
+        let handoff_state = ContextState::new().with_flag("run_debug_handoff_eligible", true);
 
         // Every rule in the preset must resolve cleanly to its exact target in its own root context.
         for rule in &layer.rules {
@@ -293,6 +298,9 @@ fn exhaustive_focus_context_matrix_is_unambiguous_on_both_platforms() {
                         || id.as_str() == ids::GIT_DIFF_PREV_CHANGE =>
                 {
                     &diff_state
+                }
+                BindingTarget::Action(id) if id.as_str() == ids::RUN_HANDOFF_TO_AGENT => {
+                    &handoff_state
                 }
                 _ => &state,
             };
@@ -366,6 +374,11 @@ fn exhaustive_focus_context_matrix_is_unambiguous_on_both_platforms() {
 }
 
 const MAC_FR2_CASES: &[(&str, FocusContext, &str)] = &[
+    (
+        "cmd+k",
+        FocusContext::Global,
+        ids::NAVIGATION_COMMAND_PALETTE,
+    ),
     (
         "cmd+shift+a",
         FocusContext::Global,
@@ -633,7 +646,7 @@ const MAC_FR2_CASES: &[(&str, FocusContext, &str)] = &[
         ids::DEBUG_EVALUATE_EXPRESSION,
     ),
     ("cmd+1", FocusContext::Workspace, ids::TOOL_WINDOW_PROJECT),
-    ("cmd+2", FocusContext::Workspace, ids::TOOL_WINDOW_DATABASE),
+    ("cmd+2", FocusContext::Workspace, ids::TOOL_WINDOW_PROBLEMS),
     (
         "cmd+3",
         FocusContext::Workspace,
@@ -641,7 +654,7 @@ const MAC_FR2_CASES: &[(&str, FocusContext, &str)] = &[
     ),
     ("cmd+4", FocusContext::Workspace, ids::TOOL_WINDOW_RUN),
     ("cmd+5", FocusContext::Workspace, ids::TOOL_WINDOW_DEBUG),
-    ("cmd+6", FocusContext::Workspace, ids::TOOL_WINDOW_PROBLEMS),
+    ("cmd+6", FocusContext::Workspace, ids::TOOL_WINDOW_DATABASE),
     ("cmd+7", FocusContext::Workspace, ids::TOOL_WINDOW_STRUCTURE),
     ("cmd+9", FocusContext::Workspace, ids::TOOL_WINDOW_GIT),
     (
@@ -661,27 +674,43 @@ const MAC_FR2_CASES: &[(&str, FocusContext, &str)] = &[
     ),
     ("cmd+,", FocusContext::Global, ids::VIEW_OPEN_SETTINGS),
     ("cmd+w", FocusContext::Workspace, ids::VIEW_CLOSE_TAB),
-    ("cmd+k", FocusContext::Workspace, ids::GIT_COMMIT),
+    ("cmd+shift+k", FocusContext::Workspace, ids::GIT_COMMIT),
     ("ctrl+v", FocusContext::Workspace, ids::GIT_BRANCHES),
     ("cmd+shift+`", FocusContext::Workspace, ids::GIT_BRANCHES),
-    ("cmd+shift+k", FocusContext::Workspace, ids::GIT_PUSH),
+    ("cmd+alt+k", FocusContext::Workspace, ids::GIT_PUSH),
     ("cmd+t", FocusContext::Workspace, ids::GIT_UPDATE_PROJECT),
     ("ctrl+alt+shift+v", FocusContext::Workspace, ids::VIM_TOGGLE),
+    ("cmd+n", FocusContext::Workspace, ids::WORKTREE_NEW_TASK),
+    (
+        "cmd+j",
+        FocusContext::Workspace,
+        ids::WORKTREE_OPEN_BLOCKED_QUEUE,
+    ),
 ];
 
 const LINUX_FR2_CASES: &[(&str, FocusContext, &str)] = &[
+    (
+        "ctrl+k",
+        FocusContext::Global,
+        ids::NAVIGATION_COMMAND_PALETTE,
+    ),
     (
         "ctrl+shift+a",
         FocusContext::Global,
         ids::NAVIGATION_FIND_ACTION,
     ),
     (
-        "ctrl+n",
+        "ctrl+o",
         FocusContext::Workspace,
         ids::NAVIGATION_GO_TO_CLASS,
     ),
     (
         "ctrl+shift+n",
+        FocusContext::Workspace,
+        ids::NAVIGATION_GO_TO_FILE,
+    ),
+    (
+        "ctrl+shift+o",
         FocusContext::Workspace,
         ids::NAVIGATION_GO_TO_FILE,
     ),
@@ -945,7 +974,7 @@ const LINUX_FR2_CASES: &[(&str, FocusContext, &str)] = &[
         ids::DEBUG_EVALUATE_EXPRESSION,
     ),
     ("alt+1", FocusContext::Workspace, ids::TOOL_WINDOW_PROJECT),
-    ("alt+2", FocusContext::Workspace, ids::TOOL_WINDOW_DATABASE),
+    ("alt+2", FocusContext::Workspace, ids::TOOL_WINDOW_PROBLEMS),
     (
         "alt+3",
         FocusContext::Workspace,
@@ -953,7 +982,7 @@ const LINUX_FR2_CASES: &[(&str, FocusContext, &str)] = &[
     ),
     ("alt+4", FocusContext::Workspace, ids::TOOL_WINDOW_RUN),
     ("alt+5", FocusContext::Workspace, ids::TOOL_WINDOW_DEBUG),
-    ("alt+6", FocusContext::Workspace, ids::TOOL_WINDOW_PROBLEMS),
+    ("alt+6", FocusContext::Workspace, ids::TOOL_WINDOW_DATABASE),
     ("alt+7", FocusContext::Workspace, ids::TOOL_WINDOW_STRUCTURE),
     ("alt+9", FocusContext::Workspace, ids::TOOL_WINDOW_GIT),
     (
@@ -974,12 +1003,18 @@ const LINUX_FR2_CASES: &[(&str, FocusContext, &str)] = &[
     ("ctrl+alt+s", FocusContext::Global, ids::VIEW_OPEN_SETTINGS),
     ("ctrl+,", FocusContext::Global, ids::VIEW_OPEN_SETTINGS),
     ("ctrl+f4", FocusContext::Workspace, ids::VIEW_CLOSE_TAB),
-    ("ctrl+k", FocusContext::Workspace, ids::GIT_COMMIT),
+    ("ctrl+shift+k", FocusContext::Workspace, ids::GIT_COMMIT),
     ("alt+`", FocusContext::Workspace, ids::GIT_BRANCHES),
     ("ctrl+shift+`", FocusContext::Workspace, ids::GIT_BRANCHES),
-    ("ctrl+shift+k", FocusContext::Workspace, ids::GIT_PUSH),
+    ("ctrl+alt+k", FocusContext::Workspace, ids::GIT_PUSH),
     ("ctrl+t", FocusContext::Workspace, ids::GIT_UPDATE_PROJECT),
     ("ctrl+alt+shift+v", FocusContext::Workspace, ids::VIM_TOGGLE),
+    ("ctrl+n", FocusContext::Workspace, ids::WORKTREE_NEW_TASK),
+    (
+        "ctrl+j",
+        FocusContext::Workspace,
+        ids::WORKTREE_OPEN_BLOCKED_QUEUE,
+    ),
 ];
 
 #[test]
@@ -1277,23 +1312,149 @@ fn jetbrains_init_and_dispatch_stay_well_under_latency_budget() {
 }
 
 #[test]
-fn git_commit_is_bound_to_primary_k_on_both_platforms() {
+fn command_palette_reserves_primary_k_and_remaps_git_commit_to_primary_shift_k() {
     use kova_core::builtin_actions::ids;
     use kova_core::keymap::presets::jetbrains_keymap_layer_ref;
 
-    let mac = jetbrains_keymap_layer_ref(Platform::MacOs)
+    let mac_palette = jetbrains_keymap_layer_ref(Platform::MacOs)
+        .chord_for_action(ids::NAVIGATION_COMMAND_PALETTE)
+        .expect("navigation.command_palette bound on macOS");
+    assert_eq!(mac_palette.to_string(), "cmd+k");
+    let linux_palette = jetbrains_keymap_layer_ref(Platform::Linux)
+        .chord_for_action(ids::NAVIGATION_COMMAND_PALETTE)
+        .expect("navigation.command_palette bound on Linux");
+    assert_eq!(linux_palette.to_string(), "ctrl+k");
+
+    let mac_commit = jetbrains_keymap_layer_ref(Platform::MacOs)
         .chord_for_action(ids::GIT_COMMIT)
         .expect("git.commit bound on macOS");
-    assert_eq!(mac.to_string(), "cmd+k");
-    let linux = jetbrains_keymap_layer_ref(Platform::Linux)
+    assert_eq!(mac_commit.to_string(), "shift+cmd+k");
+    let linux_commit = jetbrains_keymap_layer_ref(Platform::Linux)
         .chord_for_action(ids::GIT_COMMIT)
         .expect("git.commit bound on Linux");
-    assert_eq!(linux.to_string(), "ctrl+k");
+    assert_eq!(linux_commit.to_string(), "ctrl+shift+k");
+
+    let mac_push = jetbrains_keymap_layer_ref(Platform::MacOs)
+        .chord_for_action(ids::GIT_PUSH)
+        .expect("git.push bound on macOS");
+    assert_eq!(mac_push.to_string(), "alt+cmd+k");
+    let linux_push = jetbrains_keymap_layer_ref(Platform::Linux)
+        .chord_for_action(ids::GIT_PUSH)
+        .expect("git.push bound on Linux");
+    assert_eq!(linux_push.to_string(), "ctrl+alt+k");
+
     assert!(
         jetbrains_keymap_layer_ref(Platform::MacOs)
             .chord_for_action("no.such.action")
             .is_none()
     );
+}
+
+#[test]
+fn cmd_shift_f_routes_contextually_between_find_in_files_and_run_debug_handoff() {
+    let mac = build_effective_keymap(Platform::MacOs, None).expect("macos");
+    let linux = build_effective_keymap(Platform::Linux, None).expect("linux");
+    let eligible = ContextState::new().with_flag("run_debug_handoff_eligible", true);
+    let plain = ContextState::new();
+
+    for (resolver, chord) in [(&mac, "cmd+shift+f"), (&linux, "ctrl+shift+f")] {
+        // Eligible Run/Debug failure or debug state routes to KOVA-106 handoff.
+        assert_matches_action(
+            resolver,
+            chord,
+            FocusContext::ToolWindow,
+            &eligible,
+            ids::RUN_HANDOFF_TO_AGENT,
+        );
+        // Without eligible state (even in ToolWindow or EditorText), routes to Find in Files.
+        assert_matches_action(
+            resolver,
+            chord,
+            FocusContext::ToolWindow,
+            &plain,
+            ids::EDITOR_FIND_IN_FILES,
+        );
+        assert_matches_action(
+            resolver,
+            chord,
+            FocusContext::EditorText,
+            &plain,
+            ids::EDITOR_FIND_IN_FILES,
+        );
+        // Modal barriers never leak Workspace-scoped Find in Files or Handoff.
+        assert_eq!(
+            dispatch_chord_str(resolver, chord, FocusContext::SearchEverywhere, &eligible),
+            KeyDispatch::NotMatched
+        );
+        assert_eq!(
+            dispatch_chord_str(resolver, chord, FocusContext::SettingsModal, &plain),
+            KeyDispatch::NotMatched
+        );
+    }
+}
+
+#[test]
+fn no_duplicate_effective_shortcuts_across_contexts_and_flag_states_on_mac_and_linux() {
+    let flag_states = [
+        ContextState::new(),
+        ContextState::new().with_flag("sql_console_active", true),
+        ContextState::new().with_flag("diff_viewer_active", true),
+        ContextState::new().with_flag("run_debug_handoff_eligible", true),
+        ContextState::new().with_flag("vim_enabled", true),
+    ];
+
+    for platform in [Platform::MacOs, Platform::Linux] {
+        let layer = jetbrains_keymap_layer(platform);
+        let mut by_chord: BTreeMap<KeyChord, Vec<_>> = BTreeMap::new();
+        for rule in &layer.rules {
+            by_chord.entry(rule.chord.clone()).or_default().push(rule);
+        }
+
+        for ctx in FocusContext::ALL {
+            let stack = FocusStack::from_leaf(ctx);
+            for state in &flag_states {
+                for (chord, rules) in &by_chord {
+                    let mut winning: Vec<(u8, u16, &BindingTarget)> = Vec::new();
+                    for rule in rules {
+                        let Some(root_depth) = (match rule.root_context {
+                            Some(rc) => stack.depth_of(rc),
+                            None => Some(0),
+                        }) else {
+                            continue;
+                        };
+                        let (when_depth, when_spec) = match &rule.when {
+                            Some(expr) => {
+                                if !expr.matches(&stack, state) {
+                                    continue;
+                                }
+                                (
+                                    expr.max_matched_context_depth(&stack).unwrap_or(0),
+                                    expr.specificity(),
+                                )
+                            }
+                            None => (0, 0),
+                        };
+                        winning.push((root_depth.max(when_depth), when_spec, &rule.target));
+                    }
+
+                    if let Some(&(max_depth, max_spec, _)) =
+                        winning.iter().max_by_key(|(d, s, _)| (*d, *s))
+                    {
+                        let top_targets: HashSet<_> = winning
+                            .iter()
+                            .filter(|(d, s, _)| *d == max_depth && *s == max_spec)
+                            .map(|(_, _, t)| *t)
+                            .collect();
+                        assert_eq!(
+                            top_targets.len(),
+                            1,
+                            "duplicate effective shortcut `{chord}` on {platform} in {ctx:?}: {top_targets:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

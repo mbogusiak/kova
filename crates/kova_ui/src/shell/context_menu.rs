@@ -294,7 +294,7 @@ const GIT_MENU_ROWS: &[(GitContextCommand, &str, &str, Option<&str>)] = &[
         "Rollback...",
         Some("⌥⌘Z"),
     ),
-    (GitContextCommand::Push, "push", "Push...", Some("⇧⌘K")),
+    (GitContextCommand::Push, "push", "Push...", Some("⌥⌘K")),
     (GitContextCommand::Pull, "pull", "Pull...", None),
     (GitContextCommand::Fetch, "fetch", "Fetch", None),
     (GitContextCommand::Merge, "merge", "Merge...", None),

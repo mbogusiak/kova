@@ -41,6 +41,9 @@ pub const VIM_ENABLED_FLAG: &str = "vim_enabled";
 pub const SQL_CONSOLE_ACTIVE_FLAG: &str = "sql_console_active";
 /// Context flag set while a Git Diff Viewer or Merge Resolver tab is active (`KOVA-080`).
 pub const DIFF_VIEWER_ACTIVE_FLAG: &str = "diff_viewer_active";
+/// Context flag set while Run/Tests/Debug focus context has an eligible failure or debug state
+/// for Crash/Debug-to-Agent handoff (`KOVA-106`, `KOVA-115`).
+pub const RUN_DEBUG_HANDOFF_ELIGIBLE_FLAG: &str = "run_debug_handoff_eligible";
 
 /// Maps a GPUI key name onto a headless [`KeyCode`].
 fn key_code(key: &str) -> Option<KeyCode> {
@@ -225,6 +228,8 @@ pub enum ShellAction {
     AddNextOccurrence,
     /// Open *Search Everywhere* (`Shift Shift`).
     OpenSearchEverywhere,
+    /// Open explicit *Command Palette* (`Cmd+K` / `Ctrl+K`, `KOVA-115`).
+    OpenCommandPalette,
     /// Open *Search Everywhere* pre-focused on a specific scope tab (`Cmd+O`, `Cmd+Shift+O`, `Cmd+Alt+O`, `Cmd+Shift+A`).
     OpenSearchScope(SearchScope),
     /// Open *Recent Files* popup (`Cmd+E` / `Ctrl+E`).
@@ -239,7 +244,7 @@ pub enum ShellAction {
     OpenSettings,
     /// Check for newer Kova releases (`app.check_for_updates`).
     CheckForUpdates,
-    /// Open or close the Git *Commit* panel (`Cmd+K` / `Ctrl+K`).
+    /// Open or close the Git *Commit* panel (`Cmd+Shift+K` / `Ctrl+Shift+K`, `KOVA-115`).
     ToggleCommitPanel,
     /// Open or close the *Git Branches* popup (`Ctrl+V` / `Cmd+Shift+grave` on macOS, `Alt+grave` / `Ctrl+Shift+grave` on Linux).
     ToggleBranchesPopup,
@@ -325,6 +330,10 @@ pub enum ShellAction {
     ShowGitLog,
     /// Open the 3-way Merge Resolver for the active conflicted file (`KOVA-080`).
     ResolveConflicts,
+    /// Open the `+ Task` new worktree modal (`Cmd+N` / `Ctrl+N`, `KOVA-097`, `KOVA-115`).
+    NewTaskWorktree,
+    /// Open or close the global cross-project `Blocked` agent queue (`Cmd+J` / `Ctrl+J`, `KOVA-097`, `KOVA-115`).
+    OpenBlockedQueue,
     /// JVM debugger command (`KOVA-041`).
     Debug(DebugShellAction),
 }
@@ -428,8 +437,17 @@ impl ShellAction {
             ids::EDITOR_FIND_PREV => Self::FindPrev,
             ids::EDITOR_FIND_IN_FILES => Self::FindInFiles,
             ids::NAVIGATION_SEARCH_EVERYWHERE => Self::OpenSearchEverywhere,
+            ids::NAVIGATION_COMMAND_PALETTE => Self::OpenCommandPalette,
             ids::VIEW_OPEN_SETTINGS => Self::OpenSettings,
             ids::APP_CHECK_FOR_UPDATES => Self::CheckForUpdates,
+            other => return Self::tools_from_action_id(other),
+        })
+    }
+
+    /// Maps Git, Build/Run/Debug, Database, Worktree, and refactoring action IDs onto shell
+    /// commands.
+    fn tools_from_action_id(action: &str) -> Option<Self> {
+        Some(match action {
             ids::GIT_COMMIT => Self::ToggleCommitPanel,
             ids::GIT_BRANCHES => Self::ToggleBranchesPopup,
             ids::GIT_DIFF_NEXT_CHANGE => Self::DiffNextChange,
@@ -440,6 +458,7 @@ impl ShellAction {
             ids::RUN_RUN_CONTEXT => Self::RunContext,
             ids::RUN_RUN_LAST => Self::RunLast,
             ids::RUN_RUN_ALL_TESTS => Self::RunAllTests,
+            ids::RUN_HANDOFF_TO_AGENT => Self::HandoffToAgent,
             ids::DEBUG_TOGGLE_LINE_BREAKPOINT => Self::Debug(DebugShellAction::ToggleBreakpoint),
             ids::DEBUG_STEP_OVER => Self::Debug(DebugShellAction::StepOver),
             ids::DEBUG_STEP_INTO => Self::Debug(DebugShellAction::StepInto),
@@ -453,6 +472,8 @@ impl ShellAction {
             ids::DATABASE_EXECUTE_QUERY => Self::DatabaseExecuteQuery,
             ids::DATABASE_CANCEL_QUERY => Self::DatabaseCancelQuery,
             ids::DATABASE_SHOW_HISTORY => Self::DatabaseShowHistory,
+            ids::WORKTREE_NEW_TASK => Self::NewTaskWorktree,
+            ids::WORKTREE_OPEN_BLOCKED_QUEUE => Self::OpenBlockedQueue,
             other => return Self::refactor_from_action_id(other),
         })
     }
@@ -519,7 +540,7 @@ pub struct KeyDispatchLayer {
     epoch: u64,
     cached_leaf: FocusContext,
     cached_stack: FocusStack,
-    cached_states: [ContextState; 16],
+    cached_states: [ContextState; 32],
     prev_shift: bool,
     prev_capslock: bool,
 }
@@ -539,10 +560,11 @@ impl KeyDispatchLayer {
     pub fn with_resolver(resolver: KeymapResolver) -> Self {
         let build_state = |idx: usize| {
             ContextState::new()
-                .with_flag(VIM_ENABLED_FLAG, idx & 0b1000 != 0)
-                .with_flag("editor_read_only", idx & 0b0100 != 0)
-                .with_flag(SQL_CONSOLE_ACTIVE_FLAG, idx & 0b0010 != 0)
-                .with_flag(DIFF_VIEWER_ACTIVE_FLAG, idx & 0b0001 != 0)
+                .with_flag(RUN_DEBUG_HANDOFF_ELIGIBLE_FLAG, idx & 0b1_0000 != 0)
+                .with_flag(VIM_ENABLED_FLAG, idx & 0b0_1000 != 0)
+                .with_flag("editor_read_only", idx & 0b0_0100 != 0)
+                .with_flag(SQL_CONSOLE_ACTIVE_FLAG, idx & 0b0_0010 != 0)
+                .with_flag(DIFF_VIEWER_ACTIVE_FLAG, idx & 0b0_0001 != 0)
         };
         let cached_states = std::array::from_fn(build_state);
         Self {
@@ -557,8 +579,9 @@ impl KeyDispatchLayer {
         }
     }
 
-    const fn state_index(ctx: DispatchContext) -> usize {
-        ((ctx.vim_enabled as usize) << 3)
+    const fn state_index(ctx: DispatchContext, run_debug_handoff_eligible: bool) -> usize {
+        ((run_debug_handoff_eligible as usize) << 4)
+            | ((ctx.vim_enabled as usize) << 3)
             | ((ctx.editor_read_only as usize) << 2)
             | ((ctx.sql_console_active as usize) << 1)
             | (ctx.diff_viewer_active as usize)
@@ -627,10 +650,11 @@ impl KeyDispatchLayer {
         self.dispatch_with_run_debug_context(stroke, ctx, false, now)
     }
 
-    /// Feeds one key-down stroke and resolves it against the keymap, routing `Cmd+Shift+F`
-    /// (`Ctrl+Shift+F` on Linux) to [`ShellAction::HandoffToAgent`] when
-    /// `run_debug_context_active` is `true` and preserving [`ShellAction::FindInFiles`] outside
-    /// Run/Debug contexts (`KOVA-106`).
+    /// Feeds one key-down stroke and resolves it against the central `kova_core` keymap,
+    /// setting `run_debug_handoff_eligible` so `Cmd+Shift+F` (`Ctrl+Shift+F` on Linux) routes
+    /// contextually to [`ShellAction::HandoffToAgent`] only when Run/Debug has an eligible
+    /// failure or debug state and otherwise to [`ShellAction::FindInFiles`] (`KOVA-106`,
+    /// `KOVA-115`).
     pub fn dispatch_with_run_debug_context(
         &mut self,
         stroke: KeyStroke,
@@ -640,21 +664,7 @@ impl KeyDispatchLayer {
     ) -> DispatchOutcome {
         self.update_cached_context(ctx.leaf);
         let had_pending = self.has_pending();
-        if !had_pending {
-            if run_debug_context_active && stroke == handoff_shortcut(self.resolver.platform()) {
-                self.epoch = self.epoch.wrapping_add(1);
-                return DispatchOutcome::Action(ShellAction::HandoffToAgent);
-            }
-            let db_shortcut = match self.resolver.platform() {
-                Platform::MacOs => KeyStroke::new(Modifiers::META, KeyCode::Char('6')),
-                Platform::Linux => KeyStroke::new(Modifiers::ALT, KeyCode::Char('6')),
-            };
-            if stroke == db_shortcut {
-                self.epoch = self.epoch.wrapping_add(1);
-                return DispatchOutcome::Action(ShellAction::ToggleTool(DockToolId::Database));
-            }
-        }
-        let state_idx = Self::state_index(ctx);
+        let state_idx = Self::state_index(ctx, run_debug_context_active);
         let result = self.session.on_key_down(
             &self.resolver,
             stroke,
@@ -700,7 +710,7 @@ impl KeyDispatchLayer {
         self.prev_shift = modifiers.shift;
 
         self.update_cached_context(ctx.leaf);
-        let state_idx = Self::state_index(ctx);
+        let state_idx = Self::state_index(ctx, false);
         let result = self.session.on_modifier_edge(
             &self.resolver,
             ModifierTap::Shift,
@@ -808,29 +818,6 @@ pub const fn key_route(flags: RouteFlags) -> KeyRoute {
         KeyRoute::TextInput
     } else {
         KeyRoute::Keymap
-    }
-}
-
-const fn handoff_shortcut(platform: Platform) -> KeyStroke {
-    match platform {
-        Platform::MacOs => KeyStroke::new(
-            Modifiers {
-                ctrl: false,
-                alt: false,
-                shift: true,
-                meta: true,
-            },
-            KeyCode::Char('f'),
-        ),
-        Platform::Linux => KeyStroke::new(
-            Modifiers {
-                ctrl: true,
-                alt: false,
-                shift: true,
-                meta: false,
-            },
-            KeyCode::Char('f'),
-        ),
     }
 }
 
@@ -980,6 +967,10 @@ mod tests {
         );
         assert_eq!(
             press(&mut mac, "cmd-k", editor, false, now),
+            DispatchOutcome::Action(ShellAction::OpenCommandPalette)
+        );
+        assert_eq!(
+            press(&mut mac, "cmd-shift-k", editor, false, now),
             DispatchOutcome::Action(ShellAction::ToggleCommitPanel)
         );
         assert_eq!(
@@ -1031,6 +1022,10 @@ mod tests {
         );
         assert_eq!(
             press(&mut linux, "ctrl-k", editor, false, now),
+            DispatchOutcome::Action(ShellAction::OpenCommandPalette)
+        );
+        assert_eq!(
+            press(&mut linux, "ctrl-shift-k", editor, false, now),
             DispatchOutcome::Action(ShellAction::ToggleCommitPanel)
         );
         assert_eq!(linux.platform(), Platform::Linux);
@@ -1578,9 +1573,13 @@ mod tests {
         let editor = FocusContext::EditorText;
         let mut linux = KeyDispatchLayer::new(Platform::Linux);
         let linux_cases = [
-            ("ctrl-n", ShellAction::OpenSearchScope(SearchScope::Classes)),
+            ("ctrl-o", ShellAction::OpenSearchScope(SearchScope::Classes)),
             (
                 "ctrl-shift-n",
+                ShellAction::OpenSearchScope(SearchScope::Files),
+            ),
+            (
+                "ctrl-shift-o",
                 ShellAction::OpenSearchScope(SearchScope::Files),
             ),
             (

@@ -299,6 +299,9 @@ pub struct ContextState {
     pub sql_console_active: bool,
     /// Whether a Git Diff Viewer or 3-way Merge Resolver tab is currently active.
     pub diff_viewer_active: bool,
+    /// Whether Run/Tests/Debug focus context has an eligible failure or debug state for agent
+    /// handoff (`KOVA-106`, `KOVA-115`).
+    pub run_debug_handoff_eligible: bool,
     custom_flags: BTreeMap<String, bool>,
     attributes: BTreeMap<String, String>,
 }
@@ -370,6 +373,7 @@ impl ContextState {
             BuiltinFlag::FocusMode => self.focus_mode = value,
             BuiltinFlag::SqlConsoleActive => self.sql_console_active = value,
             BuiltinFlag::DiffViewerActive => self.diff_viewer_active = value,
+            BuiltinFlag::RunDebugHandoffEligible => self.run_debug_handoff_eligible = value,
         }
         true
     }
@@ -389,6 +393,7 @@ impl ContextState {
             BuiltinFlag::FocusMode => self.focus_mode,
             BuiltinFlag::SqlConsoleActive => self.sql_console_active,
             BuiltinFlag::DiffViewerActive => self.diff_viewer_active,
+            BuiltinFlag::RunDebugHandoffEligible => self.run_debug_handoff_eligible,
         }
     }
 }
@@ -408,6 +413,7 @@ enum BuiltinFlag {
     FocusMode,
     SqlConsoleActive,
     DiffViewerActive,
+    RunDebugHandoffEligible,
 }
 
 impl BuiltinFlag {
@@ -426,6 +432,7 @@ impl BuiltinFlag {
             "focus_mode" => Some(Self::FocusMode),
             "sql_console_active" => Some(Self::SqlConsoleActive),
             "diff_viewer_active" => Some(Self::DiffViewerActive),
+            "run_debug_handoff_eligible" => Some(Self::RunDebugHandoffEligible),
             _ => None,
         }
     }
@@ -445,6 +452,7 @@ impl BuiltinFlag {
             Self::FocusMode => "focus_mode",
             Self::SqlConsoleActive => "sql_console_active",
             Self::DiffViewerActive => "diff_viewer_active",
+            Self::RunDebugHandoffEligible => "run_debug_handoff_eligible",
         }
     }
 }
