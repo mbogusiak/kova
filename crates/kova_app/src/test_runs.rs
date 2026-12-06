@@ -14,7 +14,9 @@ use kova_config::{
     ChildProcessEnvironment, ProjectBuildTool, ProjectConfig, RunConfigKind, WorktreePathBoundary,
     redact_sensitive_text,
 };
-use kova_core::WorktreeId;
+use kova_core::{
+    ListeningEndpoint, PortOffsetConfig, PortReservationRequest, WorktreeId, WorktreePortRegistry,
+};
 use kova_lsp_dap::bsp::{
     BspEvent, BspMessageLevel, BuildRequest as BspBuildRequest, RunControl,
     TestRunRequest as BspRunRequest, run_build, run_project, run_tests,
@@ -23,6 +25,9 @@ use kova_lsp_dap::lsp::lsp_uri_to_path;
 use kova_toolchain::{ToolchainEnvOptions, resolve_executable, resolve_toolchain_env};
 use kova_tools::junit::{
     BuildTool, CompilerOutputParser, OutputStream, RunEvent, TestEvent, detect_run_plan,
+};
+use kova_tools::port_probe::{
+    DEFAULT_TCP_PROBE_TIMEOUT, OutputPortMonitor, PortProbeEvent, probe_tcp_listening,
 };
 use kova_ui::{
     BuildEvent, BuildRunRequest, BuildRunSink, CancelRunKind, CancelRunRequest, CancelRunSink,
@@ -72,6 +77,59 @@ pub struct RunSinks {
     pub project: ProjectRunSink,
     /// `Stop` (`■` / `Cmd+F2`).
     pub cancel: CancelRunSink,
+    /// Shared per-worktree port registry (`KOVA-105`).
+    pub port_registry: Arc<Mutex<WorktreePortRegistry>>,
+}
+
+/// Deterministic RAII guard releasing a worktree's port reservation on exit, stop, crash, or abort.
+struct PortReservationGuard {
+    registry: Arc<Mutex<WorktreePortRegistry>>,
+    worktree_id: WorktreeId,
+    run_id: u64,
+    events: mpsc::UnboundedSender<AppEvent>,
+    released: bool,
+}
+
+impl PortReservationGuard {
+    const fn new(
+        registry: Arc<Mutex<WorktreePortRegistry>>,
+        worktree_id: WorktreeId,
+        run_id: u64,
+        events: mpsc::UnboundedSender<AppEvent>,
+    ) -> Self {
+        Self {
+            registry,
+            worktree_id,
+            run_id,
+            events,
+            released: false,
+        }
+    }
+
+    fn finish(&mut self, exit_code: Option<i32>) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let badge = self
+            .registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release_on_exit(&self.worktree_id, self.run_id, exit_code);
+        if let Some(badge) = badge {
+            drop(self.events.send(AppEvent::WorktreePortBadge {
+                worktree_id: Some(self.worktree_id.clone()),
+                run_id: self.run_id,
+                badge: Some(badge),
+            }));
+        }
+    }
+}
+
+impl Drop for PortReservationGuard {
+    fn drop(&mut self) {
+        self.finish(None);
+    }
 }
 
 impl std::fmt::Debug for RunSinks {
@@ -108,18 +166,32 @@ fn run_sinks_with_grace(
         Arc::new(Mutex::new(HashMap::new()));
     let active_run: Arc<Mutex<HashMap<Option<WorktreeId>, ActiveProjectRun>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let port_registry = Arc::new(Mutex::new(WorktreePortRegistry::new()));
 
     let project_sink: ProjectRunSink = {
         let runtime = runtime.clone();
         let events = events.clone();
         let active_run = Arc::clone(&active_run);
-        Arc::new(move |request: ProjectRunRequest| {
+        let port_registry = Arc::clone(&port_registry);
+        Arc::new(move |mut request: ProjectRunRequest| {
             let key = request.worktree_id.clone();
+            let Ok((port_guard, configured_port)) = prepare_worktree_port_reservation(
+                &mut request,
+                &active_run,
+                &port_registry,
+                &events,
+            ) else {
+                return;
+            };
+
             let control = RunControl::new(stop_grace);
             let task = runtime.spawn(execute_project_run(
                 request,
                 control.clone(),
                 events.clone(),
+                Arc::clone(&port_registry),
+                port_guard,
+                configured_port,
             ));
             if let Some(previous) = active_run
                 .lock()
@@ -176,7 +248,118 @@ fn run_sinks_with_grace(
         build: build_sink,
         project: project_sink,
         cancel: cancel_sink,
+        port_registry,
     }
+}
+
+fn prepare_worktree_port_reservation(
+    request: &mut ProjectRunRequest,
+    active_run: &Arc<Mutex<HashMap<Option<WorktreeId>, ActiveProjectRun>>>,
+    port_registry: &Arc<Mutex<WorktreePortRegistry>>,
+    events: &mpsc::UnboundedSender<AppEvent>,
+) -> Result<(Option<PortReservationGuard>, Option<u16>), ()> {
+    let Some(wt_id) = request.worktree_id.clone() else {
+        return Ok((None, None));
+    };
+    let key = Some(wt_id.clone());
+    let (reserve_result, config) = {
+        let mut reg = port_registry.lock().unwrap_or_else(PoisonError::into_inner);
+        let config = request.port_config.clone().unwrap_or_else(|| {
+            let mut auto = PortOffsetConfig::for_worktree(&wt_id, None);
+            if let Some(free_offset) = reg.next_available_offset(&wt_id, auto.port_offset) {
+                auto.port_offset = free_offset;
+            }
+            auto
+        });
+        let result = if let Err(err) = has_other_worktree_port_conflict(&reg, &wt_id, &config) {
+            Err(err)
+        } else {
+            if let Some(previous) = active_run
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key)
+            {
+                previous.control.stop();
+                previous.task.abort();
+            }
+            reg.release_all_for_worktree(&wt_id);
+            reg.reserve(PortReservationRequest {
+                worktree_id: wt_id.clone(),
+                run_id: request.run_id,
+                service_label: "Run".to_owned(),
+                config: config.clone(),
+            })
+        };
+        (result, config)
+    };
+
+    match reserve_result {
+        Ok(reservation) => {
+            let configured_port = reservation.configured_port;
+            if let Ok(explicit_env) = config.explicit_env_vars() {
+                for (env_key, env_value) in explicit_env {
+                    request.env.entry(env_key).or_insert(env_value);
+                }
+            }
+            drop(events.send(AppEvent::WorktreePortBadge {
+                worktree_id: Some(wt_id.clone()),
+                run_id: request.run_id,
+                badge: Some(reservation.to_badge()),
+            }));
+            let guard = PortReservationGuard::new(
+                Arc::clone(port_registry),
+                wt_id,
+                request.run_id,
+                events.clone(),
+            );
+            Ok((Some(guard), configured_port))
+        }
+        Err(conflict) => {
+            drop(events.send(AppEvent::ProjectRunEvents {
+                worktree_id: request.worktree_id.clone(),
+                run_id: request.run_id,
+                events: vec![RunEvent::Finished {
+                    exit_code: None,
+                    message: Some(format!(
+                        "Port reservation conflict before start: {conflict}"
+                    )),
+                }],
+            }));
+            Err(())
+        }
+    }
+}
+
+fn has_other_worktree_port_conflict(
+    registry: &WorktreePortRegistry,
+    worktree_id: &WorktreeId,
+    config: &PortOffsetConfig,
+) -> Result<(), kova_core::PortConflictError> {
+    let configured_port = config.configured_port()?;
+    for existing in registry.all_reservations() {
+        if &existing.worktree_id == worktree_id {
+            continue;
+        }
+        if existing.configured_offset == config.port_offset {
+            return Err(kova_core::PortConflictError::OffsetConflict {
+                requested_worktree: worktree_id.clone(),
+                offset: config.port_offset,
+                owner_worktree: existing.worktree_id.clone(),
+                owner_run_id: existing.run_id,
+            });
+        }
+        if let Some(port) = configured_port
+            && (existing.configured_port == Some(port) || existing.active_port() == Some(port))
+        {
+            return Err(kova_core::PortConflictError::PortConflict {
+                requested_worktree: worktree_id.clone(),
+                port,
+                owner_worktree: existing.worktree_id.clone(),
+                owner_run_id: existing.run_id,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn cancel_worktree_run(
@@ -560,10 +743,17 @@ fn forward_build_output<R>(
     });
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "coordinates project run streaming, output/TCP listener probing, and deterministic port release"
+)]
 async fn execute_project_run(
     request: ProjectRunRequest,
     control: RunControl,
     events: mpsc::UnboundedSender<AppEvent>,
+    port_registry: Arc<Mutex<WorktreePortRegistry>>,
+    mut port_guard: Option<PortReservationGuard>,
+    configured_port: Option<u16>,
 ) {
     let worktree_id = request.worktree_id;
     let run_id = request.run_id;
@@ -577,6 +767,9 @@ async fn execute_project_run(
     let plan = match plan {
         Ok(plan) => plan,
         Err(err) => {
+            if let Some(guard) = port_guard.as_mut() {
+                guard.finish(None);
+            }
             // No silent fallback to tests (`KOVA-083`): explain why nothing runs.
             drop(events.send(AppEvent::ProjectRunEvents {
                 worktree_id,
@@ -593,26 +786,146 @@ async fn execute_project_run(
     let runner = AbortOnDrop::new(tokio::spawn(async move {
         run_project(plan, request.env, control, tx).await;
     }));
-    while let Some(first) = rx.recv().await {
-        let mut batch = vec![first];
-        while batch.len() < MAX_BATCH {
-            let Ok(next) = rx.try_recv() else {
-                break;
-            };
-            batch.push(next);
-        }
-        if events
-            .send(AppEvent::ProjectRunEvents {
-                worktree_id: worktree_id.clone(),
-                run_id,
-                events: batch,
-            })
-            .is_err()
-        {
-            return;
+
+    let (probe_tx, mut probe_rx) = mpsc::unbounded_channel::<ListeningEndpoint>();
+    let _probe_task = configured_port.map(|port| {
+        AbortOnDrop::new(tokio::spawn(async move {
+            loop {
+                if probe_tcp_listening("127.0.0.1", port, DEFAULT_TCP_PROBE_TIMEOUT).await {
+                    drop(probe_tx.send(ListeningEndpoint::http_localhost(port)));
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+        }))
+    });
+
+    let mut monitor = OutputPortMonitor::new();
+    let mut probe_open = configured_port.is_some();
+
+    loop {
+        tokio::select! {
+            maybe_first = rx.recv() => {
+                let Some(first) = maybe_first else {
+                    break;
+                };
+                let mut batch = vec![first];
+                while batch.len() < MAX_BATCH {
+                    let Ok(next) = rx.try_recv() else {
+                        break;
+                    };
+                    batch.push(next);
+                }
+
+                let mut conflict_warnings = Vec::new();
+                let mut finished_exit_code: Option<Option<i32>> = None;
+                if let Some(wt_id) = worktree_id.as_ref() {
+                    for event in &batch {
+                        match event {
+                            RunEvent::Line { text, .. } => {
+                                if let Some(PortProbeEvent::Listening { endpoint }) =
+                                    monitor.observe_line(text)
+                                {
+                                    report_listening_endpoint(
+                                        &port_registry,
+                                        wt_id,
+                                        run_id,
+                                        endpoint,
+                                        &events,
+                                        &mut conflict_warnings,
+                                    );
+                                }
+                            }
+                            RunEvent::Finished { exit_code, .. } => {
+                                drop(monitor.observe_exit(*exit_code));
+                                finished_exit_code = Some(*exit_code);
+                            }
+                            RunEvent::Started { .. } => {}
+                        }
+                    }
+                }
+                batch.extend(conflict_warnings);
+
+                if let Some(exit_code) = finished_exit_code
+                    && let Some(guard) = port_guard.as_mut()
+                {
+                    guard.finish(exit_code);
+                }
+
+                if events
+                    .send(AppEvent::ProjectRunEvents {
+                        worktree_id: worktree_id.clone(),
+                        run_id,
+                        events: batch,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            maybe_endpoint = probe_rx.recv(), if probe_open => {
+                if let Some(endpoint) = maybe_endpoint {
+                    probe_open = false;
+                    if let Some(wt_id) = worktree_id.as_ref()
+                        && let Some(PortProbeEvent::Listening { endpoint }) =
+                            monitor.observe_probed_endpoint(endpoint)
+                    {
+                        let mut conflict_warnings = Vec::new();
+                        report_listening_endpoint(
+                            &port_registry,
+                            wt_id,
+                            run_id,
+                            endpoint,
+                            &events,
+                            &mut conflict_warnings,
+                        );
+                        if !conflict_warnings.is_empty() {
+                            drop(events.send(AppEvent::ProjectRunEvents {
+                                worktree_id: worktree_id.clone(),
+                                run_id,
+                                events: conflict_warnings,
+                            }));
+                        }
+                    }
+                } else {
+                    probe_open = false;
+                }
+            }
         }
     }
+    if let Some(guard) = port_guard.as_mut() {
+        guard.finish(None);
+    }
     runner.finish().await;
+}
+
+fn report_listening_endpoint(
+    port_registry: &Arc<Mutex<WorktreePortRegistry>>,
+    worktree_id: &WorktreeId,
+    run_id: u64,
+    endpoint: ListeningEndpoint,
+    events: &mpsc::UnboundedSender<AppEvent>,
+    conflict_warnings: &mut Vec<RunEvent>,
+) {
+    let result = port_registry
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .mark_listening(worktree_id, run_id, endpoint);
+    match result {
+        Ok(updated) => {
+            drop(events.send(AppEvent::WorktreePortBadge {
+                worktree_id: Some(worktree_id.clone()),
+                run_id,
+                badge: Some(updated.to_badge()),
+            }));
+        }
+        Err(conflict) => {
+            conflict_warnings.push(RunEvent::Line {
+                stream: OutputStream::Stderr,
+                text: format!("Port listener conflict: {conflict}"),
+            });
+        }
+    }
 }
 
 async fn execute_test(request: TestRunRequest, events: mpsc::UnboundedSender<AppEvent>) {
@@ -1689,6 +2002,7 @@ exit 1
             worktree_id: None,
             run_id: 5,
             project_root: tmp.path().to_path_buf(),
+            port_config: None,
             env: BTreeMap::new(),
             pending_saves: Vec::new(),
         });
@@ -1744,6 +2058,7 @@ exit 1
             worktree_id: None,
             run_id: 8,
             project_root: tmp.path().to_path_buf(),
+            port_config: None,
             env,
             pending_saves: Vec::new(),
         });
@@ -1808,6 +2123,7 @@ exit 1
             worktree_id: None,
             run_id: 21,
             project_root: tmp.path().to_path_buf(),
+            port_config: None,
             env,
             pending_saves: Vec::new(),
         });
@@ -1894,6 +2210,7 @@ exit 1
             worktree_id: Some(wt_a.clone()),
             run_id: 101,
             project_root: alpha_dir.path().to_path_buf(),
+            port_config: None,
             env: env_for(alpha_dir.path()),
             pending_saves: Vec::new(),
         });
@@ -1901,6 +2218,7 @@ exit 1
             worktree_id: Some(wt_b.clone()),
             run_id: 201,
             project_root: beta_dir.path().to_path_buf(),
+            port_config: None,
             env: env_for(beta_dir.path()),
             pending_saves: Vec::new(),
         });
@@ -1992,6 +2310,7 @@ exit 1
             worktree_id: Some(wt_a.clone()),
             run_id: 102,
             project_root: alpha_dir.path().to_path_buf(),
+            port_config: None,
             env: env_for(alpha_dir.path()),
             pending_saves: Vec::new(),
         });
@@ -2169,6 +2488,308 @@ exit 1
         assert!(
             !alpha_finished,
             "cancelled worktree A tests must abort without finishing"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end fake-process test verifying parallel worktrees, pre-start collision, restart, and deterministic port release on stop and crash"
+    )]
+    fn worktree_port_registry_handles_parallel_wt_collisions_restart_and_crash_release() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use kova_config::KovaPaths;
+        use kova_core::{PortLifecycleState, WorktreePortBadge};
+
+        let setup_boot_project = |script: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("build.gradle.kts"),
+                "plugins { id(\"org.springframework.boot\") version \"3.3.0\" }\n",
+            )
+            .unwrap();
+            let gradlew = dir.path().join("gradlew");
+            std::fs::write(&gradlew, script).unwrap();
+            std::fs::set_permissions(&gradlew, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::create_dir_all(dir.path().join("jdk/bin")).unwrap();
+            dir
+        };
+
+        let env_for = |root: &Path| {
+            let mut env = BTreeMap::new();
+            env.insert(
+                "JAVA_HOME".to_owned(),
+                root.join("jdk").display().to_string(),
+            );
+            env
+        };
+
+        // Worktree A announces its explicitly configured port (8101) and stays alive.
+        let alpha_dir = setup_boot_project(
+            "#!/bin/sh\n\
+             echo \"OFFSET=$KOVA_PORT_OFFSET PORT=$APP_PORT\"\n\
+             echo \"Tomcat started on port $APP_PORT (http)\"\n\
+             sleep 30\n",
+        );
+        // Worktree B announces a DIFFERENT actual listening port (9202) than its configured port (8102).
+        let beta_dir = setup_boot_project(
+            "#!/bin/sh\n\
+             echo \"OFFSET=$KOVA_PORT_OFFSET PORT=$APP_PORT\"\n\
+             echo \"Listening on http://0.0.0.0:9202\"\n\
+             sleep 30\n",
+        );
+        // Worktree C crashes immediately with exit code 42.
+        let gamma_dir = setup_boot_project(
+            "#!/bin/sh\n\
+             echo \"Tomcat started on port 8103 (http)\"\n\
+             exit 42\n",
+        );
+
+        let paths_root = tempfile::tempdir().unwrap();
+        let paths = KovaPaths::from_roots(
+            paths_root.path().join("cfg"),
+            paths_root.path().join("data"),
+            paths_root.path().join("cache"),
+        )
+        .unwrap();
+        let wt_a = WorktreeId::from_root(alpha_dir.path(), &paths).unwrap();
+        let wt_b = WorktreeId::from_root(beta_dir.path(), &paths).unwrap();
+        let wt_c = WorktreeId::from_root(gamma_dir.path(), &paths).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sinks = run_sinks_with_grace(runtime.handle().clone(), tx, Duration::from_millis(200));
+
+        let cfg_a = PortOffsetConfig::explicit(Some(8000), 101)
+            .with_offset_env_var("KOVA_PORT_OFFSET")
+            .with_port_env_var("APP_PORT");
+        let cfg_b = PortOffsetConfig::explicit(Some(8000), 102)
+            .with_offset_env_var("KOVA_PORT_OFFSET")
+            .with_port_env_var("APP_PORT");
+
+        // 1. Start parallel worktrees A and B.
+        (sinks.project)(ProjectRunRequest {
+            worktree_id: Some(wt_a.clone()),
+            run_id: 1,
+            project_root: alpha_dir.path().to_path_buf(),
+            port_config: Some(cfg_a.clone()),
+            env: env_for(alpha_dir.path()),
+            pending_saves: Vec::new(),
+        });
+        (sinks.project)(ProjectRunRequest {
+            worktree_id: Some(wt_b.clone()),
+            run_id: 2,
+            project_root: beta_dir.path().to_path_buf(),
+            port_config: Some(cfg_b),
+            env: env_for(beta_dir.path()),
+            pending_saves: Vec::new(),
+        });
+
+        let mut badge_a: Option<WorktreePortBadge> = None;
+        let mut badge_b: Option<WorktreePortBadge> = None;
+        runtime.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !(badge_a.as_ref().is_some_and(WorktreePortBadge::can_open)
+                && badge_b.as_ref().is_some_and(WorktreePortBadge::can_open))
+                && Instant::now() < deadline
+            {
+                if let Ok(Some(AppEvent::WorktreePortBadge {
+                    worktree_id,
+                    badge: Some(badge),
+                    ..
+                })) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                {
+                    if worktree_id.as_ref() == Some(&wt_a) {
+                        badge_a = Some(badge);
+                    } else if worktree_id.as_ref() == Some(&wt_b) {
+                        badge_b = Some(badge);
+                    }
+                }
+            }
+        });
+
+        let badge_a = badge_a.expect("worktree A should confirm listening");
+        let badge_b = badge_b.expect("worktree B should confirm listening");
+        assert_eq!(badge_a.configured_port, Some(8101));
+        assert_eq!(badge_a.active_port, Some(8101));
+        assert_eq!(badge_a.open_url.as_deref(), Some("http://127.0.0.1:8101"));
+        assert_eq!(badge_b.configured_port, Some(8102));
+        assert_eq!(badge_b.active_port, Some(9202));
+        assert_eq!(badge_b.open_url.as_deref(), Some("http://127.0.0.1:9202"));
+
+        // 2. Collision check: Worktree C attempts to reserve Worktree A's offset (101) -> rejected
+        // BEFORE start, and Worktree A's reservation remains intact.
+        (sinks.project)(ProjectRunRequest {
+            worktree_id: Some(wt_c.clone()),
+            run_id: 3,
+            project_root: gamma_dir.path().to_path_buf(),
+            port_config: Some(PortOffsetConfig::explicit(Some(9000), 101)),
+            env: env_for(gamma_dir.path()),
+            pending_saves: Vec::new(),
+        });
+        let mut saw_conflict = false;
+        runtime.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !saw_conflict && Instant::now() < deadline {
+                if let Ok(Some(AppEvent::ProjectRunEvents {
+                    worktree_id,
+                    run_id: 3,
+                    events,
+                })) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                    && worktree_id.as_ref() == Some(&wt_c)
+                {
+                    saw_conflict = events.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            RunEvent::Finished {
+                                exit_code: None,
+                                message: Some(msg),
+                            } if msg.contains("Port reservation conflict before start")
+                        )
+                    });
+                }
+            }
+        });
+        assert!(
+            saw_conflict,
+            "offset collision must be rejected before start"
+        );
+        {
+            let reg = sinks.port_registry.lock().unwrap();
+            assert_eq!(
+                reg.active_for_worktree(&wt_a).unwrap().active_port(),
+                Some(8101)
+            );
+            assert_eq!(
+                reg.active_for_worktree(&wt_b).unwrap().active_port(),
+                Some(9202)
+            );
+            assert!(reg.active_for_worktree(&wt_c).is_none());
+        }
+
+        // 3. Crash release: Worktree C starts on free offset 103, crashes with exit 42 -> port
+        // releases deterministically and badge transitions to Exited with can_open == false.
+        (sinks.project)(ProjectRunRequest {
+            worktree_id: Some(wt_c.clone()),
+            run_id: 4,
+            project_root: gamma_dir.path().to_path_buf(),
+            port_config: Some(PortOffsetConfig::explicit(Some(8000), 103)),
+            env: env_for(gamma_dir.path()),
+            pending_saves: Vec::new(),
+        });
+        let mut crashed_badge: Option<WorktreePortBadge> = None;
+        runtime.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while crashed_badge.is_none() && Instant::now() < deadline {
+                if let Ok(Some(AppEvent::WorktreePortBadge {
+                    worktree_id,
+                    run_id: 4,
+                    badge: Some(badge),
+                })) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                    && worktree_id.as_ref() == Some(&wt_c)
+                    && matches!(badge.state, PortLifecycleState::Exited { .. })
+                {
+                    crashed_badge = Some(badge);
+                }
+            }
+        });
+        let crashed_badge = crashed_badge.expect("crashed process must emit Exited badge");
+        assert!(!crashed_badge.can_open());
+        assert_eq!(crashed_badge.open_url, None);
+        assert!(
+            sinks
+                .port_registry
+                .lock()
+                .unwrap()
+                .active_for_worktree(&wt_c)
+                .is_none(),
+            "crashed process reservation must be released deterministically"
+        );
+
+        // 4. Stop Worktree A -> port 8101 & offset 101 release deterministically, enabling
+        // immediate restart on the same offset/port while Worktree B remains untouched.
+        (sinks.cancel)(CancelRunRequest::new(
+            Some(wt_a.clone()),
+            CancelRunKind::Run,
+        ));
+        let mut stopped_a = false;
+        runtime.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !stopped_a && Instant::now() < deadline {
+                if let Ok(Some(AppEvent::WorktreePortBadge {
+                    worktree_id,
+                    run_id: 1,
+                    badge: Some(badge),
+                })) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                    && worktree_id.as_ref() == Some(&wt_a)
+                    && matches!(badge.state, PortLifecycleState::Exited { .. })
+                {
+                    stopped_a = true;
+                }
+            }
+        });
+        assert!(stopped_a, "stopping worktree A must release its port");
+        assert!(
+            sinks
+                .port_registry
+                .lock()
+                .unwrap()
+                .active_for_worktree(&wt_a)
+                .is_none()
+        );
+
+        // Restart Worktree A on the exact same offset/port.
+        (sinks.project)(ProjectRunRequest {
+            worktree_id: Some(wt_a.clone()),
+            run_id: 5,
+            project_root: alpha_dir.path().to_path_buf(),
+            port_config: Some(cfg_a),
+            env: env_for(alpha_dir.path()),
+            pending_saves: Vec::new(),
+        });
+        let mut restarted_a = false;
+        runtime.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !restarted_a && Instant::now() < deadline {
+                if let Ok(Some(AppEvent::WorktreePortBadge {
+                    worktree_id,
+                    run_id: 5,
+                    badge: Some(badge),
+                })) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                    && worktree_id.as_ref() == Some(&wt_a)
+                    && badge.can_open()
+                {
+                    assert_eq!(badge.active_port, Some(8101));
+                    restarted_a = true;
+                }
+            }
+        });
+        assert!(restarted_a, "restarted worktree A should reclaim port 8101");
+
+        // Clean up both running worktrees.
+        (sinks.cancel)(CancelRunRequest::new(
+            Some(wt_a.clone()),
+            CancelRunKind::Run,
+        ));
+        (sinks.cancel)(CancelRunRequest::new(
+            Some(wt_b.clone()),
+            CancelRunKind::Run,
+        ));
+        runtime.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !sinks.port_registry.lock().unwrap().is_empty() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        });
+        assert!(
+            sinks.port_registry.lock().unwrap().is_empty(),
+            "all port reservations must be released after stop"
         );
     }
 }

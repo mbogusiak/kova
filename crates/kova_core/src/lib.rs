@@ -14,6 +14,7 @@ pub mod markdown;
 pub mod navigation;
 pub mod parameter_info;
 pub mod perf;
+pub mod port_registry;
 pub mod project;
 pub mod quick_fix;
 pub mod refactor;
@@ -66,6 +67,11 @@ pub use parameter_info::{
     completion_context_for_qualifier, extract_call_site, matching_close_paren_at,
     parse_signature_params, parse_signature_params_with_flags, resolve_call_receiver_target,
     resolve_local_parameter_info, resolve_local_parameter_info_with_options,
+};
+pub use port_registry::{
+    DEFAULT_PORT_OFFSET_ENV_VAR, ListeningEndpoint, PortConflictError, PortLifecycleState,
+    PortOffsetConfig, PortReservation, PortReservationRequest, WorktreePortBadge,
+    WorktreePortRegistry,
 };
 pub use project::{
     ActiveProject, ActiveWorkspaceContext, BuildCommandOptions, BuildSystemKind, BuildToolCommand,

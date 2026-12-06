@@ -197,6 +197,15 @@ pub enum AppEvent {
         /// Events in arrival order.
         events: Vec<kova_tools::junit::RunEvent>,
     },
+    /// Listening-service port badge update for a worktree project run (`KOVA-105`).
+    WorktreePortBadge {
+        /// Worktree owning this run.
+        worktree_id: Option<kova_core::WorktreeId>,
+        /// Run identifier from the shell's project run request.
+        run_id: u64,
+        /// Updated badge snapshot (`None` clears the badge).
+        badge: Option<kova_core::WorktreePortBadge>,
+    },
     /// Clears previous compiler/build diagnostics at the start of a build or test run (`KOVA-058`, `KOVA-104`).
     ClearBuildProblems {
         /// Worktree whose build problems are cleared.
@@ -987,6 +996,13 @@ pub fn handle_app_event(
             events,
         } => {
             shell.apply_project_run_events(worktree_id.as_ref(), run_id, events, cx);
+        }
+        AppEvent::WorktreePortBadge {
+            worktree_id,
+            run_id,
+            badge,
+        } => {
+            shell.apply_port_badge(worktree_id.as_ref(), run_id, badge, cx);
         }
         AppEvent::ClearBuildProblems { worktree_id } => {
             shell.clear_build_problems(worktree_id.as_ref(), cx);

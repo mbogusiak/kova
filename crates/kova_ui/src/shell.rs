@@ -135,13 +135,13 @@ use crate::dock::{
     BadgeVariant, BottomPanelModel, BottomTab, BuildLogKind, BuildRunStatus, Direction,
     DockLayoutState, DockToolId, FileIconKind, FocusModeVariant, FocusTilingController,
     FocusToggle, FocusedRegion, LayoutDensity, LeftPanelMode, PROJECT_RAIL_WIDTH_PX, PaneId,
-    ProblemEntry, ProblemRow, ProblemSeverity, ProjectIconPalette, ProjectNode, ProjectNodeKind,
-    ProjectRailModel, ProjectRailTooltip, ProjectTreeModel, SplitAxis, SplitTree, StatusBarState,
-    StructureModel, TabBarRunWidgetModel, TabGroupModel, TabId, TabItem, ToolStripeTooltip,
-    TreeActivation, VimModeBadge, format_breadcrumb_label, render_add_project_icon,
-    render_build_hammer_icon, render_file_icon, render_kova_brand_icon, render_project_tile,
-    render_run_play_icon, render_run_tests_icon, render_stop_icon, render_tool_icon,
-    stripe_icon_color,
+    PortBadgeViewModel, ProblemEntry, ProblemRow, ProblemSeverity, ProjectIconPalette, ProjectNode,
+    ProjectNodeKind, ProjectRailModel, ProjectRailTooltip, ProjectTreeModel, SplitAxis, SplitTree,
+    StatusBarState, StructureModel, TabBarRunWidgetModel, TabGroupModel, TabId, TabItem,
+    ToolStripeTooltip, TreeActivation, VimModeBadge, format_breadcrumb_label,
+    render_add_project_icon, render_build_hammer_icon, render_file_icon, render_kova_brand_icon,
+    render_project_tile, render_run_play_icon, render_run_tests_icon, render_stop_icon,
+    render_tool_icon, stripe_icon_color,
 };
 use crate::document::{
     CompletionSink, DefinitionOutcome, DefinitionRequest, DefinitionSink, DefinitionTargetKind,
@@ -412,6 +412,8 @@ pub struct ProjectRunRequest {
     pub run_id: u64,
     /// Project root.
     pub project_root: PathBuf,
+    /// Explicit port offset configuration for this worktree run (`KOVA-105`).
+    pub port_config: Option<kova_core::PortOffsetConfig>,
     /// Extra environment variables.
     pub env: BTreeMap<String, String>,
     /// Dirty path-backed project files flushed atomically before spawning the run.
@@ -777,6 +779,8 @@ pub struct WorkspaceShell {
     active_project_run_id: Option<u64>,
     /// Status of the last default project run (`None` before the first one).
     project_run_status: Option<ProjectRunStatus>,
+    /// Per-worktree listening-service port badge (`KOVA-105`).
+    active_port_badge: Option<kova_core::WorktreePortBadge>,
     /// Whether the *Run* panel currently shows the project run (vs. `Build Project`).
     run_panel_shows_project: bool,
     /// Cached `(root, label)` of the default run shown in the titlebar.
@@ -1061,6 +1065,7 @@ impl WorkspaceShell {
             project_run_sink: None,
             active_project_run_id: None,
             project_run_status: None,
+            active_port_badge: None,
             run_panel_shows_project: false,
             project_run_label: std::cell::RefCell::new(None),
             run_configs: Vec::new(),
@@ -2036,16 +2041,22 @@ impl WorkspaceShell {
         self.bottom_panel.clear_build_logs();
         self.run_panel_shows_project = true;
         self.run_scroll = ScrollHandle::new();
+        let active_wt = self.active_worktree_id();
+        let port_config = active_wt
+            .as_ref()
+            .map(|wt| kova_core::PortOffsetConfig::for_worktree(wt, None));
         let request = ProjectRunRequest {
-            worktree_id: self.active_worktree_id(),
+            worktree_id: active_wt,
             run_id,
             project_root: root,
+            port_config,
             env: BTreeMap::new(),
             pending_saves,
         };
         if let Some(sink) = &self.project_run_sink {
             self.active_project_run_id = Some(run_id);
             self.project_run_status = Some(ProjectRunStatus::Running { label });
+            self.active_port_badge = None;
             sink(request);
         } else {
             self.bottom_panel.append_build_log(
@@ -2095,6 +2106,66 @@ impl WorkspaceShell {
         }
         self.sync_tab_bar_run_widget();
         cx.notify();
+    }
+
+    /// Returns the active worktree's listening-service port badge snapshot (`KOVA-105`), if any.
+    #[must_use]
+    pub const fn active_port_badge(&self) -> Option<&kova_core::WorktreePortBadge> {
+        self.active_port_badge.as_ref()
+    }
+
+    /// Returns the presentation model for the active worktree's port badge (`KOVA-105`), if any.
+    #[must_use]
+    pub fn active_port_badge_view_model(&self) -> Option<PortBadgeViewModel> {
+        self.active_port_badge
+            .as_ref()
+            .map(PortBadgeViewModel::from_badge)
+    }
+
+    /// Applies a host-reported port badge update scoped to `worktree_id` and `run_id` (`KOVA-105`).
+    pub fn apply_port_badge(
+        &mut self,
+        worktree_id: Option<&kova_core::WorktreeId>,
+        run_id: u64,
+        badge: Option<kova_core::WorktreePortBadge>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.matches_active_worktree(worktree_id) {
+            if let Some(id) = worktree_id
+                && let Some(snapshot) = self.snapshot_for_worktree_mut(id)
+                && should_apply_port_badge(
+                    snapshot.active_project_run_id,
+                    snapshot.active_port_badge.as_ref(),
+                    run_id,
+                )
+            {
+                snapshot.active_port_badge = badge;
+            }
+            return;
+        }
+        if !should_apply_port_badge(
+            self.active_project_run_id,
+            self.active_port_badge.as_ref(),
+            run_id,
+        ) {
+            return;
+        }
+        self.active_port_badge = badge;
+        cx.notify();
+    }
+
+    /// Opens the active worktree's confirmed listening service URL in the system browser.
+    ///
+    /// Strictly a no-op unless a listener is confirmed (`badge.can_open() == true`).
+    pub fn open_listening_service_action(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(url) = self
+            .active_port_badge
+            .as_ref()
+            .filter(|badge| badge.can_open())
+            .and_then(|badge| badge.open_url.as_deref())
+        {
+            cx.open_url(url);
+        }
     }
 
     /// Runs all tests in the active project (`Tests ✓`, `Run → Run All Tests`): always every
@@ -7572,6 +7643,40 @@ impl WorkspaceShell {
             );
 
         let mut right_actions = div().flex().items_center().gap(px(6.0));
+        if let Some(badge_vm) = self.active_port_badge_view_model() {
+            let (bg_rgb, border_rgb, fg_rgb) = badge_vm.variant.colors_rgb();
+            let mut pill = div()
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(rgb_hex(bg_rgb))
+                .border_1()
+                .border_color(rgb_hex(border_rgb))
+                .text_size(px(11.0))
+                .text_color(rgb_hex(fg_rgb))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(badge_vm.label.clone());
+            if badge_vm.can_open {
+                pill = pill.child(
+                    div()
+                        .id("run-port-open-link")
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(p.hover)
+                        .text_color(p.text_primary)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                            this.open_listening_service_action(cx);
+                        }))
+                        .child("↗ Open"),
+                );
+            }
+            right_actions = right_actions.child(pill);
+        }
         if problem_count > 0 {
             right_actions = right_actions.child(
                 div()
@@ -9176,6 +9281,14 @@ fn apply_build_events_to_state(
         }
     }
     changed
+}
+
+fn should_apply_port_badge(
+    active_run_id: Option<u64>,
+    current_badge: Option<&kova_core::WorktreePortBadge>,
+    run_id: u64,
+) -> bool {
+    active_run_id == Some(run_id) || current_badge.is_some_and(|badge| badge.run_id == run_id)
 }
 
 fn apply_project_run_events_to_state(

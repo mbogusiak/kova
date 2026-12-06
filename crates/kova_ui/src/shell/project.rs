@@ -979,6 +979,7 @@ impl WorkspaceShell {
         self.active_build_run_id = None;
         self.active_project_run_id = None;
         self.project_run_status = None;
+        self.active_port_badge = None;
         self.run_panel_shows_project = false;
         self.project_run_label.borrow_mut().take();
         if let Some(cancel) = &self.cancel_run_sink {
