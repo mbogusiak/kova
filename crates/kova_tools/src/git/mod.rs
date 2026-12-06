@@ -6,6 +6,7 @@
 //! - [`diff`]: line diff and gutter hunks of a live buffer against `HEAD`.
 //! - [`blame`]: last commit (author, date, short SHA, summary) per line of a file.
 //! - [`commit`]: `stage`, `unstage` and `commit`.
+//! - [`worktree`]: headless `main BASE` and linked worktree lifecycle (`list`, `add`, `remove`, `prune`).
 //!
 //! Every operation is synchronous and thread-safe ([`GitRepository`] is `Send + Sync`), so
 //! the UI can run it on a background pool and never block the render thread.
@@ -19,6 +20,7 @@ pub mod diff;
 mod error;
 pub mod log;
 pub mod repo;
+pub mod worktree;
 
 pub use blame::{BlameInfo, FileBlame};
 pub use branches::{BranchInfo, BranchKind, BranchList, CheckoutResult, FetchSummary, PullSummary};
@@ -36,6 +38,10 @@ pub use diff::{
 pub use error::GitError;
 pub use log::{CommitFileChange, CommitLogEntry};
 pub use repo::{ChangeKind, FileStatus, GitRepository, HeadState};
+pub use worktree::{
+    WorktreeAddRequest, WorktreeBranchSpec, WorktreeEntry, WorktreeRemoveOptions,
+    WorktreeRemoveOutcome, WorktreeRole, WorktreeStatus,
+};
 
 /// Result alias for Git operations.
 pub type GitResult<T> = Result<T, GitError>;

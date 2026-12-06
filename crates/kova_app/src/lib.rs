@@ -22,6 +22,7 @@ pub mod test_runs;
 pub mod theme_watch;
 pub mod typescript_lsp;
 pub mod updater;
+pub mod worktree;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;

@@ -248,7 +248,7 @@ impl GitRepository {
     }
 }
 
-fn validate_revision(revision: &str) -> GitResult<()> {
+pub(crate) fn validate_revision(revision: &str) -> GitResult<()> {
     if revision.trim().is_empty()
         || revision.starts_with('-')
         || revision.contains(['\n', '\r', '\0'])

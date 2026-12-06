@@ -252,6 +252,72 @@ impl ProjectWorkspace {
         Ok(id)
     }
 
+    /// Returns the `main BASE` worktree entry (whose canonical root matches [`Self::root`]).
+    #[must_use]
+    pub fn main_worktree(&self) -> Option<&WorktreeWorkspace> {
+        self.worktrees
+            .values()
+            .find(|worktree| worktree.root == self.root)
+    }
+
+    /// Returns the stable [`WorktreeId`] of this project's `main BASE` worktree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProjectError::InvalidWorkspaceContext`] when the project has no entry matching
+    /// its main root.
+    pub fn main_worktree_id(&self) -> Result<WorktreeId, ProjectError> {
+        self.main_worktree()
+            .map(|worktree| worktree.id.clone())
+            .ok_or_else(|| {
+                invalid_context(format!(
+                    "project `{}` has no worktree for its main root",
+                    self.id
+                ))
+            })
+    }
+
+    /// Returns `true` when `id` refers to this project's non-removable `main BASE` worktree.
+    #[must_use]
+    pub fn is_main_worktree(&self, id: &WorktreeId) -> bool {
+        self.worktrees
+            .get(id)
+            .is_some_and(|worktree| worktree.root == self.root)
+    }
+
+    /// Unregisters a linked worktree from this project.
+    ///
+    /// The `main BASE` worktree can never be unregistered. On failure, this project is left
+    /// unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProjectError::InvalidWorkspaceContext`] when `id` is not registered or refers
+    /// to the `main BASE` worktree.
+    pub fn unregister_worktree(
+        &mut self,
+        id: &WorktreeId,
+    ) -> Result<WorktreeWorkspace, ProjectError> {
+        if !self.worktrees.contains_key(id) {
+            return Err(invalid_context(format!(
+                "worktree `{id}` is not registered in project `{}`",
+                self.id
+            )));
+        }
+        if self.is_main_worktree(id) {
+            return Err(invalid_context(format!(
+                "cannot unregister main BASE worktree `{id}` from project `{}`",
+                self.id
+            )));
+        }
+        self.worktrees.remove(id).ok_or_else(|| {
+            invalid_context(format!(
+                "worktree `{id}` is not registered in project `{}`",
+                self.id
+            ))
+        })
+    }
+
     /// Finds the registered worktree whose canonical root contains `path`.
     ///
     /// When roots are nested, the most specific (deepest) physical root wins.
@@ -414,6 +480,78 @@ impl WorkspaceContexts {
             )));
         };
         project.register_worktree(&canonical_root, paths)
+    }
+
+    /// Unregisters a linked worktree from `project_id`.
+    ///
+    /// Always refuses to remove the project's `main BASE` worktree. If the removed worktree was
+    /// [`Self::active`], the active context atomically falls back to the project's `main BASE`
+    /// worktree. Any validation failure rolls back the in-memory state so nothing is partially
+    /// mutated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProjectError::InvalidWorkspaceContext`] when the project or worktree is
+    /// unknown, when `worktree_id` is the `main BASE` worktree, or when the remaining registry
+    /// fails validation.
+    pub fn unregister_worktree(
+        &mut self,
+        project_id: &ProjectId,
+        worktree_id: &WorktreeId,
+        paths: &KovaPaths,
+    ) -> Result<WorktreeWorkspace, ProjectError> {
+        let (main_id, project_root, main_root) = {
+            let project = self.projects.get(project_id).ok_or_else(|| {
+                invalid_context(format!("project `{project_id}` is not registered"))
+            })?;
+            if !project.worktrees.contains_key(worktree_id) {
+                return Err(invalid_context(format!(
+                    "worktree `{worktree_id}` is not registered in project `{project_id}`"
+                )));
+            }
+            if project.is_main_worktree(worktree_id) {
+                return Err(invalid_context(format!(
+                    "cannot unregister main BASE worktree `{worktree_id}` from project `{project_id}`"
+                )));
+            }
+            let main = project.main_worktree().ok_or_else(|| {
+                invalid_context(format!(
+                    "project `{project_id}` has no worktree for its main root"
+                ))
+            })?;
+            (main.id.clone(), project.root.clone(), main.root.clone())
+        };
+
+        let previous_active = self.active.clone();
+        let was_active = self.active.as_ref().is_some_and(|active| {
+            &active.project_id == project_id && &active.worktree_id == worktree_id
+        });
+
+        let removed = {
+            let project = self.projects.get_mut(project_id).ok_or_else(|| {
+                invalid_context(format!("project `{project_id}` is not registered"))
+            })?;
+            project.unregister_worktree(worktree_id)?
+        };
+
+        if was_active {
+            self.active = Some(ActiveWorkspaceContext {
+                project_id: project_id.clone(),
+                worktree_id: main_id,
+                project_root,
+                worktree_root: main_root,
+            });
+        }
+
+        if let Err(err) = self.validate(paths) {
+            if let Some(project) = self.projects.get_mut(project_id) {
+                project.worktrees.insert(removed.id.clone(), removed);
+            }
+            self.active = previous_active;
+            return Err(err);
+        }
+
+        Ok(removed)
     }
 
     /// Atomically selects a registered project/worktree pair.
@@ -1099,5 +1237,67 @@ mod tests {
         let offset = worktree.port_offset();
         assert!((1..=999).contains(&offset));
         assert_eq!(worktree.port(8080), Some(8080 + offset));
+    }
+
+    #[test]
+    fn main_base_cannot_be_unregistered_and_linked_fallback_switches_active_to_main() {
+        let temp = TempDir::new().expect("temporary directory");
+        let paths = paths(&temp);
+        let main_root = temp.path().join("main-repo");
+        let linked_root = temp.path().join("linked-task");
+        std::fs::create_dir_all(&main_root).expect("main dir");
+        std::fs::create_dir_all(&linked_root).expect("linked dir");
+
+        let mut contexts = WorkspaceContexts::default();
+        let project_id = add_project(&mut contexts, &main_root, &paths);
+        let main_id = contexts.projects[&project_id]
+            .main_worktree_id()
+            .expect("main BASE worktree id");
+        assert!(contexts.projects[&project_id].is_main_worktree(&main_id));
+
+        let linked_id = contexts
+            .register_worktree(&project_id, &linked_root, &paths)
+            .expect("register linked worktree");
+        assert!(!contexts.projects[&project_id].is_main_worktree(&linked_id));
+
+        contexts
+            .activate(&paths, &project_id, &linked_id)
+            .expect("activate linked worktree");
+
+        // Attempting to unregister main BASE must fail and keep active context intact.
+        let main_err = contexts.unregister_worktree(&project_id, &main_id, &paths);
+        assert!(matches!(
+            main_err,
+            Err(ProjectError::InvalidWorkspaceContext { .. })
+        ));
+        assert_eq!(
+            contexts.active.as_ref().map(|active| &active.worktree_id),
+            Some(&linked_id)
+        );
+
+        // Simulate git worktree remove deleting the linked directory before unregistering.
+        std::fs::remove_dir_all(&linked_root).expect("remove linked dir");
+
+        let removed = contexts
+            .unregister_worktree(&project_id, &linked_id, &paths)
+            .expect("unregister linked worktree");
+        assert_eq!(removed.id, linked_id);
+        assert!(
+            !contexts.projects[&project_id]
+                .worktrees
+                .contains_key(&linked_id)
+        );
+
+        let active = contexts.active.as_ref().expect("fallback active context");
+        assert_eq!(active.project_id, project_id);
+        assert_eq!(active.worktree_id, main_id);
+        assert_eq!(active.worktree_root, contexts.projects[&project_id].root);
+
+        contexts.validate(&paths).expect("valid after fallback");
+        contexts.save(&paths).expect("save after unregister");
+        let restored = load_workspace_contexts(&paths)
+            .expect("load contexts")
+            .expect("registry present");
+        assert_eq!(restored, contexts);
     }
 }
