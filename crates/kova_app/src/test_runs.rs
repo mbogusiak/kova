@@ -3,6 +3,7 @@
 //! [`ProjectRunRequest`]s from the shell on the `tokio` runtime through `kova_lsp_dap::bsp`
 //! (BSP, or Gradle / Maven / Cargo) and reports event batches back as [`AppEvent`]s.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -13,6 +14,7 @@ use kova_config::{
     ChildProcessEnvironment, ProjectBuildTool, ProjectConfig, RunConfigKind, WorktreePathBoundary,
     redact_sensitive_text,
 };
+use kova_core::WorktreeId;
 use kova_lsp_dap::bsp::{
     BspEvent, BspMessageLevel, BuildRequest as BspBuildRequest, RunControl,
     TestRunRequest as BspRunRequest, run_build, run_project, run_tests,
@@ -23,8 +25,8 @@ use kova_tools::junit::{
     BuildTool, CompilerOutputParser, OutputStream, RunEvent, TestEvent, detect_run_plan,
 };
 use kova_ui::{
-    BuildEvent, BuildRunRequest, BuildRunSink, CancelRunKind, CancelRunSink, ProblemEntry,
-    ProblemSeverity, ProjectRunRequest, ProjectRunSink, TestRunRequest, TestRunSink,
+    BuildEvent, BuildRunRequest, BuildRunSink, CancelRunKind, CancelRunRequest, CancelRunSink,
+    ProblemEntry, ProblemSeverity, ProjectRunRequest, ProjectRunSink, TestRunRequest, TestRunSink,
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
@@ -100,15 +102,19 @@ fn run_sinks_with_grace(
     events: mpsc::UnboundedSender<AppEvent>,
     stop_grace: std::time::Duration,
 ) -> RunSinks {
-    let active_test: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
-    let active_build: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
-    let active_run: Arc<Mutex<Option<ActiveProjectRun>>> = Arc::new(Mutex::new(None));
+    let active_test: Arc<Mutex<HashMap<Option<WorktreeId>, JoinHandle<()>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let active_build: Arc<Mutex<HashMap<Option<WorktreeId>, JoinHandle<()>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let active_run: Arc<Mutex<HashMap<Option<WorktreeId>, ActiveProjectRun>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
     let project_sink: ProjectRunSink = {
         let runtime = runtime.clone();
         let events = events.clone();
         let active_run = Arc::clone(&active_run);
         Arc::new(move |request: ProjectRunRequest| {
+            let key = request.worktree_id.clone();
             let control = RunControl::new(stop_grace);
             let task = runtime.spawn(execute_project_run(
                 request,
@@ -118,7 +124,7 @@ fn run_sinks_with_grace(
             if let Some(previous) = active_run
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .replace(ActiveProjectRun { task, control })
+                .insert(key, ActiveProjectRun { task, control })
             {
                 // Dropping the run future kills its process group.
                 previous.control.stop();
@@ -132,11 +138,12 @@ fn run_sinks_with_grace(
         let events = events.clone();
         let active_test = Arc::clone(&active_test);
         Arc::new(move |request: TestRunRequest| {
+            let key = request.worktree_id.clone();
             let task = runtime.spawn(execute_test(request, events.clone()));
             if let Some(previous) = active_test
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .replace(task)
+                .insert(key, task)
             {
                 previous.abort();
             }
@@ -148,55 +155,20 @@ fn run_sinks_with_grace(
         let events = events.clone();
         let active_build = Arc::clone(&active_build);
         Arc::new(move |request: BuildRunRequest| {
+            let key = request.worktree_id.clone();
             let task = runtime.spawn(execute_build(request, events.clone()));
             if let Some(previous) = active_build
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .replace(task)
+                .insert(key, task)
             {
                 previous.abort();
             }
         })
     };
 
-    let cancel_sink: CancelRunSink = Arc::new(move |kind: CancelRunKind| {
-        if kind == CancelRunKind::HotReload {
-            let control = active_run
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-                .map(|run| run.control.clone());
-            if let Some(control) = control {
-                let runtime = runtime.clone();
-                drop(runtime.spawn(async move {
-                    let _ = control.hot_reload().await;
-                }));
-            }
-            return;
-        }
-        if matches!(kind, CancelRunKind::Run | CancelRunKind::All) {
-            let guard = active_run.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(run) = guard.as_ref() {
-                // SIGTERM → grace → SIGKILL; the run reports `Finished` once the group exited.
-                run.control.stop();
-            }
-        }
-        if matches!(kind, CancelRunKind::Build | CancelRunKind::All)
-            && let Some(task) = active_build
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take()
-        {
-            task.abort();
-        }
-        if matches!(kind, CancelRunKind::Test | CancelRunKind::All)
-            && let Some(task) = active_test
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take()
-        {
-            task.abort();
-        }
+    let cancel_sink: CancelRunSink = Arc::new(move |request: CancelRunRequest| {
+        cancel_worktree_run(request, &runtime, &active_run, &active_build, &active_test);
     });
 
     RunSinks {
@@ -204,6 +176,52 @@ fn run_sinks_with_grace(
         build: build_sink,
         project: project_sink,
         cancel: cancel_sink,
+    }
+}
+
+fn cancel_worktree_run(
+    request: CancelRunRequest,
+    runtime: &Handle,
+    active_run: &Arc<Mutex<HashMap<Option<WorktreeId>, ActiveProjectRun>>>,
+    active_build: &Arc<Mutex<HashMap<Option<WorktreeId>, JoinHandle<()>>>>,
+    active_test: &Arc<Mutex<HashMap<Option<WorktreeId>, JoinHandle<()>>>>,
+) {
+    let CancelRunRequest { worktree_id, kind } = request;
+    if kind == CancelRunKind::HotReload {
+        let control = active_run
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&worktree_id)
+            .map(|run| run.control.clone());
+        if let Some(control) = control {
+            drop(runtime.spawn(async move {
+                let _ = control.hot_reload().await;
+            }));
+        }
+        return;
+    }
+    if matches!(kind, CancelRunKind::Run | CancelRunKind::All) {
+        let guard = active_run.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(run) = guard.get(&worktree_id) {
+            // SIGTERM → grace → SIGKILL; the run reports `Finished` once the group exited.
+            run.control.stop();
+        }
+    }
+    if matches!(kind, CancelRunKind::Build | CancelRunKind::All)
+        && let Some(task) = active_build
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&worktree_id)
+    {
+        task.abort();
+    }
+    if matches!(kind, CancelRunKind::Test | CancelRunKind::All)
+        && let Some(task) = active_test
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&worktree_id)
+    {
+        task.abort();
     }
 }
 
@@ -244,12 +262,16 @@ async fn flush_pending_saves(pending_saves: Vec<(PathBuf, String)>) {
 }
 
 async fn execute_build(request: BuildRunRequest, events: mpsc::UnboundedSender<AppEvent>) {
+    let worktree_id = request.worktree_id;
     let run_id = request.run_id;
-    drop(events.send(AppEvent::ClearBuildProblems));
+    drop(events.send(AppEvent::ClearBuildProblems {
+        worktree_id: worktree_id.clone(),
+    }));
     flush_pending_saves(request.pending_saves).await;
 
     let Some(project_root) = request.project_root.clone() else {
         drop(events.send(AppEvent::BuildEvents {
+            worktree_id,
             run_id,
             events: vec![BuildEvent::Finished {
                 success: false,
@@ -261,7 +283,15 @@ async fn execute_build(request: BuildRunRequest, events: mpsc::UnboundedSender<A
     };
 
     if let Some(command) = request.command {
-        execute_explicit_build(request.run_id, &request.label, command, request.env, events).await;
+        execute_explicit_build(
+            worktree_id,
+            request.run_id,
+            &request.label,
+            command,
+            request.env,
+            events,
+        )
+        .await;
         return;
     }
 
@@ -282,6 +312,7 @@ async fn execute_build(request: BuildRunRequest, events: mpsc::UnboundedSender<A
         let mut batch = Vec::new();
         route_build(
             first,
+            worktree_id.as_ref(),
             &project_root,
             started,
             &mut parser,
@@ -294,6 +325,7 @@ async fn execute_build(request: BuildRunRequest, events: mpsc::UnboundedSender<A
             };
             route_build(
                 next,
+                worktree_id.as_ref(),
                 &project_root,
                 started,
                 &mut parser,
@@ -304,6 +336,7 @@ async fn execute_build(request: BuildRunRequest, events: mpsc::UnboundedSender<A
         if !batch.is_empty()
             && events
                 .send(AppEvent::BuildEvents {
+                    worktree_id: worktree_id.clone(),
                     run_id,
                     events: batch,
                 })
@@ -356,12 +389,14 @@ fn prepare_explicit_build_process(
 
 fn send_explicit_build_failure(
     events: &mpsc::UnboundedSender<AppEvent>,
+    worktree_id: Option<WorktreeId>,
     run_id: u64,
     label: &str,
     detail: String,
     summary: String,
 ) {
     drop(events.send(AppEvent::BuildEvents {
+        worktree_id,
         run_id,
         events: vec![
             BuildEvent::Started {
@@ -382,6 +417,7 @@ fn send_explicit_build_failure(
 }
 
 async fn execute_explicit_build(
+    worktree_id: Option<WorktreeId>,
     run_id: u64,
     label: &str,
     command: kova_core::BuildToolCommand,
@@ -392,7 +428,14 @@ async fn execute_explicit_build(
     let prepared = match prepare_explicit_build_process(command, env) {
         Ok(prepared) => prepared,
         Err((detail, summary)) => {
-            send_explicit_build_failure(&events, run_id, label, detail, summary.to_owned());
+            send_explicit_build_failure(
+                &events,
+                worktree_id,
+                run_id,
+                label,
+                detail,
+                summary.to_owned(),
+            );
             return;
         }
     };
@@ -417,6 +460,7 @@ async fn execute_explicit_build(
         Err(error) => {
             send_explicit_build_failure(
                 &events,
+                worktree_id,
                 run_id,
                 label,
                 format!("Failed to start {}: {error}", program.display()),
@@ -426,6 +470,7 @@ async fn execute_explicit_build(
         }
     };
     drop(events.send(AppEvent::BuildEvents {
+        worktree_id: worktree_id.clone(),
         run_id,
         events: vec![BuildEvent::Started {
             label: label.to_owned(),
@@ -444,6 +489,7 @@ async fn execute_explicit_build(
     while let Some((stream, text)) = line_rx.recv().await {
         if events
             .send(AppEvent::BuildEvents {
+                worktree_id: worktree_id.clone(),
                 run_id,
                 events: vec![BuildEvent::Output {
                     stream,
@@ -466,6 +512,7 @@ async fn execute_explicit_build(
         Err(error) => (false, Some(error.to_string())),
     };
     drop(events.send(AppEvent::BuildEvents {
+        worktree_id,
         run_id,
         events: vec![BuildEvent::Finished {
             success,
@@ -518,6 +565,7 @@ async fn execute_project_run(
     control: RunControl,
     events: mpsc::UnboundedSender<AppEvent>,
 ) {
+    let worktree_id = request.worktree_id;
     let run_id = request.run_id;
     flush_pending_saves(request.pending_saves).await;
     let root = request.project_root;
@@ -531,6 +579,7 @@ async fn execute_project_run(
         Err(err) => {
             // No silent fallback to tests (`KOVA-083`): explain why nothing runs.
             drop(events.send(AppEvent::ProjectRunEvents {
+                worktree_id,
                 run_id,
                 events: vec![RunEvent::Finished {
                     exit_code: None,
@@ -554,6 +603,7 @@ async fn execute_project_run(
         }
         if events
             .send(AppEvent::ProjectRunEvents {
+                worktree_id: worktree_id.clone(),
                 run_id,
                 events: batch,
             })
@@ -566,12 +616,16 @@ async fn execute_project_run(
 }
 
 async fn execute_test(request: TestRunRequest, events: mpsc::UnboundedSender<AppEvent>) {
+    let worktree_id = request.worktree_id;
     let run_id = request.run_id;
-    drop(events.send(AppEvent::ClearBuildProblems));
+    drop(events.send(AppEvent::ClearBuildProblems {
+        worktree_id: worktree_id.clone(),
+    }));
     flush_pending_saves(request.pending_saves).await;
 
     let Some(project_root) = request.project_root.clone() else {
         drop(events.send(AppEvent::TestEvents {
+            worktree_id,
             run_id,
             events: vec![TestEvent::RunFinished {
                 success: false,
@@ -599,16 +653,29 @@ async fn execute_test(request: TestRunRequest, events: mpsc::UnboundedSender<App
     }));
     while let Some(first) = rx.recv().await {
         let mut batch = Vec::new();
-        route_test(first, &project_root, &mut batch, &events);
+        route_test(
+            first,
+            worktree_id.as_ref(),
+            &project_root,
+            &mut batch,
+            &events,
+        );
         while batch.len() < MAX_BATCH {
             let Ok(next) = rx.try_recv() else {
                 break;
             };
-            route_test(next, &project_root, &mut batch, &events);
+            route_test(
+                next,
+                worktree_id.as_ref(),
+                &project_root,
+                &mut batch,
+                &events,
+            );
         }
         if !batch.is_empty()
             && events
                 .send(AppEvent::TestEvents {
+                    worktree_id: worktree_id.clone(),
                     run_id,
                     events: batch,
                 })
@@ -622,6 +689,7 @@ async fn execute_test(request: TestRunRequest, events: mpsc::UnboundedSender<App
 
 fn route_build(
     event: BspEvent,
+    worktree_id: Option<&WorktreeId>,
     project_root: &Path,
     started: Instant,
     parser: &mut CompilerOutputParser,
@@ -688,13 +756,18 @@ fn route_build(
             uri, diagnostics, ..
         } => {
             let (file, problems) = to_problems(&uri, &diagnostics, project_root);
-            drop(events.send(AppEvent::BuildProblems { file, problems }));
+            drop(events.send(AppEvent::BuildProblems {
+                worktree_id: worktree_id.cloned(),
+                file,
+                problems,
+            }));
         }
     }
 }
 
 fn route_test(
     event: BspEvent,
+    worktree_id: Option<&WorktreeId>,
     project_root: &Path,
     batch: &mut Vec<TestEvent>,
     events: &mpsc::UnboundedSender<AppEvent>,
@@ -719,7 +792,11 @@ fn route_test(
             uri, diagnostics, ..
         } => {
             let (file, problems) = to_problems(&uri, &diagnostics, project_root);
-            drop(events.send(AppEvent::BuildProblems { file, problems }));
+            drop(events.send(AppEvent::BuildProblems {
+                worktree_id: worktree_id.cloned(),
+                file,
+                problems,
+            }));
         }
         BspEvent::Progress { .. } => {}
     }
@@ -847,6 +924,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sink = test_run_sink(runtime.handle().clone(), tx);
         sink(TestRunRequest {
+            worktree_id: None,
             run_id: 7,
             label: "T".to_owned(),
             targets: vec!["a.T#m".to_owned()],
@@ -859,7 +937,7 @@ mod tests {
         let events = runtime.block_on(async {
             let mut collected = Vec::new();
             while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
-                if let AppEvent::TestEvents { run_id, events } = ev {
+                if let AppEvent::TestEvents { run_id, events, .. } = ev {
                     assert_eq!(run_id, 7);
                     collected.extend(events);
                     break;
@@ -883,6 +961,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sink = test_run_sink(runtime.handle().clone(), tx);
         sink(TestRunRequest {
+            worktree_id: None,
             run_id: 1,
             label: "T".to_owned(),
             targets: Vec::new(),
@@ -927,6 +1006,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let build_sink = run_sinks(runtime.handle().clone(), tx).build;
         build_sink(BuildRunRequest {
+            worktree_id: None,
             run_id: 9,
             label: "Build".to_owned(),
             project_root: Some(tmp.path().to_path_buf()),
@@ -940,8 +1020,8 @@ mod tests {
         runtime.block_on(async {
             while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
                 match ev {
-                    AppEvent::ClearBuildProblems => saw_clear = true,
-                    AppEvent::BuildEvents { run_id, events } => {
+                    AppEvent::ClearBuildProblems { .. } => saw_clear = true,
+                    AppEvent::BuildEvents { run_id, events, .. } => {
                         assert_eq!(run_id, 9);
                         if events
                             .iter()
@@ -972,6 +1052,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let build_sink = run_sinks(runtime.handle().clone(), tx).build;
         build_sink(BuildRunRequest {
+            worktree_id: None,
             run_id: 3,
             label: "Build".to_owned(),
             project_root: None,
@@ -985,8 +1066,8 @@ mod tests {
         runtime.block_on(async {
             while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
                 match ev {
-                    AppEvent::ClearBuildProblems => saw_clear = true,
-                    AppEvent::BuildEvents { run_id, events } => {
+                    AppEvent::ClearBuildProblems { .. } => saw_clear = true,
+                    AppEvent::BuildEvents { run_id, events, .. } => {
                         assert_eq!(run_id, 3);
                         if events.iter().any(|e| {
                             matches!(
@@ -1037,6 +1118,7 @@ mod tests {
         let expected_path = format!("PATH={}", expected_env.vars["PATH"]);
         let build_sink = run_sinks(runtime.handle().clone(), tx).build;
         build_sink(BuildRunRequest {
+            worktree_id: None,
             run_id: 87,
             label: "Gradle build".to_owned(),
             project_root: Some(tmp.path().to_path_buf()),
@@ -1054,7 +1136,7 @@ mod tests {
             while let Ok(Some(event)) =
                 tokio::time::timeout(Duration::from_secs(5), rx.recv()).await
             {
-                if let AppEvent::BuildEvents { run_id, events } = event {
+                if let AppEvent::BuildEvents { run_id, events, .. } = event {
                     assert_eq!(run_id, 87);
                     let finished = events
                         .iter()
@@ -1127,6 +1209,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let build_sink = run_sinks(runtime.handle().clone(), tx).build;
         build_sink(BuildRunRequest {
+            worktree_id: None,
             run_id: 88,
             label: "Gradle assemble".to_owned(),
             project_root: Some(tmp.path().to_path_buf()),
@@ -1140,7 +1223,7 @@ mod tests {
             while let Ok(Some(event)) =
                 tokio::time::timeout(Duration::from_secs(5), rx.recv()).await
             {
-                if let AppEvent::BuildEvents { run_id, events } = event {
+                if let AppEvent::BuildEvents { run_id, events, .. } = event {
                     assert_eq!(run_id, 88);
                     let finished = events
                         .iter()
@@ -1178,6 +1261,7 @@ mod tests {
             BspEvent::Test(TestEvent::RunStarted {
                 label: "Build".to_owned(),
             }),
+            None,
             &root,
             started,
             &mut parser,
@@ -1189,6 +1273,7 @@ mod tests {
                 level: BspMessageLevel::Error,
                 message: "fatal compiler error".to_owned(),
             },
+            None,
             &root,
             started,
             &mut parser,
@@ -1201,6 +1286,7 @@ mod tests {
                 errors: 1,
                 warnings: 2,
             },
+            None,
             &root,
             started,
             &mut parser,
@@ -1234,6 +1320,7 @@ mod tests {
                 level: BspMessageLevel::Info,
                 message: "starting suite".to_owned(),
             },
+            None,
             &root,
             &mut test_batch,
             &tx,
@@ -1244,6 +1331,7 @@ mod tests {
                 errors: 0,
                 warnings: 1,
             },
+            None,
             &root,
             &mut test_batch,
             &tx,
@@ -1294,6 +1382,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let build_sink = run_sinks(runtime.handle().clone(), tx).build;
         build_sink(BuildRunRequest {
+            worktree_id: None,
             run_id: 42,
             label: "Build Gradle".to_owned(),
             project_root: Some(tmp.path().to_path_buf()),
@@ -1308,7 +1397,7 @@ mod tests {
         runtime.block_on(async {
             while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
                 match ev {
-                    AppEvent::BuildProblems { file, problems } => {
+                    AppEvent::BuildProblems { file, problems, .. } => {
                         if Path::new(&file) == Path::new("src/main/java/App.java")
                             && problems.iter().any(|p| {
                                 p.line == 10
@@ -1320,7 +1409,7 @@ mod tests {
                             saw_problem = true;
                         }
                     }
-                    AppEvent::BuildEvents { run_id, events } => {
+                    AppEvent::BuildEvents { run_id, events, .. } => {
                         assert_eq!(run_id, 42);
                         for event in events {
                             match event {
@@ -1397,6 +1486,7 @@ exit 1
         let (tx, mut rx) = mpsc::unbounded_channel();
         let test_sink = run_sinks(runtime.handle().clone(), tx).test;
         test_sink(TestRunRequest {
+            worktree_id: None,
             run_id: 11,
             label: "Cargo Tests".to_owned(),
             targets: Vec::new(),
@@ -1414,8 +1504,8 @@ exit 1
         runtime.block_on(async {
             while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
                 match ev {
-                    AppEvent::ClearBuildProblems => saw_clear = true,
-                    AppEvent::TestEvents { run_id, events } => {
+                    AppEvent::ClearBuildProblems { .. } => saw_clear = true,
+                    AppEvent::TestEvents { run_id, events, .. } => {
                         assert_eq!(run_id, 11);
                         for event in events {
                             match event {
@@ -1487,6 +1577,7 @@ exit 1
         } = run_sinks(runtime.handle().clone(), tx);
 
         build_sink(BuildRunRequest {
+            worktree_id: None,
             run_id: 1,
             label: "Build".to_owned(),
             project_root: Some(tmp.path().to_path_buf()),
@@ -1501,7 +1592,7 @@ exit 1
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert!(marker.exists(), "build subprocess never started");
-            cancel_sink(CancelRunKind::Build);
+            cancel_sink(CancelRunRequest::new(None, CancelRunKind::Build));
             tokio::time::sleep(Duration::from_millis(50)).await;
         });
 
@@ -1522,6 +1613,7 @@ exit 1
 
         std::fs::remove_file(&marker).unwrap();
         test_sink(TestRunRequest {
+            worktree_id: None,
             run_id: 2,
             label: "Tests".to_owned(),
             targets: Vec::new(),
@@ -1538,7 +1630,7 @@ exit 1
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert!(marker.exists(), "test subprocess never started");
-            cancel_sink(CancelRunKind::All);
+            cancel_sink(CancelRunRequest::new(None, CancelRunKind::All));
             tokio::time::sleep(Duration::from_millis(50)).await;
         });
 
@@ -1567,7 +1659,7 @@ exit 1
             let mut all = Vec::new();
             while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await
             {
-                if let AppEvent::ProjectRunEvents { run_id, events } = ev {
+                if let AppEvent::ProjectRunEvents { run_id, events, .. } = ev {
                     assert_eq!(run_id, expected_run);
                     let done = events
                         .iter()
@@ -1594,6 +1686,7 @@ exit 1
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sinks = run_sinks(runtime.handle().clone(), tx);
         (sinks.project)(ProjectRunRequest {
+            worktree_id: None,
             run_id: 5,
             project_root: tmp.path().to_path_buf(),
             env: BTreeMap::new(),
@@ -1648,6 +1741,7 @@ exit 1
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sinks = run_sinks(runtime.handle().clone(), tx);
         (sinks.project)(ProjectRunRequest {
+            worktree_id: None,
             run_id: 8,
             project_root: tmp.path().to_path_buf(),
             env,
@@ -1711,6 +1805,7 @@ exit 1
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sinks = run_sinks_with_grace(runtime.handle().clone(), tx, Duration::from_millis(200));
         (sinks.project)(ProjectRunRequest {
+            worktree_id: None,
             run_id: 21,
             project_root: tmp.path().to_path_buf(),
             env,
@@ -1728,7 +1823,7 @@ exit 1
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         });
-        (sinks.cancel)(CancelRunKind::Run);
+        (sinks.cancel)(CancelRunRequest::new(None, CancelRunKind::Run));
         let events = collect_project_events(&runtime, &mut rx, 21);
         assert!(events.iter().any(|e| matches!(
             e,
@@ -1744,5 +1839,336 @@ exit 1
             .status()
             .is_ok_and(|s| s.success());
         assert!(!alive, "bootRun child {pid} survived Stop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end two-worktree fake-process run, stop, and restart isolation test"
+    )]
+    fn two_worktrees_isolate_project_run_output_stop_and_restart() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let alpha_dir = tempfile::tempdir().unwrap();
+        let beta_dir = tempfile::tempdir().unwrap();
+        let wt_a: WorktreeId = serde_json::from_str("\"wt-alpha\"").unwrap();
+        let wt_b: WorktreeId = serde_json::from_str("\"wt-beta\"").unwrap();
+
+        for (dir, tag) in [(alpha_dir.path(), "ALPHA"), (beta_dir.path(), "BETA")] {
+            std::fs::write(
+                dir.join("build.gradle"),
+                "plugins { id 'org.springframework.boot' version '3.3.0' }\n",
+            )
+            .unwrap();
+            std::fs::create_dir_all(dir.join("jdk/bin")).unwrap();
+            let pid_file = dir.join("child.pid");
+            let gradlew = dir.join("gradlew");
+            std::fs::write(
+                &gradlew,
+                format!(
+                    "#!/bin/sh\necho \"RUN-{tag}-READY\"\nsleep 60 &\necho $! > \"{}\"\nwait\n",
+                    pid_file.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&gradlew, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let env_for = |dir: &Path| {
+            BTreeMap::from([(
+                "JAVA_HOME".to_owned(),
+                dir.join("jdk").display().to_string(),
+            )])
+        };
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sinks = run_sinks_with_grace(runtime.handle().clone(), tx, Duration::from_millis(200));
+
+        (sinks.project)(ProjectRunRequest {
+            worktree_id: Some(wt_a.clone()),
+            run_id: 101,
+            project_root: alpha_dir.path().to_path_buf(),
+            env: env_for(alpha_dir.path()),
+            pending_saves: Vec::new(),
+        });
+        (sinks.project)(ProjectRunRequest {
+            worktree_id: Some(wt_b.clone()),
+            run_id: 201,
+            project_root: beta_dir.path().to_path_buf(),
+            env: env_for(beta_dir.path()),
+            pending_saves: Vec::new(),
+        });
+
+        let wait_pid = |path: PathBuf| {
+            runtime.block_on(async move {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    if let Ok(text) = std::fs::read_to_string(&path)
+                        && !text.trim().is_empty()
+                    {
+                        break text.trim().to_owned();
+                    }
+                    assert!(Instant::now() < deadline, "process never wrote pid");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        };
+        let pid_a = wait_pid(alpha_dir.path().join("child.pid"));
+        let pid_b = wait_pid(beta_dir.path().join("child.pid"));
+
+        // Stop worktree A only; worktree B must stay alive.
+        (sinks.cancel)(CancelRunRequest::new(
+            Some(wt_a.clone()),
+            CancelRunKind::Run,
+        ));
+        let mut saw_alpha_finished = false;
+        let mut saw_beta_finished = false;
+        let mut alpha_lines = Vec::new();
+        let mut beta_lines = Vec::new();
+        runtime.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !saw_alpha_finished && Instant::now() < deadline {
+                if let Ok(Some(AppEvent::ProjectRunEvents {
+                    worktree_id,
+                    events,
+                    ..
+                })) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                {
+                    for ev in events {
+                        match (&worktree_id, ev) {
+                            (Some(id), RunEvent::Line { text, .. }) if id == &wt_a => {
+                                alpha_lines.push(text);
+                            }
+                            (Some(id), RunEvent::Line { text, .. }) if id == &wt_b => {
+                                beta_lines.push(text);
+                            }
+                            (Some(id), RunEvent::Finished { .. }) if id == &wt_a => {
+                                saw_alpha_finished = true;
+                            }
+                            (Some(id), RunEvent::Finished { .. }) if id == &wt_b => {
+                                saw_beta_finished = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+        assert!(saw_alpha_finished, "worktree A should stop");
+        assert!(
+            !saw_beta_finished,
+            "stopping worktree A must not stop worktree B"
+        );
+        assert!(
+            alpha_lines.iter().all(|l| !l.contains("BETA")),
+            "beta output leaked into alpha: {alpha_lines:?}"
+        );
+        assert!(
+            beta_lines.iter().all(|l| !l.contains("ALPHA")),
+            "alpha output leaked into beta: {beta_lines:?}"
+        );
+
+        let is_alive = |pid: &str| {
+            std::process::Command::new("kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        assert!(!is_alive(&pid_a), "worktree A child should be stopped");
+        assert!(is_alive(&pid_b), "worktree B child must remain running");
+
+        // Restart worktree A with a quick command; worktree B must still remain alive.
+        let gradlew_a = alpha_dir.path().join("gradlew");
+        std::fs::write(&gradlew_a, "#!/bin/sh\necho \"RUN-ALPHA-RESTARTED\"\n").unwrap();
+        std::fs::set_permissions(&gradlew_a, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (sinks.project)(ProjectRunRequest {
+            worktree_id: Some(wt_a.clone()),
+            run_id: 102,
+            project_root: alpha_dir.path().to_path_buf(),
+            env: env_for(alpha_dir.path()),
+            pending_saves: Vec::new(),
+        });
+        let mut saw_alpha_restart = false;
+        runtime.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !saw_alpha_restart && Instant::now() < deadline {
+                if let Ok(Some(AppEvent::ProjectRunEvents {
+                    worktree_id,
+                    run_id,
+                    events,
+                })) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                {
+                    if worktree_id.as_ref() == Some(&wt_a) && run_id == 102 {
+                        for ev in events {
+                            if let RunEvent::Line { text, .. } = ev
+                                && text.contains("RUN-ALPHA-RESTARTED")
+                            {
+                                saw_alpha_restart = true;
+                            }
+                        }
+                    } else if worktree_id.as_ref() == Some(&wt_b)
+                        && events
+                            .iter()
+                            .any(|e| matches!(e, RunEvent::Finished { .. }))
+                    {
+                        saw_beta_finished = true;
+                    }
+                }
+            }
+        });
+        assert!(saw_alpha_restart, "restarted worktree A should emit output");
+        assert!(
+            !saw_beta_finished && is_alive(&pid_b),
+            "restarting worktree A must not affect worktree B"
+        );
+
+        // Clean up worktree B.
+        (sinks.cancel)(CancelRunRequest::new(Some(wt_b), CancelRunKind::Run));
+        runtime.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while is_alive(&pid_b) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        assert!(!is_alive(&pid_b), "worktree B should stop when cancelled");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end two-worktree fake-process test run and cancellation isolation test"
+    )]
+    fn two_worktrees_isolate_test_runs_and_cancellation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let alpha_dir = tempfile::tempdir().unwrap();
+        let beta_dir = tempfile::tempdir().unwrap();
+        let wt_a: WorktreeId = serde_json::from_str("\"wt-test-a\"").unwrap();
+        let wt_b: WorktreeId = serde_json::from_str("\"wt-test-b\"").unwrap();
+
+        // Worktree A: slow test that we will cancel.
+        std::fs::write(alpha_dir.path().join("build.gradle"), "").unwrap();
+        let marker_a = alpha_dir.path().join("started_a.marker");
+        let gradlew_a = alpha_dir.path().join("gradlew");
+        std::fs::write(
+            &gradlew_a,
+            format!(
+                "#!/bin/sh\necho started > \"{}\"\necho \"TEST-ALPHA-RUNNING\"\nsleep 30\n",
+                marker_a.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gradlew_a, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Worktree B: fast cargo test that must complete even after A is cancelled.
+        std::fs::write(
+            beta_dir.path().join("Cargo.toml"),
+            "[package]\nname = \"beta\"\n",
+        )
+        .unwrap();
+        let bin_b = beta_dir.path().join("bin");
+        std::fs::create_dir_all(&bin_b).unwrap();
+        let fake_cargo = bin_b.join("cargo");
+        std::fs::write(
+            &fake_cargo,
+            "#!/bin/sh\nsleep 0.2\nprintf '%s\\n' \"Running unittests src/lib.rs (target/debug/deps/beta-1)\"\nprintf '%s\\n' \"test beta::ok ... ok\"\nprintf '%s\\n' \"test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env_b = BTreeMap::from([("PATH".to_owned(), bin_b.display().to_string())]);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sinks = run_sinks(runtime.handle().clone(), tx);
+
+        (sinks.test)(TestRunRequest {
+            worktree_id: Some(wt_a.clone()),
+            run_id: 1,
+            label: "Tests A".to_owned(),
+            targets: Vec::new(),
+            project_root: Some(alpha_dir.path().to_path_buf()),
+            file: None,
+            vm_options: Vec::new(),
+            env: BTreeMap::new(),
+            pending_saves: Vec::new(),
+        });
+        (sinks.test)(TestRunRequest {
+            worktree_id: Some(wt_b.clone()),
+            run_id: 1,
+            label: "Tests B".to_owned(),
+            targets: Vec::new(),
+            project_root: Some(beta_dir.path().to_path_buf()),
+            file: None,
+            vm_options: Vec::new(),
+            env: env_b,
+            pending_saves: Vec::new(),
+        });
+
+        runtime.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !marker_a.exists() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(marker_a.exists(), "worktree A test never started");
+            (sinks.cancel)(CancelRunRequest::new(
+                Some(wt_a.clone()),
+                CancelRunKind::Test,
+            ));
+        });
+
+        let mut beta_passed = false;
+        let mut beta_finished = false;
+        let mut alpha_finished = false;
+        runtime.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !beta_finished && Instant::now() < deadline {
+                if let Ok(Some(AppEvent::TestEvents {
+                    worktree_id,
+                    events,
+                    ..
+                })) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                {
+                    for ev in events {
+                        match (&worktree_id, ev) {
+                            (Some(id), TestEvent::TestFinished { outcome, .. })
+                                if id == &wt_b
+                                    && outcome.status == kova_tools::junit::TestStatus::Passed =>
+                            {
+                                beta_passed = true;
+                            }
+                            (Some(id), TestEvent::RunFinished { success: true, .. })
+                                if id == &wt_b =>
+                            {
+                                beta_finished = true;
+                            }
+                            (Some(id), TestEvent::RunFinished { .. }) if id == &wt_a => {
+                                alpha_finished = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+        assert!(
+            beta_passed && beta_finished,
+            "worktree B tests must pass after A is cancelled"
+        );
+        assert!(
+            !alpha_finished,
+            "cancelled worktree A tests must abort without finishing"
+        );
     }
 }

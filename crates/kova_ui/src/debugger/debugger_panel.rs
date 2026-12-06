@@ -206,6 +206,15 @@ pub fn render_toolbar(
             DebuggerAction::OpenEvaluate,
             handler,
         ))
+        .child(button(
+            "dbg-send-state",
+            "Send Debug State",
+            suspended || (active && !model.frames().is_empty()),
+            colors.accent,
+            colors,
+            DebuggerAction::SendDebugState,
+            handler,
+        ))
         .child(div().flex_1())
         .child(
             div()
@@ -299,6 +308,85 @@ pub fn render_threads_and_frames(
             );
         }
     }
+    list = append_breakpoints_section(list, model, colors, handler);
+    list
+}
+
+fn append_breakpoints_section(
+    mut list: Stateful<Div>,
+    model: &DebuggerModel,
+    colors: DebuggerColors,
+    handler: &DebuggerHandler,
+) -> Stateful<Div> {
+    list = list.child(section_header("Breakpoints", colors));
+    let mut bp_index = 0usize;
+    for (file, lines) in model.breakpoints() {
+        let file_label = file.file_name().map_or_else(
+            || file.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        for (&line, spec) in lines {
+            let jump_file = file.clone();
+            let remove_file = file.clone();
+            let on_jump = Rc::clone(handler);
+            let on_remove = Rc::clone(handler);
+            let badge = match (&spec.log_message, &spec.condition, spec.verified) {
+                (_, _, Some(false)) => "○",
+                (Some(_), _, _) => "◆",
+                (None, Some(_), _) => "●?",
+                (None, None, _) => "●",
+            };
+            let detail = spec
+                .condition
+                .as_deref()
+                .or(spec.log_message.as_deref())
+                .unwrap_or("");
+            list = list.child(
+                row(("dbg-bp", bp_index), false, colors)
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        on_jump(
+                            &DebuggerAction::JumpToBreakpoint {
+                                file: jump_file.clone(),
+                                line,
+                            },
+                            window,
+                            cx,
+                        );
+                    })
+                    .child(div().text_color(colors.error).child(badge))
+                    .child(
+                        div()
+                            .text_color(colors.text_primary)
+                            .child(format!("{file_label}:{line}")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(colors.text_muted)
+                            .child(detail.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .id(("dbg-bp-remove", bp_index))
+                            .px(px(4.0))
+                            .text_color(colors.text_muted)
+                            .hover(|s| s.text_color(colors.error))
+                            .on_click(move |_: &ClickEvent, window, cx| {
+                                on_remove(
+                                    &DebuggerAction::RemoveBreakpoint {
+                                        file: remove_file.clone(),
+                                        line,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .child("×"),
+                    ),
+            );
+            bp_index += 1;
+        }
+    }
     list
 }
 
@@ -333,10 +421,12 @@ pub fn render_variables_and_watches(
                     .as_deref()
                     .map(|t| format!("({t})"))
                     .unwrap_or_default();
+                let selected = model.selected_variable_indices().contains(&index);
                 let handler = Rc::clone(handler);
-                row(("dbg-var", index), false, colors)
+                row(("dbg-var", index), selected, colors)
                     .pl(px(8.0 + indent(*depth)))
                     .on_click(move |_: &ClickEvent, window, cx| {
+                        handler(&DebuggerAction::ToggleVariableSelection(index), window, cx);
                         handler(&DebuggerAction::ToggleVariable(index), window, cx);
                     })
                     .child(

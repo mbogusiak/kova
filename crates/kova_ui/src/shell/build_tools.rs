@@ -325,6 +325,7 @@ impl WorkspaceShell {
         self.run_panel_shows_project = false;
         let pending_saves = self.save_dirty_project_files(cx);
         let request = super::BuildRunRequest {
+            worktree_id: self.active_worktree_id(),
             run_id,
             label,
             project_root: Some(root),

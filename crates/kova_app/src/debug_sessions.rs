@@ -1,13 +1,16 @@
-//! Host side of the JVM *Debugger* (`KOVA-041`): runs [`DebugCommand`]s from the shell on the
-//! `tokio` runtime through a `kova_lsp_dap::dap::DebugSession` and reports
-//! [`DebugUpdate`]s back as [`AppEvent::Debug`].
+//! Host side of the multi-runtime *Debugger* (`KOVA-041`, `KOVA-104`): runs [`DebugCommand`]s
+//! from the shell on the `tokio` runtime through per-worktree `kova_lsp_dap::dap::DebugSession`s
+//! and reports [`DebugUpdate`]s back as [`AppEvent::Debug`].
 //!
-//! The DAP endpoint is the `java-debug` server that `jdt.ls` opens for
-//! `vscode.java.startDebugSession`. Until the IDE manages a `jdt.ls` process itself, the
-//! endpoint is taken from `KOVA_DAP_ADAPTER=host:port`; without it, a start reports a clear
-//! error in the *Debugger* dock instead of hanging.
+//! Supported adapters:
+//! - JVM (`java-debug`, `KOVA_DAP_ADAPTER=host:port`)
+//! - Node.js / TypeScript (`js-debug`, `KOVA_NODE_DAP_ADAPTER=host:port`)
+//! - Dart / Flutter (`dart debug_adapter`, `KOVA_DART_DAP_ADAPTER=host:port`)
+//!
+//! When an adapter endpoint is unavailable, starting a session reports a clear actionable error
+//! in the *Debugger* dock instead of hanging.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -17,11 +20,13 @@ use kova_config::{
     ChildProcessEnvironment, ProjectBuildTool, ProjectConfig, WorktreePathBoundary,
     redact_sensitive_text,
 };
+use kova_core::WorktreeId;
 use kova_lsp_dap::bsp::{apply_submodule_scope, resolve_submodule_for_file};
 use kova_lsp_dap::dap::{
-    BreakpointStore, DapClient, DapScope, DapStackFrame, DapVariable, DebugEvent, DebugSession,
-    EvaluateContext, JavaAttachConfig, JavaLaunchConfig, OutputCategory, SourceBreakpoint,
-    StepKind, VariablesFilter, VariablesPage,
+    BreakpointStore, DapClient, DapScope, DapStackFrame, DapVariable, DartLaunchConfig,
+    DebugAdapterKind, DebugEvent, DebugSession, DebugTarget, EvaluateContext, JVM_DAP_ADAPTER_ENV,
+    JavaAttachConfig, JavaLaunchConfig, NodeAttachConfig, NodeLaunchConfig, OutputCategory,
+    SourceBreakpoint, StepKind, VariablesFilter, VariablesPage,
 };
 use kova_toolchain::{ToolchainEnvOptions, resolve_executable, resolve_toolchain_env};
 use kova_tools::junit::{BuildTool, TestCommand, build_test_command};
@@ -38,42 +43,93 @@ use tokio::sync::{mpsc, oneshot};
 use crate::AppEvent;
 
 /// Environment variable naming a running `java-debug` DAP server (`host:port`).
-pub const DAP_ADAPTER_ENV: &str = "KOVA_DAP_ADAPTER";
+pub const DAP_ADAPTER_ENV: &str = JVM_DAP_ADAPTER_ENV;
 /// Default JDWP port opened by Gradle `--debug-jvm` and Maven `-Dmaven.surefire.debug`.
 const DEFAULT_JDWP_PORT: u16 = 5005;
 
-type Current = Arc<Mutex<Option<(u64, mpsc::UnboundedSender<DebugCommand>)>>>;
+#[derive(Default)]
+struct ActiveDebugSessions {
+    by_worktree: HashMap<Option<WorktreeId>, (u64, mpsc::UnboundedSender<DebugCommand>)>,
+    by_session: HashMap<u64, (Option<WorktreeId>, mpsc::UnboundedSender<DebugCommand>)>,
+}
 
-/// Creates the [`DebugCommandSink`] installed on the shell.
+type AdapterResolver = Arc<dyn Fn(DebugAdapterKind) -> Option<String> + Send + Sync>;
+
+/// Creates the [`DebugCommandSink`] installed on the shell (`KOVA-041`, `KOVA-104`).
 ///
-/// Starting a session ends the previous one.
+/// Active debug sessions are scoped by [`WorktreeId`]: starting or stopping a session in one
+/// worktree never affects sessions running in other worktrees.
 #[must_use]
 pub fn debug_command_sink(
     runtime: Handle,
     events: mpsc::UnboundedSender<AppEvent>,
 ) -> DebugCommandSink {
-    let current: Current = Arc::new(Mutex::new(None));
+    debug_command_sink_with_resolver(
+        runtime,
+        events,
+        Arc::new(|kind| std::env::var(kind.endpoint_env_var()).ok()),
+    )
+}
+
+fn debug_command_sink_with_resolver(
+    runtime: Handle,
+    events: mpsc::UnboundedSender<AppEvent>,
+    resolve_adapter: AdapterResolver,
+) -> DebugCommandSink {
+    let active = Arc::new(Mutex::new(ActiveDebugSessions::default()));
     Arc::new(move |session_id: u64, command: DebugCommand| {
-        let mut slot = current.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut sessions = active.lock().unwrap_or_else(PoisonError::into_inner);
         if let DebugCommand::Start(request) = command {
-            if let Some((_, previous)) = slot.take() {
+            let key = request.worktree_id.clone();
+            if let Some((prev_id, previous)) = sessions.by_worktree.remove(&key) {
+                sessions.by_session.remove(&prev_id);
                 drop(previous.send(DebugCommand::Stop));
             }
             let (tx, rx) = mpsc::unbounded_channel();
-            *slot = Some((request.session_id, tx));
-            let adapter = std::env::var(DAP_ADAPTER_ENV).ok();
-            runtime.spawn(run_session(request, adapter, rx, events.clone()));
+            sessions
+                .by_worktree
+                .insert(key.clone(), (request.session_id, tx.clone()));
+            sessions.by_session.insert(request.session_id, (key, tx));
+            let adapter_kind = adapter_kind_for_request(&request);
+            let adapter = resolve_adapter(adapter_kind);
+            runtime.spawn(run_session(
+                request,
+                adapter_kind,
+                adapter,
+                rx,
+                events.clone(),
+            ));
             return;
         }
-        if let Some((id, tx)) = slot.as_ref()
-            && *id == session_id
-        {
+        if matches!(command, DebugCommand::Stop) {
+            if let Some((key, tx)) = sessions.by_session.remove(&session_id) {
+                if sessions
+                    .by_worktree
+                    .get(&key)
+                    .is_some_and(|(active_id, _)| *active_id == session_id)
+                {
+                    sessions.by_worktree.remove(&key);
+                }
+                drop(tx.send(command));
+            }
+            return;
+        }
+        if let Some((_, tx)) = sessions.by_session.get(&session_id) {
             drop(tx.send(command));
         }
     })
 }
 
+const fn adapter_kind_for_request(request: &DebugLaunchRequest) -> DebugAdapterKind {
+    match request.target_kind {
+        DebugTargetKind::MainClass | DebugTargetKind::JvmTest => DebugAdapterKind::Jvm,
+        DebugTargetKind::NodeScript => DebugAdapterKind::Node,
+        DebugTargetKind::DartApp | DebugTargetKind::DartTest => DebugAdapterKind::Dart,
+    }
+}
+
 struct Reporter {
+    worktree_id: Option<WorktreeId>,
     session_id: u64,
     events: mpsc::UnboundedSender<AppEvent>,
 }
@@ -81,6 +137,7 @@ struct Reporter {
 impl Reporter {
     fn send(&self, update: DebugUpdate) {
         drop(self.events.send(AppEvent::Debug {
+            worktree_id: self.worktree_id.clone(),
             session_id: self.session_id,
             update,
         }));
@@ -203,6 +260,7 @@ fn spawn_test_for_jdwp(
         tokio::spawn(pump_test_debug_stream(
             stdout,
             false,
+            reporter.worktree_id.clone(),
             reporter.session_id,
             reporter.events.clone(),
             Arc::clone(&ready_tx),
@@ -212,6 +270,7 @@ fn spawn_test_for_jdwp(
         tokio::spawn(pump_test_debug_stream(
             stderr,
             true,
+            reporter.worktree_id.clone(),
             reporter.session_id,
             reporter.events.clone(),
             ready_tx,
@@ -224,6 +283,7 @@ fn spawn_test_for_jdwp(
 async fn pump_test_debug_stream<R: AsyncRead + Unpin>(
     reader: R,
     is_stderr: bool,
+    worktree_id: Option<WorktreeId>,
     session_id: u64,
     events: mpsc::UnboundedSender<AppEvent>,
     ready_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
@@ -245,6 +305,7 @@ async fn pump_test_debug_stream<R: AsyncRead + Unpin>(
             format!("{line}\n")
         };
         drop(events.send(AppEvent::Debug {
+            worktree_id: worktree_id.clone(),
             session_id,
             update: DebugUpdate::Output(formatted),
         }));
@@ -316,21 +377,71 @@ async fn kill_test_child(child: &mut Option<Child>) {
     }
 }
 
+fn build_debug_target(
+    adapter_kind: DebugAdapterKind,
+    request: &DebugLaunchRequest,
+    attach_port: Option<u16>,
+) -> DebugTarget {
+    match adapter_kind {
+        DebugAdapterKind::Jvm => match attach_port {
+            Some(port) => JavaAttachConfig::localhost(port).target(),
+            None => JavaLaunchConfig {
+                main_class: request
+                    .main_class
+                    .split('#')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
+                cwd: request.project_root.clone(),
+                ..JavaLaunchConfig::default()
+            }
+            .target(),
+        },
+        DebugAdapterKind::Node => match attach_port {
+            Some(port) => NodeAttachConfig {
+                address: "127.0.0.1".to_owned(),
+                port,
+                local_root: request.project_root.clone(),
+            }
+            .target(),
+            None => NodeLaunchConfig {
+                name: request.label.clone(),
+                program: request.target_file.clone().or_else(|| {
+                    (!request.main_class.is_empty()).then(|| PathBuf::from(&request.main_class))
+                }),
+                cwd: request.project_root.clone(),
+                ..NodeLaunchConfig::default()
+            }
+            .target(),
+        },
+        DebugAdapterKind::Dart => DartLaunchConfig {
+            name: request.label.clone(),
+            program: request
+                .target_file
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(&request.main_class)),
+            cwd: request.project_root.clone(),
+            is_test: request.target_kind == DebugTargetKind::DartTest,
+            ..DartLaunchConfig::default()
+        }
+        .target(),
+    }
+}
+
 async fn run_session(
     request: DebugLaunchRequest,
+    adapter_kind: DebugAdapterKind,
     adapter: Option<String>,
     mut commands: mpsc::UnboundedReceiver<DebugCommand>,
     events: mpsc::UnboundedSender<AppEvent>,
 ) {
     let reporter = Reporter {
+        worktree_id: request.worktree_id.clone(),
         session_id: request.session_id,
         events,
     };
     let Some((host, port)) = adapter.as_deref().and_then(parse_endpoint) else {
-        reporter.terminated(Some(format!(
-            "java-debug adapter not reachable: start it through jdt.ls \
-             (`vscode.java.startDebugSession`) and set {DAP_ADAPTER_ENV}=host:port"
-        )));
+        reporter.terminated(Some(adapter_kind.unavailable_message()));
         return;
     };
 
@@ -360,20 +471,7 @@ async fn run_session(
     };
     let mut session =
         DebugSession::new(client, adapter_events).with_breakpoints(store_of(&request.breakpoints));
-    let target = match attach_port {
-        Some(port) => JavaAttachConfig::localhost(port).target(),
-        None => JavaLaunchConfig {
-            main_class: request
-                .main_class
-                .split('#')
-                .next()
-                .unwrap_or_default()
-                .to_owned(),
-            cwd: request.project_root.clone(),
-            ..JavaLaunchConfig::default()
-        }
-        .target(),
-    };
+    let target = build_debug_target(adapter_kind, &request, attach_port);
     if let Err(err) = session.start(&target).await {
         kill_test_child(&mut test_child).await;
         reporter.terminated(Some(err.to_string()));
@@ -699,6 +797,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (_commands_tx, commands_rx) = mpsc::unbounded_channel();
         let request = DebugLaunchRequest {
+            worktree_id: None,
             session_id: 3,
             label: "App".to_owned(),
             main_class: "com.acme.App".to_owned(),
@@ -708,8 +807,11 @@ mod tests {
             project_root: None,
             breakpoints: BTreeMap::new(),
         };
-        run_session(request, None, commands_rx, tx).await;
-        let Some(AppEvent::Debug { session_id, update }) = rx.recv().await else {
+        run_session(request, DebugAdapterKind::Jvm, None, commands_rx, tx).await;
+        let Some(AppEvent::Debug {
+            session_id, update, ..
+        }) = rx.recv().await
+        else {
             panic!("expected a debug update");
         };
         assert_eq!(session_id, 3);
@@ -722,6 +824,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (_commands_tx, commands_rx) = mpsc::unbounded_channel();
         let test_request = DebugLaunchRequest {
+            worktree_id: None,
             session_id: 4,
             label: "OrderSpec.creates".to_owned(),
             main_class: "com.acme.OrderSpec#creates".to_owned(),
@@ -731,8 +834,11 @@ mod tests {
             project_root: None,
             breakpoints: BTreeMap::new(),
         };
-        run_session(test_request, None, commands_rx, tx).await;
-        let Some(AppEvent::Debug { session_id, update }) = rx.recv().await else {
+        run_session(test_request, DebugAdapterKind::Jvm, None, commands_rx, tx).await;
+        let Some(AppEvent::Debug {
+            session_id, update, ..
+        }) = rx.recv().await
+        else {
             panic!("expected a debug update");
         };
         assert_eq!(session_id, 4);
@@ -791,5 +897,372 @@ mod tests {
                 "-B",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn missing_node_and_dart_adapters_report_actionable_errors() {
+        let wt_node: WorktreeId = serde_json::from_str("\"wt-node\"").unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let node_req = DebugLaunchRequest {
+            worktree_id: Some(wt_node.clone()),
+            session_id: 11,
+            label: "index.ts".to_owned(),
+            main_class: "/work/src/index.ts".to_owned(),
+            target_kind: DebugTargetKind::NodeScript,
+            target_file: Some(PathBuf::from("/work/src/index.ts")),
+            attach_port: None,
+            project_root: Some(PathBuf::from("/work")),
+            breakpoints: BTreeMap::new(),
+        };
+        run_session(node_req, DebugAdapterKind::Node, None, cmd_rx, tx).await;
+        let Some(AppEvent::Debug {
+            worktree_id,
+            session_id,
+            update,
+        }) = rx.recv().await
+        else {
+            panic!("expected node debug update");
+        };
+        assert_eq!(worktree_id, Some(wt_node));
+        assert_eq!(session_id, 11);
+        assert!(matches!(
+            update,
+            DebugUpdate::Status(DebuggerStatus::Terminated { message: Some(ref m) })
+                if m.contains(kova_lsp_dap::dap::NODE_DAP_ADAPTER_ENV)
+        ));
+
+        let wt_dart: WorktreeId = serde_json::from_str("\"wt-dart\"").unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let dart_req = DebugLaunchRequest {
+            worktree_id: Some(wt_dart.clone()),
+            session_id: 12,
+            label: "counter_test.dart".to_owned(),
+            main_class: "/app/test/counter_test.dart".to_owned(),
+            target_kind: DebugTargetKind::DartTest,
+            target_file: Some(PathBuf::from("/app/test/counter_test.dart")),
+            attach_port: None,
+            project_root: Some(PathBuf::from("/app")),
+            breakpoints: BTreeMap::new(),
+        };
+        run_session(dart_req, DebugAdapterKind::Dart, None, cmd_rx, tx).await;
+        let Some(AppEvent::Debug {
+            worktree_id,
+            session_id,
+            update,
+        }) = rx.recv().await
+        else {
+            panic!("expected dart debug update");
+        };
+        assert_eq!(worktree_id, Some(wt_dart));
+        assert_eq!(session_id, 12);
+        assert!(matches!(
+            update,
+            DebugUpdate::Status(DebuggerStatus::Terminated { message: Some(ref m) })
+                if m.contains(kova_lsp_dap::dap::DART_DAP_ADAPTER_ENV)
+        ));
+    }
+
+    async fn read_dap_frame<R: AsyncRead + Unpin>(
+        reader: &mut BufReader<R>,
+    ) -> Option<serde_json::Value> {
+        use tokio::io::AsyncReadExt;
+
+        let mut content_length: Option<usize> = None;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some(len) = trimmed.strip_prefix("Content-Length:") {
+                content_length = len.trim().parse().ok();
+            }
+        }
+        let len = content_length?;
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).await.ok()?;
+        serde_json::from_slice(&buf).ok()
+    }
+
+    async fn write_dap_frame<W: tokio::io::AsyncWrite + Unpin>(
+        writer: &mut W,
+        payload: &serde_json::Value,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let body = serde_json::to_vec(payload).unwrap_or_default();
+        let header = format!("Content-Length: {}\r\n\r\n", body.len());
+        drop(writer.write_all(header.as_bytes()).await);
+        drop(writer.write_all(&body).await);
+        drop(writer.flush().await);
+    }
+
+    async fn write_dap_ok<W: tokio::io::AsyncWrite + Unpin>(
+        writer: &mut W,
+        seq: &mut i64,
+        req_seq: i64,
+        cmd: &str,
+        body: serde_json::Value,
+    ) {
+        write_dap_frame(
+            writer,
+            &serde_json::json!({
+                "seq": *seq,
+                "type": "response",
+                "request_seq": req_seq,
+                "success": true,
+                "command": cmd,
+                "body": body,
+            }),
+        )
+        .await;
+        *seq += 1;
+    }
+
+    async fn spawn_fake_dap_server(tag: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut seq = 1i64;
+            while let Some(msg) = read_dap_frame(&mut reader).await {
+                let req_seq = msg
+                    .get("seq")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
+                let cmd = msg
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                match cmd {
+                    "initialize" => {
+                        write_dap_ok(
+                            &mut write_half,
+                            &mut seq,
+                            req_seq,
+                            "initialize",
+                            serde_json::json!({ "supportsConfigurationDoneRequest": true }),
+                        )
+                        .await;
+                        write_dap_frame(
+                            &mut write_half,
+                            &serde_json::json!({ "seq": seq, "type": "event", "event": "initialized" }),
+                        )
+                        .await;
+                        seq += 1;
+                    }
+                    "configurationDone" => {
+                        write_dap_ok(
+                            &mut write_half,
+                            &mut seq,
+                            req_seq,
+                            "configurationDone",
+                            serde_json::json!({}),
+                        )
+                        .await;
+                        write_dap_frame(
+                            &mut write_half,
+                            &serde_json::json!({
+                                "seq": seq,
+                                "type": "event",
+                                "event": "output",
+                                "body": { "category": "stdout", "output": format!("DBG-{tag}-READY\n") }
+                            }),
+                        )
+                        .await;
+                        seq += 1;
+                    }
+                    "evaluate" => {
+                        let expr = msg
+                            .pointer("/arguments/expression")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        write_dap_ok(
+                            &mut write_half,
+                            &mut seq,
+                            req_seq,
+                            "evaluate",
+                            serde_json::json!({ "result": format!("{tag}:{expr}"), "variablesReference": 0 }),
+                        )
+                        .await;
+                    }
+                    "disconnect" | "terminate" => {
+                        write_dap_ok(
+                            &mut write_half,
+                            &mut seq,
+                            req_seq,
+                            cmd,
+                            serde_json::json!({}),
+                        )
+                        .await;
+                        break;
+                    }
+                    _ => {
+                        write_dap_ok(
+                            &mut write_half,
+                            &mut seq,
+                            req_seq,
+                            cmd,
+                            serde_json::json!({}),
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
+        format!("127.0.0.1:{}", addr.port())
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end two-worktree fake TCP DAP server isolation test"
+    )]
+    async fn two_worktrees_isolate_concurrent_debug_sessions_and_stop() {
+        let jvm_addr = spawn_fake_dap_server("ALPHA").await;
+        let node_addr = spawn_fake_dap_server("BETA").await;
+        let wt_a: WorktreeId = serde_json::from_str("\"wt-dbg-alpha\"").unwrap();
+        let wt_b: WorktreeId = serde_json::from_str("\"wt-dbg-beta\"").unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let resolver: AdapterResolver = Arc::new(move |kind| match kind {
+            DebugAdapterKind::Jvm => Some(jvm_addr.clone()),
+            DebugAdapterKind::Node => Some(node_addr.clone()),
+            DebugAdapterKind::Dart => None,
+        });
+        let sink = debug_command_sink_with_resolver(Handle::current(), tx, resolver);
+
+        sink(
+            101,
+            DebugCommand::Start(DebugLaunchRequest {
+                worktree_id: Some(wt_a.clone()),
+                session_id: 101,
+                label: "AlphaApp".to_owned(),
+                main_class: "com.acme.AlphaApp".to_owned(),
+                target_kind: DebugTargetKind::MainClass,
+                target_file: None,
+                attach_port: None,
+                project_root: None,
+                breakpoints: BTreeMap::new(),
+            }),
+        );
+        sink(
+            202,
+            DebugCommand::Start(DebugLaunchRequest {
+                worktree_id: Some(wt_b.clone()),
+                session_id: 202,
+                label: "beta.ts".to_owned(),
+                main_class: "/beta/index.ts".to_owned(),
+                target_kind: DebugTargetKind::NodeScript,
+                target_file: Some(PathBuf::from("/beta/index.ts")),
+                attach_port: None,
+                project_root: None,
+                breakpoints: BTreeMap::new(),
+            }),
+        );
+
+        let mut alpha_ready = false;
+        let mut beta_ready = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (!alpha_ready || !beta_ready) && tokio::time::Instant::now() < deadline {
+            if let Ok(Some(AppEvent::Debug {
+                worktree_id,
+                session_id,
+                update: DebugUpdate::Output(text),
+            })) = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+            {
+                if worktree_id.as_ref() == Some(&wt_a) {
+                    assert_eq!(session_id, 101);
+                    assert!(!text.contains("BETA"), "beta leaked into alpha: {text}");
+                    if text.contains("DBG-ALPHA-READY") {
+                        alpha_ready = true;
+                    }
+                } else if worktree_id.as_ref() == Some(&wt_b) {
+                    assert_eq!(session_id, 202);
+                    assert!(!text.contains("ALPHA"), "alpha leaked into beta: {text}");
+                    if text.contains("DBG-BETA-READY") {
+                        beta_ready = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            alpha_ready && beta_ready,
+            "both worktree debug sessions must start"
+        );
+
+        // Stop worktree A; worktree B must remain alive and handle Evaluate.
+        sink(101, DebugCommand::Stop);
+        sink(
+            202,
+            DebugCommand::Evaluate {
+                expression: "1+1".to_owned(),
+                frame_id: None,
+                target: EvaluateTarget::Dialog,
+            },
+        );
+
+        let mut alpha_terminated = false;
+        let mut beta_evaluated = false;
+        let mut beta_terminated = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (!alpha_terminated || !beta_evaluated) && tokio::time::Instant::now() < deadline {
+            if let Ok(Some(AppEvent::Debug {
+                worktree_id,
+                session_id,
+                update,
+            })) = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+            {
+                match (worktree_id.as_ref(), session_id, update) {
+                    (Some(id), 101, DebugUpdate::Status(DebuggerStatus::Terminated { .. }))
+                        if id == &wt_a =>
+                    {
+                        alpha_terminated = true;
+                    }
+                    (Some(id), 202, DebugUpdate::Status(DebuggerStatus::Terminated { .. }))
+                        if id == &wt_b =>
+                    {
+                        beta_terminated = true;
+                    }
+                    (
+                        Some(id),
+                        202,
+                        DebugUpdate::Evaluated {
+                            target: EvaluateTarget::Dialog,
+                            result: Ok(var),
+                        },
+                    ) if id == &wt_b => {
+                        assert_eq!(var.value, "BETA:1+1");
+                        beta_evaluated = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            alpha_terminated,
+            "worktree A debug session should terminate"
+        );
+        assert!(
+            !beta_terminated,
+            "stopping worktree A must not terminate worktree B"
+        );
+        assert!(
+            beta_evaluated,
+            "worktree B debug session must remain interactive"
+        );
+
+        // Clean up worktree B.
+        sink(202, DebugCommand::Stop);
     }
 }

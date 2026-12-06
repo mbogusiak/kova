@@ -12,13 +12,15 @@ use gpui::{
     AnyElement, Context, Div, IntoElement, ParentElement, Styled, Window, div, px, relative,
 };
 
+use kova_core::WorktreeId;
 use kova_syntax::{EntryPoint, EntryPointKind};
 
 use super::{Palette, WorkspaceShell};
 use crate::debugger::evaluate_modal::{self, EvaluateButton, EvaluateKeyOutcome};
 use crate::debugger::{
-    DebugCommand, DebugCommandSink, DebugStep, DebugUpdate, DebuggerAction, DebuggerColors,
-    DebuggerHandler, DebuggerModel, DebuggerStatus, debugger_panel,
+    DebugCommand, DebugCommandSink, DebugStateHandoffRequest, DebugStateHandoffSink, DebugStep,
+    DebugTargetKind, DebugUpdate, DebuggerAction, DebuggerColors, DebuggerHandler, DebuggerModel,
+    DebuggerStatus, debugger_panel,
 };
 use crate::dock::{DockToolId, FocusedRegion};
 use crate::document::StatusKind;
@@ -29,6 +31,25 @@ impl WorkspaceShell {
     /// Installs the host executor of debug sessions (`KOVA-041`).
     pub fn set_debug_sink(&mut self, sink: DebugCommandSink) {
         self.debug_sink = Some(sink);
+    }
+
+    /// Installs the sink receiving typed *Send Debug State* requests for `KOVA-106` (`KOVA-104`).
+    pub fn set_debug_state_handoff_sink(&mut self, sink: DebugStateHandoffSink) {
+        self.debug_state_handoff_sink = Some(sink);
+    }
+
+    /// Emits a typed [`DebugStateHandoffRequest`] to the installed sink (if any) and returns it.
+    ///
+    /// Does not build handoff payloads, redact secrets, or send to Herdr (`KOVA-106` owns those).
+    #[must_use]
+    pub fn emit_debug_state_handoff(&self) -> Option<DebugStateHandoffRequest> {
+        let request = self
+            .debugger
+            .build_handoff_request(self.active_worktree_id())?;
+        if let Some(sink) = &self.debug_state_handoff_sink {
+            sink(request.clone());
+        }
+        Some(request)
     }
 
     /// Debugger state.
@@ -165,24 +186,50 @@ impl WorkspaceShell {
         self.keymap.reset();
     }
 
-    /// Starts debugging the entry point at the caret (`main` or test class / method).
+    /// Starts debugging the entry point at the caret (`main`, test class/method, or Node/Dart
+    /// script).
     fn start_debug_session(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) {
         let entry = self
             .active_editor()
             .and_then(|editor| editor.read(cx).debug_entry_point());
-        let Some(entry) = entry else {
-            self.set_notice(
-                StatusKind::Info,
-                "Nothing to debug here: place the caret in a `main` method or a test".to_owned(),
-                cx,
-            );
-            return;
-        };
         let path = self.active_document_key();
-        self.start_debug_for_entry_point(&entry, path, cx);
+        if let Some(entry) = entry {
+            self.start_debug_for_entry_point(&entry, path, cx);
+            return;
+        }
+        if let Some(doc_key) = path
+            && let Some(kind) = detect_script_debug_target(&doc_key)
+        {
+            self.save_dirty_project_files(cx);
+            let abs_file = self.debug_abs_path(&doc_key);
+            let label = abs_file.file_name().map_or_else(
+                || doc_key.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let target = abs_file.display().to_string();
+            let command = self.debugger.start_target_in_worktree(
+                self.active_worktree_id(),
+                label,
+                target,
+                kind,
+                Some(abs_file),
+                None,
+                self.project.root_owned(),
+            );
+            self.dock_layout.bottom_open = Some(DockToolId::Debug);
+            self.send_debug([command]);
+            self.refresh_debug_gutters(cx);
+            return;
+        }
+        self.set_notice(
+            StatusKind::Info,
+            "Nothing to debug here: place the caret in a `main` method or a test".to_owned(),
+            cx,
+        );
     }
 
-    /// Starts a debug session for an explicit `entry` (`main` class or `JUnit`/`Spock` test).
+    /// Starts a debug session for an explicit `entry` (`main` class, `JUnit`/`Spock` test, or
+    /// `Dart` test).
     pub(super) fn start_debug_for_entry_point(
         &mut self,
         entry: &EntryPoint,
@@ -190,26 +237,47 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) {
         let target = entry.qualified_target();
+        let worktree_id = self.active_worktree_id();
         let command = match entry.kind {
             EntryPointKind::JvmTestClass | EntryPointKind::JvmTestMethod => {
                 self.save_dirty_project_files(cx);
                 let label = super::test_label(&target);
                 let abs_file = file_path.map(|path| self.debug_abs_path(&path));
-                self.debugger
-                    .start_test(label, target, abs_file, self.project.root_owned())
+                self.debugger.start_target_in_worktree(
+                    worktree_id,
+                    label,
+                    target,
+                    DebugTargetKind::JvmTest,
+                    abs_file,
+                    None,
+                    self.project.root_owned(),
+                )
             }
             EntryPointKind::DartTest => {
-                self.set_notice(
-                    StatusKind::Info,
-                    "Dart tests cannot be debugged yet; use Run".to_owned(),
-                    cx,
-                );
-                return;
+                self.save_dirty_project_files(cx);
+                let label = super::test_label(&target);
+                let abs_file = file_path.map(|path| self.debug_abs_path(&path));
+                self.debugger.start_target_in_worktree(
+                    worktree_id,
+                    label,
+                    target,
+                    DebugTargetKind::DartTest,
+                    abs_file,
+                    None,
+                    self.project.root_owned(),
+                )
             }
             EntryPointKind::JavaMain | EntryPointKind::KotlinMain => {
                 let label = target.rsplit('.').next().unwrap_or(&target).to_owned();
-                self.debugger
-                    .start(label, target, None, self.project.root_owned())
+                self.debugger.start_target_in_worktree(
+                    worktree_id,
+                    label,
+                    target,
+                    DebugTargetKind::MainClass,
+                    file_path.map(|path| self.debug_abs_path(&path)),
+                    None,
+                    self.project.root_owned(),
+                )
             }
             EntryPointKind::HttpRequest => {
                 self.set_notice(
@@ -233,14 +301,28 @@ impl WorkspaceShell {
         self.refresh_debug_gutters(cx);
     }
 
-    /// Applies an update reported by the host for `session_id`.
+    /// Applies an update reported by the host for `session_id` scoped to `worktree_id`.
     pub fn apply_debug_update(
         &mut self,
+        worktree_id: Option<&WorktreeId>,
         session_id: u64,
         update: DebugUpdate,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.matches_active_worktree(worktree_id) {
+            if let Some(id) = worktree_id
+                && let Some(snapshot) = self.snapshot_for_worktree_mut(id)
+            {
+                let follow_up = snapshot.debugger.apply(session_id, update);
+                if let Some(sink) = &self.debug_sink {
+                    for command in follow_up {
+                        sink(session_id, command);
+                    }
+                }
+            }
+            return;
+        }
         let reveal = matches!(update, DebugUpdate::Stack { .. });
         let suspended = matches!(
             update,
@@ -301,6 +383,27 @@ impl WorkspaceShell {
                 self.send_debug(command);
             }
             DebuggerAction::RemoveWatch(index) => self.debugger.remove_watch(*index),
+            DebuggerAction::ToggleVariableSelection(index) => {
+                self.debugger.toggle_variable_selection(*index);
+            }
+            DebuggerAction::SendDebugState => {
+                if self.emit_debug_state_handoff().is_none() {
+                    self.set_notice(
+                        StatusKind::Info,
+                        "Start or suspend a debug session before sending debug state".to_owned(),
+                        cx,
+                    );
+                }
+            }
+            DebuggerAction::JumpToBreakpoint { file, line } => {
+                let key = self.debug_doc_key(file);
+                self.open_path(&key, Some((*line as usize, 1)), window, cx);
+            }
+            DebuggerAction::RemoveBreakpoint { file, line } => {
+                let command = self.debugger.toggle_breakpoint(file, *line);
+                self.send_debug(command);
+                self.refresh_debug_gutters(cx);
+            }
         }
         cx.notify();
     }
@@ -435,5 +538,26 @@ impl WorkspaceShell {
             on_evaluate,
             on_close,
         ))
+    }
+}
+
+fn detect_script_debug_target(path: &Path) -> Option<DebugTargetKind> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" => {
+            Some(DebugTargetKind::NodeScript)
+        }
+        "dart" => {
+            let is_test = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with("_test.dart"));
+            Some(if is_test {
+                DebugTargetKind::DartTest
+            } else {
+                DebugTargetKind::DartApp
+            })
+        }
+        _ => None,
     }
 }

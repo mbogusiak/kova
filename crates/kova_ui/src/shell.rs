@@ -107,7 +107,7 @@ use crate::database::{
     ConnectionStatus, DataSourceConfig, DataSourceId, DataSourceSecrets, DataSourceSummary,
     DatabaseCommand, DatabaseCommandSink, DatabaseEvent, DatabaseResultsModel, SecretRef,
 };
-use crate::debugger::{DebugCommand, DebugCommandSink, DebuggerModel};
+use crate::debugger::{DebugCommand, DebugCommandSink, DebugStateHandoffSink, DebuggerModel};
 use crate::dock::bottom_panel::BOTTOM_TAB_BAR_HEIGHT_PX;
 use crate::dock::focus::{
     LEFT_STRIPE_WIDTH_PX, RIGHT_STRIPE_WIDTH_PX, STATUSBAR_HEIGHT_PX, TITLEBAR_HEIGHT_PX,
@@ -337,6 +337,8 @@ type FirstFrameCallback = Box<dyn FnOnce(&StartupMetrics)>;
 /// A request to compile/build the active project (`Build Project`, `Cmd+F9`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildRunRequest {
+    /// Worktree owning this build (`KOVA-104`).
+    pub worktree_id: Option<kova_core::WorktreeId>,
     /// Identifier echoed by the host with every [`BuildEvent`] batch.
     pub run_id: u64,
     /// Human-readable label shown in the *Run* panel header.
@@ -386,6 +388,8 @@ pub type BuildRunSink = Arc<dyn Fn(BuildRunRequest) + Send + Sync>;
 /// Quarkus, Gradle `application`, a `main` class or `cargo run`, detected by the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectRunRequest {
+    /// Worktree owning this project run (`KOVA-104`).
+    pub worktree_id: Option<kova_core::WorktreeId>,
     /// Identifier echoed by the host with every [`RunEvent`] batch.
     pub run_id: u64,
     /// Project root.
@@ -401,7 +405,7 @@ pub type ProjectRunSink = Arc<dyn Fn(ProjectRunRequest) + Send + Sync>;
 
 /// State of the default project run shown in the *Run* panel (`KOVA-083`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ProjectRunStatus {
+pub(super) enum ProjectRunStatus {
     Running { label: String },
     Finished { exit_code: Option<i32> },
 }
@@ -421,8 +425,25 @@ pub enum CancelRunKind {
     All,
 }
 
+/// Worktree-scoped cancellation request handed to [`CancelRunSink`] (`KOVA-104`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelRunRequest {
+    /// Worktree whose process(es) should be cancelled (`None` for single-project mode).
+    pub worktree_id: Option<kova_core::WorktreeId>,
+    /// Which process kind to cancel.
+    pub kind: CancelRunKind,
+}
+
+impl CancelRunRequest {
+    /// Creates a worktree-scoped cancellation request.
+    #[must_use]
+    pub const fn new(worktree_id: Option<kova_core::WorktreeId>, kind: CancelRunKind) -> Self {
+        Self { worktree_id, kind }
+    }
+}
+
 /// Host callback cancelling an in-flight build, test or project run.
-pub type CancelRunSink = Arc<dyn Fn(CancelRunKind) + Send + Sync>;
+pub type CancelRunSink = Arc<dyn Fn(CancelRunRequest) + Send + Sync>;
 
 /// Resolved Hsla colours for one frame (copied into row closures without borrowing the theme).
 #[derive(Debug, Clone, Copy)]
@@ -603,7 +624,7 @@ fn play_target(last_run: Option<LastRunTarget>, run_config_count: usize) -> Opti
 /// Last test run started from the gutter, a run configuration or `Tests ✓` (kept apart from
 /// [`LastRunTarget`] so `▶` never repeats tests).
 #[derive(Debug, Clone)]
-struct LastTestRun {
+pub(super) struct LastTestRun {
     label: String,
 }
 
@@ -736,6 +757,8 @@ pub struct WorkspaceShell {
     debugger: DebuggerModel,
     /// Host executor of debug sessions (`kova_lsp_dap::dap`).
     debug_sink: Option<DebugCommandSink>,
+    /// Sink receiving typed *Send Debug State* requests for `KOVA-106` (`KOVA-104`).
+    debug_state_handoff_sink: Option<DebugStateHandoffSink>,
     /// `.http` response panel shown right of the editor area once a request ran (`KOVA-042`).
     http_panel: Option<Entity<HttpResponseView>>,
     /// Lazily created `.http` request executor (owns its Tokio worker thread).
@@ -1005,6 +1028,7 @@ impl WorkspaceShell {
             run_configs_error: None,
             debugger: DebuggerModel::default(),
             debug_sink: None,
+            debug_state_handoff_sink: None,
             http_panel: None,
             http_executor: None,
             git_repo: None,
@@ -1574,7 +1598,8 @@ impl WorkspaceShell {
                 (Some(root), Some(rel)) => Some(root.join(rel)),
                 _ => None,
             };
-            let test_request = self.test_runner.new_request(
+            let test_request = self.test_runner.new_request_in_worktree(
+                self.active_worktree_id(),
                 label,
                 vec![request.symbol_name.clone()],
                 self.project.root_owned(),
@@ -1732,91 +1757,74 @@ impl WorkspaceShell {
         self.cancel_run_sink = Some(sink);
     }
 
-    /// Applies a batch of test events reported by the host for `run_id`.
+    /// Applies a batch of test events reported by the host for `run_id` scoped to `worktree_id`.
     pub fn apply_test_events(
         &mut self,
+        worktree_id: Option<&kova_core::WorktreeId>,
         run_id: u64,
         events: Vec<TestEvent>,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.matches_active_worktree(worktree_id) {
+            if let Some(id) = worktree_id
+                && let Some(snapshot) = self.snapshot_for_worktree_mut(id)
+            {
+                snapshot.test_runner.apply(run_id, events);
+            }
+            return;
+        }
         if self.test_runner.apply(run_id, events) {
             cx.notify();
         }
     }
 
-    /// Applies a batch of streamed build events reported by the host for `run_id`.
+    /// Applies a batch of streamed build events reported by the host for `run_id` scoped to
+    /// `worktree_id`.
     pub fn apply_build_events(
         &mut self,
+        worktree_id: Option<&kova_core::WorktreeId>,
         run_id: u64,
         events: Vec<BuildEvent>,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.active_build_run_id != Some(run_id) {
+        if !self.matches_active_worktree(worktree_id) {
+            if let Some(id) = worktree_id
+                && let Some(snapshot) = self.snapshot_for_worktree_mut(id)
+            {
+                apply_build_events_to_state(
+                    &mut snapshot.active_build_run_id,
+                    &mut snapshot.bottom_panel,
+                    run_id,
+                    events,
+                );
+            }
             return;
         }
-        let mut changed = false;
-        for event in events {
-            changed = true;
-            match event {
-                BuildEvent::Started { label } => {
-                    if !matches!(
-                        self.bottom_panel.build_status(),
-                        BuildRunStatus::Running { .. }
-                    ) {
-                        self.bottom_panel.start_build(label);
-                    }
-                }
-                BuildEvent::Output {
-                    stream,
-                    text,
-                    target,
-                } => {
-                    let kind = match stream {
-                        OutputStream::Stdout => BuildLogKind::Stdout,
-                        OutputStream::Stderr => BuildLogKind::Stderr,
-                    };
-                    self.bottom_panel.append_build_log(text, kind, target);
-                }
-                BuildEvent::Finished {
-                    success,
-                    duration_ms,
-                    message,
-                } => {
-                    if let Some(msg) = message {
-                        let kind = if success {
-                            BuildLogKind::Success
-                        } else {
-                            BuildLogKind::Stderr
-                        };
-                        self.bottom_panel.append_build_log(msg, kind, None);
-                    }
-                    let summary = if success {
-                        format!("Build succeeded in {duration_ms} ms")
-                    } else {
-                        format!("Build failed in {duration_ms} ms")
-                    };
-                    self.bottom_panel.append_build_log(
-                        summary,
-                        if success {
-                            BuildLogKind::Success
-                        } else {
-                            BuildLogKind::Stderr
-                        },
-                        None,
-                    );
-                    self.bottom_panel.finish_build(success, duration_ms);
-                    self.active_build_run_id = None;
-                }
-            }
-        }
-        if changed {
+        if apply_build_events_to_state(
+            &mut self.active_build_run_id,
+            &mut self.bottom_panel,
+            run_id,
+            events,
+        ) {
             self.run_scroll.scroll_to_bottom();
             cx.notify();
         }
     }
 
     /// Clears previous compiler/build diagnostics while preserving active editor syntax problems.
-    pub fn clear_build_problems(&mut self, cx: &mut Context<'_, Self>) {
+    pub fn clear_build_problems(
+        &mut self,
+        worktree_id: Option<&kova_core::WorktreeId>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.matches_active_worktree(worktree_id) {
+            if let Some(id) = worktree_id
+                && let Some(snapshot) = self.snapshot_for_worktree_mut(id)
+            {
+                snapshot.bottom_panel.clear_build_problems();
+            }
+            return;
+        }
         self.bottom_panel.clear_build_problems();
         self.clear_build_diagnostics(cx);
         cx.notify();
@@ -1825,10 +1833,19 @@ impl WorkspaceShell {
     /// Replaces the compile diagnostics of `file` reported by the build server.
     pub fn set_build_problems(
         &mut self,
+        worktree_id: Option<&kova_core::WorktreeId>,
         file: &str,
         problems: Vec<ProblemEntry>,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.matches_active_worktree(worktree_id) {
+            if let Some(id) = worktree_id
+                && let Some(snapshot) = self.snapshot_for_worktree_mut(id)
+            {
+                snapshot.bottom_panel.set_build_problems(file, problems);
+            }
+            return;
+        }
         self.bottom_panel.set_build_problems(file, problems.clone());
         self.set_build_diagnostics(file, problems, cx);
         cx.notify();
@@ -1876,6 +1893,7 @@ impl WorkspaceShell {
         self.dock_layout.bottom_open = Some(DockToolId::Run);
 
         let request = BuildRunRequest {
+            worktree_id: self.active_worktree_id(),
             run_id,
             label,
             project_root: Some(root),
@@ -1944,6 +1962,7 @@ impl WorkspaceShell {
         self.run_panel_shows_project = true;
         self.run_scroll = ScrollHandle::new();
         let request = ProjectRunRequest {
+            worktree_id: self.active_worktree_id(),
             run_id,
             project_root: root,
             env: BTreeMap::new(),
@@ -1964,53 +1983,42 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    /// Applies a batch of default project run events reported by the host for `run_id`.
+    /// Applies a batch of default project run events reported by the host for `run_id` scoped to
+    /// `worktree_id`.
     pub fn apply_project_run_events(
         &mut self,
+        worktree_id: Option<&kova_core::WorktreeId>,
         run_id: u64,
         events: Vec<RunEvent>,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.active_project_run_id != Some(run_id) {
+        if !self.matches_active_worktree(worktree_id) {
+            if let Some(id) = worktree_id
+                && let Some(snapshot) = self.snapshot_for_worktree_mut(id)
+            {
+                apply_project_run_events_to_state(
+                    &mut snapshot.active_project_run_id,
+                    &mut snapshot.project_run_status,
+                    &mut snapshot.bottom_panel,
+                    run_id,
+                    events,
+                );
+            }
             return;
         }
-        for event in events {
-            match event {
-                RunEvent::Started { label } => {
-                    if !label.is_empty() {
-                        self.project_run_status = Some(ProjectRunStatus::Running { label });
-                    }
-                }
-                RunEvent::Line { stream, text } => {
-                    let kind = match stream {
-                        OutputStream::Stdout => BuildLogKind::Stdout,
-                        OutputStream::Stderr => BuildLogKind::Stderr,
-                    };
-                    self.bottom_panel.append_build_log(text, kind, None);
-                }
-                RunEvent::Finished { exit_code, message } => {
-                    if let Some(msg) = message {
-                        self.bottom_panel
-                            .append_build_log(msg, BuildLogKind::Stderr, None);
-                    }
-                    let summary = exit_code.map_or_else(
-                        || "Process finished".to_owned(),
-                        |code| format!("Process finished with exit code {code}"),
-                    );
-                    let kind = if exit_code == Some(0) {
-                        BuildLogKind::Success
-                    } else {
-                        BuildLogKind::Info
-                    };
-                    self.bottom_panel.append_build_log(summary, kind, None);
-                    self.project_run_status = Some(ProjectRunStatus::Finished { exit_code });
-                    self.active_project_run_id = None;
-                }
-            }
+        if !apply_project_run_events_to_state(
+            &mut self.active_project_run_id,
+            &mut self.project_run_status,
+            &mut self.bottom_panel,
+            run_id,
+            events,
+        ) {
+            return;
         }
         if self.run_panel_shows_project {
             self.run_scroll.scroll_to_bottom();
         }
+        self.sync_tab_bar_run_widget();
         cx.notify();
     }
 
@@ -2025,9 +2033,13 @@ impl WorkspaceShell {
             );
             return;
         };
-        let request = self
-            .test_runner
-            .new_request("All Tests", Vec::new(), Some(root), None);
+        let request = self.test_runner.new_request_in_worktree(
+            self.active_worktree_id(),
+            "All Tests",
+            Vec::new(),
+            Some(root),
+            None,
+        );
         self.start_test_run(request, cx);
         cx.notify();
     }
@@ -2035,9 +2047,13 @@ impl WorkspaceShell {
     /// Stops any active build, test run, or debug session (`Cmd+F2` / `Ctrl+F2` / `■`).
     pub fn stop_active_run_action(&mut self, cx: &mut Context<'_, Self>) {
         let mut stopped_any = false;
+        let worktree_id = self.active_worktree_id();
         if self.active_project_run_id.is_some() {
             if let Some(cancel) = &self.cancel_run_sink {
-                cancel(CancelRunKind::Run);
+                cancel(CancelRunRequest::new(
+                    worktree_id.clone(),
+                    CancelRunKind::Run,
+                ));
             }
             // The host reports `Finished` once the process group exited.
             self.bottom_panel
@@ -2054,7 +2070,10 @@ impl WorkspaceShell {
             BuildRunStatus::Running { .. }
         ) {
             if let Some(cancel) = &self.cancel_run_sink {
-                cancel(CancelRunKind::Build);
+                cancel(CancelRunRequest::new(
+                    worktree_id.clone(),
+                    CancelRunKind::Build,
+                ));
             }
             self.active_build_run_id = None;
             self.bottom_panel.append_build_log(
@@ -2067,7 +2086,7 @@ impl WorkspaceShell {
         }
         if self.test_runner.run().is_some_and(TestRun::is_running) {
             if let Some(cancel) = &self.cancel_run_sink {
-                cancel(CancelRunKind::Test);
+                cancel(CancelRunRequest::new(worktree_id, CancelRunKind::Test));
             }
             if let Some(run_id) = self.test_runner.request().map(|r| r.run_id) {
                 self.test_runner.apply(
@@ -2170,7 +2189,8 @@ impl WorkspaceShell {
                 .filter(|t| !t.is_empty())
                 .map(str::to_owned)
                 .collect();
-            let mut request = self.test_runner.new_request(
+            let mut request = self.test_runner.new_request_in_worktree(
+                self.active_worktree_id(),
                 config.name.clone(),
                 targets,
                 self.project.root_owned(),
@@ -2972,7 +2992,10 @@ impl WorkspaceShell {
                 && self.active_project_run_id.is_some()
                 && let Some(cancel) = &self.cancel_run_sink
             {
-                cancel(CancelRunKind::HotReload);
+                cancel(CancelRunRequest::new(
+                    self.active_worktree_id(),
+                    CancelRunKind::HotReload,
+                ));
             }
         }
         if saved && key.file_name().is_some_and(|n| n == "kova.toml") {
@@ -7503,7 +7526,10 @@ impl WorkspaceShell {
             return;
         }
         if let Some(sink) = &self.cancel_run_sink {
-            sink(CancelRunKind::HotReload);
+            sink(CancelRunRequest::new(
+                self.active_worktree_id(),
+                CancelRunKind::HotReload,
+            ));
             self.bottom_panel.append_build_log(
                 "Flutter hot reload requested.",
                 BuildLogKind::Info,
@@ -8813,6 +8839,116 @@ fn resolve_markdown_relative_path(doc_path: Option<&Path>, target: &Path) -> Opt
 /// Builds the discrete breadcrumb label (`src › main › java › …`) for the tab bar.
 fn breadcrumb_label(path: &Path) -> String {
     format_breadcrumb_label(path)
+}
+
+fn apply_build_events_to_state(
+    active_build_run_id: &mut Option<u64>,
+    bottom_panel: &mut BottomPanelModel,
+    run_id: u64,
+    events: Vec<BuildEvent>,
+) -> bool {
+    if *active_build_run_id != Some(run_id) {
+        return false;
+    }
+    let mut changed = false;
+    for event in events {
+        changed = true;
+        match event {
+            BuildEvent::Started { label } => {
+                if !matches!(bottom_panel.build_status(), BuildRunStatus::Running { .. }) {
+                    bottom_panel.start_build(label);
+                }
+            }
+            BuildEvent::Output {
+                stream,
+                text,
+                target,
+            } => {
+                let kind = match stream {
+                    OutputStream::Stdout => BuildLogKind::Stdout,
+                    OutputStream::Stderr => BuildLogKind::Stderr,
+                };
+                bottom_panel.append_build_log(text, kind, target);
+            }
+            BuildEvent::Finished {
+                success,
+                duration_ms,
+                message,
+            } => {
+                if let Some(msg) = message {
+                    let kind = if success {
+                        BuildLogKind::Success
+                    } else {
+                        BuildLogKind::Stderr
+                    };
+                    bottom_panel.append_build_log(msg, kind, None);
+                }
+                let summary = if success {
+                    format!("Build succeeded in {duration_ms} ms")
+                } else {
+                    format!("Build failed in {duration_ms} ms")
+                };
+                bottom_panel.append_build_log(
+                    summary,
+                    if success {
+                        BuildLogKind::Success
+                    } else {
+                        BuildLogKind::Stderr
+                    },
+                    None,
+                );
+                bottom_panel.finish_build(success, duration_ms);
+                *active_build_run_id = None;
+            }
+        }
+    }
+    changed
+}
+
+fn apply_project_run_events_to_state(
+    active_project_run_id: &mut Option<u64>,
+    project_run_status: &mut Option<ProjectRunStatus>,
+    bottom_panel: &mut BottomPanelModel,
+    run_id: u64,
+    events: Vec<RunEvent>,
+) -> bool {
+    if *active_project_run_id != Some(run_id) {
+        return false;
+    }
+    for event in events {
+        match event {
+            RunEvent::Started { label } => {
+                if !label.is_empty() {
+                    *project_run_status = Some(ProjectRunStatus::Running { label });
+                }
+            }
+            RunEvent::Line { stream, text } => {
+                let kind = match stream {
+                    OutputStream::Stdout => BuildLogKind::Stdout,
+                    OutputStream::Stderr => BuildLogKind::Stderr,
+                };
+                bottom_panel.append_build_log(text, kind, None);
+            }
+            RunEvent::Finished { exit_code, message } => {
+                if let Some(msg) = message {
+                    bottom_panel.append_build_log(msg, BuildLogKind::Stderr, None);
+                }
+                let summary = exit_code.map_or_else(
+                    || "Process finished".to_owned(),
+                    |code| format!("Process finished with exit code {code}"),
+                );
+                let kind = if exit_code == Some(0) {
+                    BuildLogKind::Success
+                } else {
+                    BuildLogKind::Info
+                };
+                bottom_panel.append_build_log(summary, kind, None);
+                *project_run_status = Some(ProjectRunStatus::Finished { exit_code });
+                *active_project_run_id = None;
+            }
+        }
+    }
+    true
 }
 
 /// Extracts the branch name from the contents of `.git/HEAD`.

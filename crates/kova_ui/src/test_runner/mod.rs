@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use kova_core::WorktreeId;
 use kova_tools::junit::{OutputLine, StackFrame, TestEvent, TestFilter, TestRun, TestStatus};
 
 pub use test_runner_panel::{TEST_ROW_HEIGHT_PX, TestRunnerColors};
@@ -21,6 +22,8 @@ pub use test_runner_panel::{TEST_ROW_HEIGHT_PX, TestRunnerColors};
 /// A request to run `JUnit` targets, handed to the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestRunRequest {
+    /// Worktree owning this test run (`KOVA-104`).
+    pub worktree_id: Option<WorktreeId>,
     /// Identifier echoed by the host with every event batch.
     pub run_id: u64,
     /// Tool window title (`OrderServiceTest.shouldCreate`).
@@ -122,8 +125,21 @@ impl TestRunnerModel {
         project_root: Option<PathBuf>,
         file: Option<PathBuf>,
     ) -> TestRunRequest {
+        self.new_request_in_worktree(None, label, targets, project_root, file)
+    }
+
+    /// Builds a request scoped to `worktree_id` with a fresh run id (`KOVA-104`).
+    pub fn new_request_in_worktree(
+        &mut self,
+        worktree_id: Option<WorktreeId>,
+        label: impl Into<String>,
+        targets: Vec<String>,
+        project_root: Option<PathBuf>,
+        file: Option<PathBuf>,
+    ) -> TestRunRequest {
         self.next_run_id += 1;
         TestRunRequest {
+            worktree_id,
             run_id: self.next_run_id,
             label: label.into(),
             targets,
@@ -201,7 +217,8 @@ impl TestRunnerModel {
         targets: Vec<String>,
         previous: &TestRunRequest,
     ) -> TestRunRequest {
-        let mut request = self.new_request(
+        let mut request = self.new_request_in_worktree(
+            previous.worktree_id.clone(),
             label,
             targets,
             previous.project_root.clone(),
