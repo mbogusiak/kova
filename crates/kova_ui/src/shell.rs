@@ -756,6 +756,10 @@ pub struct WorkspaceShell {
     mini_herdr: crate::mini_herdr::MiniHerdrPanelModel,
     /// Host callback routing Mini-Herdr Agent/Shell actions, blocked Y/N, and `File:line` (`KOVA-103`).
     mini_herdr_host_sink: Option<crate::mini_herdr::MiniHerdrHostSink>,
+    /// Per-worktree Batch Review stepper and comment basket store (`KOVA-100`).
+    batch_review: crate::git::BatchReviewStore,
+    /// Host callback routing Batch Review `Cmd+Enter` agent handoffs (`KOVA-100`).
+    batch_review_host_sink: Option<crate::git::BatchReviewHostSink>,
     /// Bounds of the titlebar project pill captured at paint (dropdown anchor).
     project_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Settings overlay state, created lazily on the first `Cmd+,` (`KOVA-029`).
@@ -1070,6 +1074,8 @@ impl WorkspaceShell {
             worktree_host_sink: None,
             mini_herdr: crate::mini_herdr::MiniHerdrPanelModel::new(),
             mini_herdr_host_sink: None,
+            batch_review: crate::git::BatchReviewStore::new(),
+            batch_review_host_sink: None,
             project_pill_bounds: Rc::new(Cell::new(None)),
             settings_view: None,
             settings_open: false,

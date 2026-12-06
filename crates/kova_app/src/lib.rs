@@ -43,11 +43,11 @@ use gpui::{
 use kova_config::KovaPaths;
 use kova_ui::settings::{SettingsWriteRequest, SettingsWriteSink};
 use kova_ui::{
-    AgentHandoffCommand, AgentHandoffResult, AgentHandoffSink, BlockedQueueSnapshot,
-    FinishOperationResult, KovaTheme, MiniHerdrHostCommand, MiniHerdrHostSink, ProjectHostCommand,
-    ProjectHostSink, SaveRequest, SaveSink, StartupMetrics, StatusKind, UpdateHostCommand,
-    UpdateHostSink, WorkspaceShell, WorktreeBarSnapshot, WorktreeHostCommand, WorktreeHostSink,
-    canonicalize_or_raw,
+    AgentHandoffCommand, AgentHandoffResult, AgentHandoffSink, BatchReviewHostCommand,
+    BatchReviewHostSink, BlockedQueueSnapshot, FinishOperationResult, KovaTheme,
+    MiniHerdrHostCommand, MiniHerdrHostSink, ProjectHostCommand, ProjectHostSink, SaveRequest,
+    SaveSink, StartupMetrics, StatusKind, UpdateHostCommand, UpdateHostSink, WorkspaceShell,
+    WorktreeBarSnapshot, WorktreeHostCommand, WorktreeHostSink, canonicalize_or_raw,
 };
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{mpsc, oneshot};
@@ -367,6 +367,13 @@ pub enum ProcessEvent {
         source_window: Option<WindowId>,
         /// Confirmed redacted handoff payload targeting the active worktree agent.
         command: AgentHandoffCommand,
+    },
+    /// Batch Review agent handoff command (`KOVA-100`).
+    BatchReviewHost {
+        /// Identifier of the originating window, if known.
+        source_window: Option<WindowId>,
+        /// Command emitted by Batch Review (`HandoffToAgent`).
+        command: BatchReviewHostCommand,
     },
 }
 
@@ -1232,6 +1239,10 @@ fn handle_process_event(event: ProcessEvent, cx: &mut App) {
             source_window,
             command,
         } => handle_agent_handoff_command(source_window, &command, cx),
+        ProcessEvent::BatchReviewHost {
+            source_window,
+            command,
+        } => handle_batch_review_host_command(source_window, command, cx),
     }
 }
 
@@ -1516,6 +1527,44 @@ fn handle_agent_handoff_command(
     }
 }
 
+fn window_batch_review_host_sink(
+    process_tx: mpsc::UnboundedSender<ProcessEvent>,
+    window_id: Arc<OnceLock<WindowId>>,
+) -> BatchReviewHostSink {
+    Arc::new(move |command| {
+        drop(process_tx.send(ProcessEvent::BatchReviewHost {
+            source_window: window_id.get().copied(),
+            command,
+        }));
+    })
+}
+
+fn handle_batch_review_host_command(
+    source_window: Option<WindowId>,
+    command: BatchReviewHostCommand,
+    cx: &mut App,
+) {
+    let outcome = cx
+        .global::<AppHostState>()
+        .worktree_coordinator
+        .handle_batch_review_command(command);
+    let target_window = source_window
+        .and_then(|id| {
+            cx.global::<AppHostState>()
+                .registry
+                .slots()
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.window)
+        })
+        .or_else(|| resolve_target_window(cx).map(|(w, _)| w));
+    if let Some(window) = target_window {
+        drop(window.update(cx, |shell, _, cx| {
+            shell.apply_batch_review_handoff_outcome(&outcome, cx);
+        }));
+    }
+}
+
 fn handle_mini_herdr_host_command(
     source_window: Option<WindowId>,
     command: MiniHerdrHostCommand,
@@ -1769,6 +1818,8 @@ pub fn open_workspace_window(
         window_mini_herdr_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
     let agent_handoff_sink =
         window_agent_handoff_sink(process_tx.clone(), Arc::clone(&source_window_id));
+    let batch_review_host_sink =
+        window_batch_review_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
     let update_host_sink: UpdateHostSink = Arc::new(move |cmd| {
         drop(process_tx.send(ProcessEvent::UpdateHost(cmd)));
     });
@@ -1797,6 +1848,7 @@ pub fn open_workspace_window(
                     mini_herdr_host_sink,
                     agent_handoff_sink,
                 );
+                shell.set_batch_review_host_sink(batch_review_host_sink);
                 shell.set_recent_projects(recent_projects, cx);
                 shell.apply_update_state(update_state, false, cx);
                 match project_root {
@@ -1992,6 +2044,8 @@ fn launch_initial_app(
         window_mini_herdr_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
     let agent_handoff_sink =
         window_agent_handoff_sink(process_tx.clone(), Arc::clone(&source_window_id));
+    let batch_review_host_sink =
+        window_batch_review_host_sink(process_tx.clone(), Arc::clone(&source_window_id));
     let process_for_updates = process_tx.clone();
     let update_host_sink: UpdateHostSink = Arc::new(move |cmd| {
         drop(process_for_updates.send(ProcessEvent::UpdateHost(cmd)));
@@ -2025,6 +2079,7 @@ fn launch_initial_app(
                 mini_herdr_host_sink,
                 agent_handoff_sink,
             );
+            shell.set_batch_review_host_sink(batch_review_host_sink);
             match project_root {
                 Some(root) => shell.with_project_root(root),
                 None => shell,

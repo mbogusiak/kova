@@ -16,8 +16,10 @@ use super::{Palette, PaneState, WorkspaceShell};
 use crate::dock::{DockToolId, FocusedRegion, TabId};
 use crate::document::StatusKind;
 use crate::git::{
-    CommitPanel, DiffSource, DiffViewerEvent, DiffViewerView, GitLogEvent, GitLogPanel,
-    MergeResolverEvent, MergeResolverView, merge_tab_key_for_worktree,
+    BatchReviewFile, BatchReviewHandoffOutcome, BatchReviewHostCommand, BatchReviewHostSink,
+    BatchReviewStore, CommitPanel, DiffSource, DiffViewerEvent, DiffViewerView, GitLogEvent,
+    GitLogPanel, MergeResolverEvent, MergeResolverView, format_handoff_payload,
+    merge_tab_key_for_worktree,
 };
 
 /// Tab shown in the left *Commit* dock.
@@ -51,6 +53,106 @@ impl PaneState {
 }
 
 impl WorkspaceShell {
+    /// Returns a read-only reference to the per-worktree [`BatchReviewStore`] (`KOVA-100`).
+    #[must_use]
+    pub const fn batch_review(&self) -> &BatchReviewStore {
+        &self.batch_review
+    }
+
+    /// Returns a mutable reference to the per-worktree [`BatchReviewStore`] (`KOVA-100`).
+    pub const fn batch_review_mut(&mut self) -> &mut BatchReviewStore {
+        &mut self.batch_review
+    }
+
+    /// Attaches the host sink receiving [`BatchReviewHostCommand`] handoffs (`KOVA-100`).
+    pub fn set_batch_review_host_sink(&mut self, sink: BatchReviewHostSink) {
+        self.batch_review_host_sink = Some(sink);
+    }
+
+    /// Applies an agent handoff outcome from `kova_app` (`KOVA-100`).
+    ///
+    /// Clears the worktree's comment basket ONLY on [`BatchReviewHandoffOutcome::Delivered`];
+    /// preserves all comments and shows a readable error on [`BatchReviewHandoffOutcome::Failed`].
+    pub fn apply_batch_review_handoff_outcome(
+        &mut self,
+        outcome: &BatchReviewHandoffOutcome,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.batch_review.apply_handoff_outcome(outcome);
+        match outcome {
+            BatchReviewHandoffOutcome::Delivered {
+                session_id,
+                comment_count,
+                ..
+            } => {
+                let plural = if *comment_count == 1 { "" } else { "s" };
+                self.set_notice(
+                    StatusKind::Info,
+                    format!(
+                        "Sent {comment_count} review comment{plural} to agent {}",
+                        session_id.as_str()
+                    ),
+                    cx,
+                );
+                self.focus_mini_herdr_session(session_id.as_str(), cx);
+            }
+            BatchReviewHandoffOutcome::Failed { reason, .. } => {
+                self.set_notice(StatusKind::Error, reason.clone(), cx);
+            }
+        }
+        self.sync_open_diff_view_reviews(cx);
+        cx.notify();
+    }
+
+    /// Syncs the active worktree's Batch Review file stepper from [`Self::pinned_changed_files`].
+    pub(super) fn sync_batch_review_files(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(active_key) = self.active_worktree.clone() else {
+            return;
+        };
+        self.batch_review.set_active_worktree(active_key);
+        let files: Vec<BatchReviewFile> = self
+            .pinned_changed_files
+            .entries()
+            .iter()
+            .filter(|entry| entry.display_kind() != ChangeKind::Conflicted)
+            .map(|entry| {
+                let source = if entry.is_fully_staged() {
+                    DiffSource::Staged {
+                        path: entry.path.clone(),
+                    }
+                } else {
+                    DiffSource::LocalChanges {
+                        path: entry.path.clone(),
+                    }
+                };
+                BatchReviewFile {
+                    path: entry.path.clone(),
+                    source,
+                    change_kind: entry.display_kind(),
+                }
+            })
+            .collect();
+        if let Some(state) = self.batch_review.active_state_mut() {
+            state.sync_files(files);
+        }
+        self.sync_open_diff_view_reviews(cx);
+    }
+
+    /// Pushes the latest worktree-scoped [`crate::git::BatchReviewDiffSnapshot`] into every open
+    /// [`DiffViewerView`] in the active workspace.
+    pub(super) fn sync_open_diff_view_reviews(&self, cx: &mut Context<'_, Self>) {
+        let views: Vec<Entity<DiffViewerView>> = self
+            .panes
+            .values()
+            .flat_map(|pane| pane.diff_views.values().map(|(view, _)| view.clone()))
+            .collect();
+        for view in views {
+            let path = view.read(cx).model().source().path().to_owned();
+            let snapshot = self.batch_review.snapshot_for_path(&path);
+            view.update(cx, |v, cx| v.set_batch_review_snapshot(snapshot, cx));
+        }
+    }
+
     /// Whether the active pane shows a Diff Viewer or Merge Resolver tab.
     pub(super) fn git_view_active(&self) -> bool {
         self.panes
@@ -131,6 +233,12 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if let Some(active_key) = self.active_worktree.clone() {
+            self.batch_review.set_active_worktree(active_key);
+            if let Some(state) = self.batch_review.active_state_mut() {
+                let _ = state.select_file_by_path(source.path());
+            }
+        }
         let key = source.tab_key_for_worktree(self.active_worktree_id().as_ref());
         if self.focus_git_tab(Path::new(&key), window, cx) {
             if let Some(ActiveGitView::Diff(view)) = self
@@ -138,13 +246,22 @@ impl WorkspaceShell {
                 .get(&self.active_pane)
                 .and_then(PaneState::active_git_view)
             {
-                view.update(cx, DiffViewerView::reload);
+                let snapshot = self.batch_review.snapshot_for_path(source.path());
+                view.update(cx, |v, cx| {
+                    v.set_batch_review_snapshot(snapshot, cx);
+                    v.reload(cx);
+                });
             }
             return;
         }
         let title = source.tab_title();
+        let initial_snapshot = self.batch_review.snapshot_for_path(source.path());
         let repo = self.git_repo.clone();
-        let view = cx.new(|cx| DiffViewerView::new(repo, source, cx));
+        let view = cx.new(|cx| {
+            let mut v = DiffViewerView::new(repo, source, cx);
+            v.set_batch_review_snapshot(initial_snapshot, cx);
+            v
+        });
         let pane_id = self.active_pane;
         let subscription = cx.subscribe_in(
             &view,
@@ -275,7 +392,152 @@ impl WorkspaceShell {
                 let position = line.map(|line| (line, 1));
                 self.open_path(Path::new(path), position, window, cx);
             }
+            other => self.handle_batch_review_diff_event(other, window, cx),
         }
+    }
+
+    fn handle_batch_review_diff_event(
+        &mut self,
+        event: &DiffViewerEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match event {
+            DiffViewerEvent::StepFile { forward } => {
+                self.sync_batch_review_files(cx);
+                let next_source = self.batch_review.active_state_mut().and_then(|state| {
+                    let file = if *forward {
+                        state.next_file()
+                    } else {
+                        state.prev_file()
+                    };
+                    file.map(|f| f.source.clone())
+                });
+                if let Some(source) = next_source {
+                    self.open_diff_view(source, window, cx);
+                }
+            }
+            DiffViewerEvent::OpenCommentDraft {
+                path,
+                side,
+                range,
+                diff_excerpt,
+                hunk_index,
+            } => {
+                if let Some(key) = self.active_worktree.clone() {
+                    self.batch_review.set_active_worktree(key);
+                }
+                if let Err(err) = self.batch_review.open_draft(
+                    path.clone(),
+                    *side,
+                    *range,
+                    diff_excerpt.clone(),
+                    *hunk_index,
+                ) {
+                    self.set_notice(StatusKind::Warning, err.to_string(), cx);
+                }
+                self.sync_open_diff_view_reviews(cx);
+            }
+            DiffViewerEvent::DraftTextChanged(text) => {
+                if let Some(state) = self.batch_review.active_state_mut()
+                    && let Some(draft) = &mut state.draft
+                {
+                    draft.text.clone_from(text);
+                }
+                self.sync_open_diff_view_reviews(cx);
+            }
+            DiffViewerEvent::SubmitCommentDraft => {
+                if let Err(err) = self.batch_review.submit_active_draft() {
+                    self.set_notice(StatusKind::Warning, err.to_string(), cx);
+                }
+                self.sync_open_diff_view_reviews(cx);
+            }
+            DiffViewerEvent::CancelCommentDraft => {
+                self.batch_review.cancel_active_draft();
+                self.sync_open_diff_view_reviews(cx);
+            }
+            DiffViewerEvent::EditComment(id) => {
+                if let Err(err) = self.batch_review.start_edit_comment(*id) {
+                    self.set_notice(StatusKind::Warning, err.to_string(), cx);
+                }
+                self.sync_open_diff_view_reviews(cx);
+            }
+            DiffViewerEvent::DeleteComment(id) => {
+                if let Some(state) = self.batch_review.active_state_mut() {
+                    drop(state.remove_comment(*id));
+                }
+                self.sync_open_diff_view_reviews(cx);
+            }
+            DiffViewerEvent::ToggleBasket => {
+                if let Some(state) = self.batch_review.active_state_mut() {
+                    state.basket_open = !state.basket_open;
+                }
+                self.sync_open_diff_view_reviews(cx);
+            }
+            DiffViewerEvent::SelectBasketFile(path) => {
+                self.open_changes_for(path, window, cx);
+            }
+            DiffViewerEvent::SendBatchReview => {
+                self.dispatch_batch_review_handoff(cx);
+            }
+            DiffViewerEvent::DiffLoaded { .. } => {
+                self.sync_open_diff_view_reviews(cx);
+            }
+            DiffViewerEvent::HunkStaged(_)
+            | DiffViewerEvent::RevertRequested { .. }
+            | DiffViewerEvent::HunkReverted(_)
+            | DiffViewerEvent::OpenInEditor { .. } => {}
+        }
+    }
+
+    /// Formats the active worktree's Batch Review basket into a secret-safe prompt and dispatches
+    /// it to the active worktree's Herdr agent session (`KOVA-100`).
+    pub fn dispatch_batch_review_handoff(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(key) = self.active_worktree.clone() else {
+            self.set_notice(
+                StatusKind::Error,
+                "No active worktree selected for Batch Review handoff".to_owned(),
+                cx,
+            );
+            return;
+        };
+        let comments = self
+            .batch_review
+            .state_for(&key)
+            .map(|s| s.comments.clone())
+            .unwrap_or_default();
+        let branch =
+            (!self.status_bar.git_branch.is_empty()).then_some(self.status_bar.git_branch.as_str());
+        let payload = match format_handoff_payload(&key, branch, &comments) {
+            Ok(payload) => payload,
+            Err(err) => {
+                self.set_notice(StatusKind::Warning, err.to_string(), cx);
+                return;
+            }
+        };
+        let preferred_session_id = self
+            .mini_herdr
+            .active_state()
+            .and_then(|s| s.focused_session())
+            .filter(|s| s.tab_kind == crate::mini_herdr::MiniHerdrTabKind::Agent)
+            .map(|s| s.session_id.clone());
+
+        let Some(sink) = &self.batch_review_host_sink else {
+            let outcome = BatchReviewHandoffOutcome::Failed {
+                project_id: key.project_id,
+                worktree_id: key.worktree_id,
+                reason: "Agent handoff host is unavailable; review comments were kept.".to_owned(),
+            };
+            self.apply_batch_review_handoff_outcome(&outcome, cx);
+            return;
+        };
+        sink(BatchReviewHostCommand::HandoffToAgent {
+            project_id: key.project_id,
+            worktree_id: key.worktree_id,
+            preferred_session_id,
+            comment_count: payload.comment_count,
+            prompt: payload.prompt,
+        });
     }
 
     fn handle_merge_resolver_event(

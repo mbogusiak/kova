@@ -2,6 +2,7 @@
 //! the `Cmd+K` commit panel, the Git Branches popup, the Diff Viewer, the 3-way Merge
 //! Resolver and the Git Log. All `gix` work runs in `kova_tools` on the background executor.
 
+pub mod batch_review;
 pub mod branches_popup;
 pub mod commit_panel;
 pub mod diff_viewer;
@@ -15,6 +16,14 @@ use kova_core::builtin_actions::ids;
 use kova_core::keymap::presets::jetbrains_keymap_layer_ref;
 use kova_core::{KeyChord, KeyStep, Platform};
 
+pub use batch_review::{
+    BatchReviewDiffSnapshot, BatchReviewDraft, BatchReviewError, BatchReviewFile,
+    BatchReviewHandoffOutcome, BatchReviewHandoffPayload, BatchReviewHostCommand,
+    BatchReviewHostSink, BatchReviewStepperSnapshot, BatchReviewStore, BatchReviewWorktreeState,
+    DEFAULT_EXCERPT_CONTEXT_LINES, DiffRowAnchor, DiffSide, NewReviewComment, RemappedRange,
+    ReviewComment, ReviewCommentId, ReviewLineRange, extract_diff_excerpt, format_handoff_payload,
+    remap_range_after_diff, row_to_review_anchor, sanitize_handoff_text,
+};
 pub use branches_popup::{
     BranchesKeyOutcome, BranchesMode, BranchesPopup, BranchesPopupEvent, BranchesPopupModel,
     BranchesRow, UnsavedFilesCheck,
@@ -63,6 +72,8 @@ gpui::actions!(
         ToggleBranchesPopup,
         /// Closes the Git Branches popup.
         CloseBranchesPopup,
+        /// Sends all Batch Review comments in the active worktree to its Herdr agent (`Cmd+Enter` / `Ctrl+Enter`).
+        SendBatchReview,
     ]
 );
 
@@ -128,6 +139,7 @@ pub fn default_key_bindings() -> Vec<KeyBinding> {
             CloseBranchesPopup,
             Some(BRANCHES_POPUP_KEY_CONTEXT),
         ),
+        KeyBinding::new(commit_key, SendBatchReview, Some(DIFF_VIEWER_KEY_CONTEXT)),
     ]
 }
 

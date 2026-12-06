@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use gpui::{
     App, ClickEvent, Context, Div, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollStrategy, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle, Window, div, px,
-    relative, uniform_list,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollStrategy,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle, Window,
+    div, px, relative, uniform_list,
 };
 use kova_core::WorktreeId;
 use kova_theme::PluginVariant;
@@ -21,6 +21,11 @@ use kova_tools::git::{
     SideBySideCell, UnifiedDiffRow,
 };
 
+use super::SendBatchReview;
+use super::batch_review::{
+    BatchReviewDiffSnapshot, BatchReviewStepperSnapshot, DEFAULT_EXCERPT_CONTEXT_LINES, DiffSide,
+    ReviewComment, ReviewCommentId, ReviewLineRange, extract_diff_excerpt, row_to_review_anchor,
+};
 use super::syntax::{SyntaxLines, prepare, styled_text};
 use crate::controls::{Button, ControlPalette};
 use crate::theme::{KovaTheme, hsla_from_rgba};
@@ -33,6 +38,9 @@ pub const DIFF_ROW_HEIGHT_PX: f32 = 20.0;
 
 /// Width of a line-number gutter cell.
 const LINE_NUMBER_WIDTH_PX: f32 = 44.0;
+
+/// Width of the inline Batch Review gutter `+` button cell.
+const REVIEW_GUTTER_WIDTH_PX: f32 = 24.0;
 
 /// Layout of the diff rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -396,6 +404,47 @@ pub enum DiffViewerEvent {
         /// 1-based line.
         line: Option<usize>,
     },
+    /// Step to the previous or next changed file in the active worktree (`KOVA-100`).
+    StepFile {
+        /// `true` for next file, `false` for previous file.
+        forward: bool,
+    },
+    /// User clicked gutter `+` on a diff row to open an inline review comment composer.
+    OpenCommentDraft {
+        /// Repository-relative path.
+        path: String,
+        /// Anchored diff side (`Old` or `New`).
+        side: DiffSide,
+        /// Anchored 1-based inclusive line range.
+        range: ReviewLineRange,
+        /// Secret-redacted diff excerpt around `range`.
+        diff_excerpt: String,
+        /// Optional hunk index owning the row.
+        hunk_index: Option<usize>,
+    },
+    /// Inline comment draft text changed.
+    DraftTextChanged(String),
+    /// Submit the active inline comment draft into the worktree basket.
+    SubmitCommentDraft,
+    /// Cancel the active inline comment draft.
+    CancelCommentDraft,
+    /// Start editing an existing review comment from the basket.
+    EditComment(ReviewCommentId),
+    /// Delete an existing review comment from the basket.
+    DeleteComment(ReviewCommentId),
+    /// Toggle visibility of the worktree comment basket drawer.
+    ToggleBasket,
+    /// Navigate to the diff for a file referenced in the comment basket.
+    SelectBasketFile(String),
+    /// Send all N comments in the active worktree's basket to its Herdr agent (`Cmd+Enter`).
+    SendBatchReview,
+    /// A freshly computed diff finished loading (used to remap anchored comment ranges).
+    DiffLoaded {
+        /// Repository-relative path.
+        path: String,
+        /// Newly loaded diff.
+        diff: FileDiff,
+    },
 }
 
 /// Theme colours of the diff rows.
@@ -458,6 +507,7 @@ pub struct DiffViewerView {
     model: DiffViewerModel,
     old_syntax: SyntaxLines,
     new_syntax: SyntaxLines,
+    review: BatchReviewDiffSnapshot,
     repo: Option<Arc<GitRepository>>,
     scroll: UniformListScrollHandle,
     focus_handle: FocusHandle,
@@ -493,6 +543,7 @@ impl DiffViewerView {
             model: DiffViewerModel::new(source),
             old_syntax: SyntaxLines::default(),
             new_syntax: SyntaxLines::default(),
+            review: BatchReviewDiffSnapshot::default(),
             repo,
             scroll: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
@@ -501,6 +552,16 @@ impl DiffViewerView {
         };
         view.reload(cx);
         view
+    }
+
+    /// Updates the worktree-scoped Batch Review UI snapshot rendered by this view (`KOVA-100`).
+    pub fn set_batch_review_snapshot(
+        &mut self,
+        snapshot: BatchReviewDiffSnapshot,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.review = snapshot;
+        cx.notify();
     }
 
     /// Headless model.
@@ -543,9 +604,15 @@ impl DiffViewerView {
                 }
                 match result {
                     Ok((diff, old_syntax, new_syntax)) => {
+                        let loaded_path = view.model.source().path().to_owned();
+                        let loaded_diff = diff.clone();
                         view.model.set_diff(diff);
                         view.old_syntax = old_syntax;
                         view.new_syntax = new_syntax;
+                        cx.emit(DiffViewerEvent::DiffLoaded {
+                            path: loaded_path,
+                            diff: loaded_diff,
+                        });
                     }
                     Err(err) => view.model.set_error(err.to_string()),
                 }
@@ -659,6 +726,172 @@ impl DiffViewerView {
         });
     }
 
+    fn open_comment_for_row(&mut self, row: usize, cx: &mut Context<'_, Self>) {
+        let Some(anchor) = row_to_review_anchor(self.model.diff(), self.model.mode(), row) else {
+            return;
+        };
+        let diff_excerpt = extract_diff_excerpt(
+            self.model.diff(),
+            anchor.side,
+            anchor.range,
+            DEFAULT_EXCERPT_CONTEXT_LINES,
+        );
+        cx.emit(DiffViewerEvent::OpenCommentDraft {
+            path: self.model.source().path().to_owned(),
+            side: anchor.side,
+            range: anchor.range,
+            diff_excerpt,
+            hunk_index: anchor.hunk_index,
+        });
+    }
+
+    fn emit_send_batch_review(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(draft) = &self.review.draft
+            && !draft.text.trim().is_empty()
+        {
+            cx.emit(DiffViewerEvent::SubmitCommentDraft);
+        }
+        cx.emit(DiffViewerEvent::SendBatchReview);
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let ks = &event.keystroke;
+        if (ks.modifiers.platform || ks.modifiers.control) && ks.key == "enter" {
+            self.emit_send_batch_review(cx);
+            cx.stop_propagation();
+            return;
+        }
+        let Some(draft) = self.review.draft.clone() else {
+            return;
+        };
+        match ks.key.as_str() {
+            "escape" => {
+                cx.emit(DiffViewerEvent::CancelCommentDraft);
+                cx.stop_propagation();
+            }
+            "enter" => {
+                if ks.modifiers.shift {
+                    let mut text = draft.text;
+                    text.push('\n');
+                    cx.emit(DiffViewerEvent::DraftTextChanged(text));
+                } else {
+                    cx.emit(DiffViewerEvent::SubmitCommentDraft);
+                }
+                cx.stop_propagation();
+            }
+            "backspace" => {
+                let mut text = draft.text;
+                text.pop();
+                cx.emit(DiffViewerEvent::DraftTextChanged(text));
+                cx.stop_propagation();
+            }
+            _ => {
+                if !ks.modifiers.platform
+                    && !ks.modifiers.control
+                    && let Some(ch) = ks.key_char.as_deref()
+                    && !ch.is_empty()
+                    && !ch.chars().all(char::is_control)
+                {
+                    let mut text = draft.text;
+                    text.push_str(ch);
+                    cx.emit(DiffViewerEvent::DraftTextChanged(text));
+                    cx.stop_propagation();
+                }
+            }
+        }
+    }
+
+    fn row_comment_count(&self, row: usize) -> usize {
+        let Some(anchor) = row_to_review_anchor(self.model.diff(), self.model.mode(), row) else {
+            return 0;
+        };
+        self.review
+            .path_comments
+            .iter()
+            .filter(|c| c.side == anchor.side && c.range.contains(anchor.range.start_line))
+            .count()
+    }
+
+    fn render_toolbar_stepper(
+        stepper: &BatchReviewStepperSnapshot,
+        colors: DiffColors,
+        cp: &ControlPalette,
+        cx: &Context<'_, Self>,
+    ) -> Div {
+        let prev_variant = if stepper.can_prev_file {
+            PluginVariant::Primary
+        } else {
+            PluginVariant::Muted
+        };
+        let next_variant = if stepper.can_next_file {
+            PluginVariant::Primary
+        } else {
+            PluginVariant::Muted
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                Button::ghost("◀", prev_variant)
+                    .render("diff-step-prev-file", cp)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.emit(DiffViewerEvent::StepFile { forward: false });
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(colors.muted)
+                    .child(format!("File {}", stepper.file_position_label)),
+            )
+            .child(
+                Button::ghost("▶", next_variant)
+                    .render("diff-step-next-file", cp)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.emit(DiffViewerEvent::StepFile { forward: true });
+                    })),
+            )
+    }
+
+    fn render_toolbar_review_controls(
+        &self,
+        cp: &ControlPalette,
+        cx: &Context<'_, Self>,
+    ) -> Option<Div> {
+        self.review.stepper.as_ref()?;
+        let basket_variant = if self.review.total_comments > 0 || self.review.basket_open {
+            PluginVariant::Primary
+        } else {
+            PluginVariant::Muted
+        };
+        let mut group = div().flex().items_center().gap(px(4.0)).child(
+            Button::ghost(
+                format!("Review ({})", self.review.total_comments),
+                basket_variant,
+            )
+            .render("diff-toggle-basket", cp)
+            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                cx.emit(DiffViewerEvent::ToggleBasket);
+            })),
+        );
+        if self.review.total_comments > 0 {
+            group = group.child(
+                Button::ghost("Send (⌘↵)", PluginVariant::Primary)
+                    .render("diff-send-batch-review", cp)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.emit_send_batch_review(cx);
+                    })),
+            );
+        }
+        Some(group)
+    }
+
     fn render_toolbar(
         &self,
         colors: DiffColors,
@@ -666,6 +899,7 @@ impl DiffViewerView {
         cx: &Context<'_, Self>,
     ) -> Div {
         let model = &self.model;
+        let review = &self.review;
         let mode_button = |mode: DiffViewMode, id: &'static str| {
             let variant = if model.mode() == mode {
                 PluginVariant::Primary
@@ -701,7 +935,13 @@ impl DiffViewerView {
                     .text_size(px(11.0))
                     .text_color(colors.muted)
                     .child(model.source().revisions_label()),
-            )
+            );
+
+        if let Some(stepper) = review.stepper.as_ref().filter(|s| s.file_count > 0) {
+            bar = bar.child(Self::render_toolbar_stepper(stepper, colors, cp, cx));
+        }
+
+        bar = bar
             .child(div().flex_1())
             .child(mode_button(DiffViewMode::SideBySide, "diff-mode-sbs"))
             .child(mode_button(DiffViewMode::Unified, "diff-mode-unified"))
@@ -721,9 +961,11 @@ impl DiffViewerView {
                     .render("diff-next-change", cp)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.next_change(cx))),
             );
+        if let Some(review_controls) = self.render_toolbar_review_controls(cp, cx) {
+            bar = bar.child(review_controls);
+        }
         if model.source().is_writable() {
-            let enabled = model.can_modify_active_hunk();
-            let variant = if enabled {
+            let variant = if model.can_modify_active_hunk() {
                 PluginVariant::Primary
             } else {
                 PluginVariant::Muted
@@ -751,6 +993,241 @@ impl DiffViewerView {
         )
     }
 
+    fn render_review_banner(&self, colors: DiffColors, cx: &Context<'_, Self>) -> Option<Div> {
+        let (is_error, message) = if let Some(err) = &self.review.last_handoff_error {
+            (true, err.clone())
+        } else if let Some(notice) = &self.review.last_handoff_notice {
+            (false, notice.clone())
+        } else {
+            return None;
+        };
+        let bg = if is_error {
+            colors.removed_bg
+        } else {
+            colors.added_bg
+        };
+        let _ = cx;
+        Some(
+            div()
+                .flex_none()
+                .w_full()
+                .px(px(12.0))
+                .py(px(6.0))
+                .bg(bg)
+                .border_b_1()
+                .border_color(colors.border)
+                .text_size(px(11.5))
+                .text_color(colors.text)
+                .child(message),
+        )
+    }
+
+    fn render_draft_composer(
+        &self,
+        colors: DiffColors,
+        cp: &ControlPalette,
+        cx: &Context<'_, Self>,
+    ) -> Option<Div> {
+        let draft = self.review.draft.as_ref()?;
+        let heading = if let Some(id) = draft.editing_id {
+            format!(
+                "Edit comment {id} on {}:{} ({})",
+                draft.path,
+                draft.range.format_label(),
+                draft.side.label()
+            )
+        } else {
+            format!(
+                "Add comment on {}:{} ({})",
+                draft.path,
+                draft.range.format_label(),
+                draft.side.label()
+            )
+        };
+        let body_display = if draft.text.is_empty() {
+            "Type review comment… (Enter to save, Esc to cancel, ⌘Enter to send basket)".to_owned()
+        } else {
+            format!("{}▏", draft.text)
+        };
+        let body_color = if draft.text.is_empty() {
+            colors.muted
+        } else {
+            colors.text
+        };
+        Some(
+            div()
+                .flex_none()
+                .w_full()
+                .px(px(12.0))
+                .py(px(8.0))
+                .bg(colors.toolbar)
+                .border_b_1()
+                .border_color(colors.focus)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.text)
+                                .child(heading),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::ghost("Save", PluginVariant::Primary)
+                                .render("diff-draft-save", cp)
+                                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                    cx.emit(DiffViewerEvent::SubmitCommentDraft);
+                                })),
+                        )
+                        .child(
+                            Button::ghost("Cancel", PluginVariant::Muted)
+                                .render("diff-draft-cancel", cp)
+                                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                    cx.emit(DiffViewerEvent::CancelCommentDraft);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(4.0))
+                        .bg(colors.background)
+                        .border_1()
+                        .border_color(colors.border)
+                        .text_size(px(12.0))
+                        .text_color(body_color)
+                        .child(body_display),
+                ),
+        )
+    }
+
+    fn render_basket_comment_row(
+        comment: &ReviewComment,
+        colors: DiffColors,
+        cp: &ControlPalette,
+        cx: &Context<'_, Self>,
+    ) -> Div {
+        let id = comment.id;
+        let path = comment.path.clone();
+        let loc = comment.location_label();
+        let stale_tag = if comment.stale { " [stale]" } else { "" };
+        div()
+            .w_full()
+            .px(px(8.0))
+            .py(px(5.0))
+            .rounded(px(4.0))
+            .bg(colors.background)
+            .border_1()
+            .border_color(colors.border)
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .id(("basket-loc", id.0))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors.focus)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(DiffViewerEvent::SelectBasketFile(path.clone()));
+                    }))
+                    .child(format!("{loc}{stale_tag}")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(11.5))
+                    .text_color(colors.text)
+                    .child(comment.body.clone()),
+            )
+            .child(
+                Button::ghost("Edit", PluginVariant::Muted)
+                    .render(("basket-edit", id.0), cp)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(DiffViewerEvent::EditComment(id));
+                    })),
+            )
+            .child(
+                Button::ghost("Delete", PluginVariant::Muted)
+                    .render(("basket-delete", id.0), cp)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(DiffViewerEvent::DeleteComment(id));
+                    })),
+            )
+    }
+
+    fn render_basket_drawer(
+        &self,
+        colors: DiffColors,
+        cp: &ControlPalette,
+        cx: &Context<'_, Self>,
+    ) -> Option<Div> {
+        if !self.review.basket_open {
+            return None;
+        }
+        let mut drawer = div()
+            .flex_none()
+            .w_full()
+            .max_h(px(220.0))
+            .overflow_hidden()
+            .px(px(12.0))
+            .py(px(8.0))
+            .bg(colors.toolbar)
+            .border_b_1()
+            .border_color(colors.border)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.text)
+                            .child(format!("Review Basket ({})", self.review.total_comments)),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::ghost("Send to Agent (⌘↵)", PluginVariant::Primary)
+                            .render("diff-basket-send", cp)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.emit_send_batch_review(cx);
+                            })),
+                    ),
+            );
+        if self.review.all_comments.is_empty() {
+            return Some(
+                drawer.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(colors.muted)
+                        .child("No comments yet. Click + in the diff gutter to add one."),
+                ),
+            );
+        }
+        for comment in &self.review.all_comments {
+            drawer = drawer.child(Self::render_basket_comment_row(comment, colors, cp, cx));
+        }
+        Some(drawer)
+    }
+
     fn render_rows(
         &mut self,
         range: Range<usize>,
@@ -767,6 +1244,34 @@ impl DiffViewerView {
             .map(|row| {
                 let hunk = model.hunk_at_row(row);
                 let is_active = hunk.is_some() && hunk == active;
+                let comment_count = self.row_comment_count(row);
+                let gutter_label = if comment_count > 0 {
+                    format!("+{comment_count}")
+                } else {
+                    "+".to_owned()
+                };
+                let gutter_color = if comment_count > 0 {
+                    colors.focus
+                } else {
+                    colors.muted
+                };
+                let gutter_btn = div()
+                    .id(("diff-gutter-add", row))
+                    .flex_none()
+                    .w(px(REVIEW_GUTTER_WIDTH_PX))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .text_color(gutter_color)
+                    .hover(|s| s.text_color(colors.focus))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.open_comment_for_row(row, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(gutter_label);
                 let content = match model.mode() {
                     DiffViewMode::SideBySide => render_sbs_row(
                         model.diff(),
@@ -796,7 +1301,8 @@ impl DiffViewerView {
                     } else {
                         Hsla::transparent_black()
                     })
-                    .child(content);
+                    .child(gutter_btn)
+                    .child(div().flex_1().min_w(px(0.0)).h_full().child(content));
                 if let Some(idx) = hunk {
                     el = el.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if this.model.select_hunk(idx) {
@@ -1012,10 +1518,14 @@ impl Render for DiffViewerView {
             .w_full()
             .into_any_element()
         };
-        div()
+        let mut root = div()
             .id("diff-viewer")
             .key_context(DIFF_VIEWER_KEY_CONTEXT)
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &SendBatchReview, _, cx| {
+                this.emit_send_batch_review(cx);
+            }))
+            .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
             .min_w(px(0.0))
             .min_h(px(0.0))
@@ -1024,16 +1534,25 @@ impl Render for DiffViewerView {
             .bg(colors.background)
             .font_family("JetBrains Mono")
             .text_size(px(12.0))
-            .child(toolbar)
-            .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .min_h(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .child(body),
-            )
+            .child(toolbar);
+        if let Some(banner) = self.render_review_banner(colors, cx) {
+            root = root.child(banner);
+        }
+        if let Some(composer) = self.render_draft_composer(colors, &cp, cx) {
+            root = root.child(composer);
+        }
+        if let Some(drawer) = self.render_basket_drawer(colors, &cp, cx) {
+            root = root.child(drawer);
+        }
+        root.child(
+            div()
+                .flex_1()
+                .w_full()
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .child(body),
+        )
     }
 }
 

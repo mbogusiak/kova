@@ -27,10 +27,11 @@ use kova_tools::herdr::{
     SessionLifecycle, SessionSnapshot, StartSessionRequest,
 };
 use kova_ui::{
-    AddProjectPreview, BlockedDecision, BlockedQueueItem, BlockedQueueSnapshot, FileLinkError,
-    FinishActionKind, FinishOperationResult, MiniHerdrHostCommand, MiniHerdrLaunchItem,
-    WorktreeAccentSlot, WorktreeAgentStatus, WorktreeBarItem, WorktreeBarSnapshot,
-    WorktreeHostCommand, inspect_project_preview, resolve_path_and_line_in_worktree,
+    AddProjectPreview, BatchReviewHandoffOutcome, BatchReviewHostCommand, BlockedDecision,
+    BlockedQueueItem, BlockedQueueSnapshot, FileLinkError, FinishActionKind, FinishOperationResult,
+    MiniHerdrHostCommand, MiniHerdrLaunchItem, WorktreeAccentSlot, WorktreeAgentStatus,
+    WorktreeBarItem, WorktreeBarSnapshot, WorktreeHostCommand, inspect_project_preview,
+    resolve_path_and_line_in_worktree, sanitize_handoff_text,
 };
 
 use crate::agent_handoff::{
@@ -1000,6 +1001,114 @@ impl WorktreeUiCoordinator {
         }
     }
 
+    /// Executes a [`BatchReviewHostCommand`] coming from the Diff Viewer's Batch Review
+    /// (`KOVA-100`).
+    ///
+    /// Strict boundary invariants:
+    /// - Only dispatches to an active, unblocked `SessionKind::Agent` session bound to the exact
+    ///   `(project_id, worktree_id)` of the review basket (never `Shell`, never another worktree).
+    /// - Re-sanitizes the prompt via [`sanitize_handoff_text`] before forwarding to Herdr.
+    /// - Never returns an ambiguous error: any missing, finished, blocked, disconnected, or
+    ///   unavailable session produces [`BatchReviewHandoffOutcome::Failed`] with a readable
+    ///   message so the UI preserves all `N` review comments intact.
+    #[must_use]
+    pub fn handle_batch_review_command(
+        &self,
+        command: BatchReviewHostCommand,
+    ) -> BatchReviewHandoffOutcome {
+        let BatchReviewHostCommand::HandoffToAgent {
+            project_id,
+            worktree_id,
+            preferred_session_id,
+            comment_count,
+            prompt,
+        } = command;
+
+        let fail = |reason: String| BatchReviewHandoffOutcome::Failed {
+            project_id: project_id.clone(),
+            worktree_id: worktree_id.clone(),
+            reason: sanitize_handoff_text(&reason),
+        };
+
+        if comment_count == 0 || prompt.trim().is_empty() {
+            return fail("Review comment basket is empty; nothing to send.".to_owned());
+        }
+        if let Err(err) = self.validate_registered_worktree(&project_id, &worktree_id) {
+            return fail(format!(
+                "Cannot send review comments: {err}. Review comments were kept."
+            ));
+        }
+
+        let worktree_sessions = self
+            .sessions
+            .get(&(project_id.clone(), worktree_id.clone()))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+
+        let target = if let Some(pref_id) = preferred_session_id.as_ref() {
+            let Some(found) = worktree_sessions
+                .iter()
+                .find(|s| &s.binding.session_id == pref_id)
+            else {
+                return fail(format!(
+                    "Agent session `{}` is not active in worktree `{worktree_id}`; review comments were kept.",
+                    pref_id.as_str()
+                ));
+            };
+            if !matches!(found.binding.kind, SessionKind::Agent(_)) {
+                return fail(format!(
+                    "Session `{}` is a Shell, not an Agent session; review comments were kept.",
+                    pref_id.as_str()
+                ));
+            }
+            found
+        } else {
+            let mut agents = worktree_sessions
+                .iter()
+                .filter(|s| matches!(s.binding.kind, SessionKind::Agent(_)));
+            let ready = worktree_sessions.iter().find(|s| {
+                matches!(s.binding.kind, SessionKind::Agent(_))
+                    && is_agent_session_ready_for_handoff(s)
+            });
+            let Some(chosen) = ready.or_else(|| agents.next()) else {
+                return fail(format!(
+                    "No active agent session in worktree `{worktree_id}`. Start Claude, Codex, or Gemini in Mini-Herdr first; review comments were kept."
+                ));
+            };
+            chosen
+        };
+
+        let session_id = target.binding.session_id.clone();
+        if let Err(reason) = validate_agent_session_for_handoff(target) {
+            return fail(reason);
+        }
+
+        let Some(herdr) = &self.herdr else {
+            return fail(
+                "Herdr agent service is unavailable; review comments were kept.".to_owned(),
+            );
+        };
+
+        let sanitized_prompt = sanitize_handoff_text(&prompt);
+        if let Err(err) = herdr.send(HerdrCommand::SendInput {
+            session_id: session_id.clone(),
+            text: sanitized_prompt,
+            wait_ms: None,
+        }) {
+            return fail(format!(
+                "Failed to deliver review comments to agent `{}`: {err}. Review comments were kept.",
+                session_id.as_str()
+            ));
+        }
+
+        BatchReviewHandoffOutcome::Delivered {
+            project_id,
+            worktree_id,
+            session_id,
+            comment_count,
+        }
+    }
+
     fn respond_blocked_in_mini_herdr(
         &mut self,
         project_id: ProjectId,
@@ -1235,5 +1344,58 @@ fn run_git_local_merge(main_root: &Path, branch: &str) -> Result<(), WorktreeUiE
         Err(WorktreeUiError::FinishFailed {
             message: redact_sensitive_text(&format!("git merge failed: {}", stderr.trim())),
         })
+    }
+}
+
+const fn is_agent_session_ready_for_handoff(session: &SessionSnapshot) -> bool {
+    matches!(session.availability, SessionAvailability::Live)
+        && matches!(
+            session.lifecycle,
+            SessionLifecycle::Idle
+                | SessionLifecycle::Working
+                | SessionLifecycle::Done
+                | SessionLifecycle::Unknown
+        )
+}
+
+fn validate_agent_session_for_handoff(session: &SessionSnapshot) -> Result<(), String> {
+    let id = session.binding.session_id.as_str();
+    match session.availability {
+        SessionAvailability::Live => {}
+        SessionAvailability::TerminalMissing => {
+            return Err(format!(
+                "Agent session `{id}` is missing in Herdr Core; review comments were kept."
+            ));
+        }
+        SessionAvailability::MachineUnavailable => {
+            return Err(format!(
+                "Agent session `{id}` host machine is unavailable; review comments were kept."
+            ));
+        }
+        SessionAvailability::Stale => {
+            return Err(format!(
+                "Agent session `{id}` is stale/disconnected from Herdr Core; review comments were kept."
+            ));
+        }
+    }
+    match &session.lifecycle {
+        SessionLifecycle::Idle
+        | SessionLifecycle::Working
+        | SessionLifecycle::Done
+        | SessionLifecycle::Unknown => Ok(()),
+        SessionLifecycle::Finished => Err(format!(
+            "Agent session `{id}` has finished. Start a new agent session; review comments were kept."
+        )),
+        SessionLifecycle::Blocked { .. } => Err(format!(
+            "Agent session `{id}` is blocked awaiting human approval. Resolve the blocked prompt first; review comments were kept."
+        )),
+        SessionLifecycle::Error { message } => {
+            let detail = message
+                .as_deref()
+                .map_or_else(String::new, |m| format!(" ({m})"));
+            Err(format!(
+                "Agent session `{id}` is in an error state{detail}; review comments were kept."
+            ))
+        }
     }
 }
