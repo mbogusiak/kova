@@ -14,6 +14,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle, Window, div, px,
     relative, uniform_list,
 };
+use kova_core::WorktreeId;
 use kova_theme::PluginVariant;
 use kova_tools::git::{
     DiffLineKind, DiffTarget, FileDiff, GitRepository, IntralineSpan, LineChangeKind,
@@ -137,15 +138,25 @@ impl DiffSource {
     /// Stable tab key of this diff (`kova-diff://…`), unique per source.
     #[must_use]
     pub fn tab_key(&self) -> String {
-        match self {
-            Self::Revision { revision, path, .. } => {
-                format!("{DIFF_TAB_PREFIX}revision/{revision}/{path}")
-            }
-            Self::LocalChanges { path } => format!("{DIFF_TAB_PREFIX}local/{path}"),
-            Self::Staged { path } => format!("{DIFF_TAB_PREFIX}staged/{path}"),
+        self.tab_key_for_worktree(None)
+    }
+
+    /// Stable tab key of this diff scoped to `worktree_id` so diffs for the same relative path
+    /// in two different worktrees never overwrite each other (`KOVA-098`).
+    #[must_use]
+    pub fn tab_key_for_worktree(&self, worktree_id: Option<&WorktreeId>) -> String {
+        let suffix = match self {
+            Self::Revision { revision, path, .. } => format!("revision/{revision}/{path}"),
+            Self::LocalChanges { path } => format!("local/{path}"),
+            Self::Staged { path } => format!("staged/{path}"),
             Self::Commit {
                 commit_id, path, ..
-            } => format!("{DIFF_TAB_PREFIX}{commit_id}/{path}"),
+            } => format!("{commit_id}/{path}"),
+        };
+        if let Some(id) = worktree_id {
+            format!("{DIFF_TAB_PREFIX}wt/{}/{suffix}", id.as_str())
+        } else {
+            format!("{DIFF_TAB_PREFIX}{suffix}")
         }
     }
 

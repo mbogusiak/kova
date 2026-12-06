@@ -16,9 +16,11 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle, Window, div, px,
     uniform_list,
 };
+use kova_core::WorktreeId;
 use kova_theme::PluginVariant;
 use kova_tools::git::{
-    ChangeKind, CommitSummary, DiffLine, DiffLineKind, FileStatus, GitRepository,
+    ChangeKind, CommitAndPushOutcome, CommitSummary, DiffLine, DiffLineKind, FileStatus,
+    GitRepository,
 };
 
 use super::{COMMIT_PANEL_KEY_CONTEXT, CloseCommitPanel, CommitStaged};
@@ -85,6 +87,27 @@ impl StageOp {
     }
 }
 
+/// Context passed to [`AiCommitMessageSink`] to generate a commit message for staged changes
+/// in the active worktree (`KOVA-098`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiCommitMessageRequest {
+    /// Active worktree identifier, if bound.
+    pub worktree_id: Option<WorktreeId>,
+    /// Current branch or detached `HEAD` label.
+    pub branch: String,
+    /// Repository-relative paths of staged files.
+    pub staged_files: Vec<String>,
+    /// Bounded unified diff summary of staged changes (`HEAD` vs index).
+    pub diff_summary: String,
+}
+
+/// Callback that synthesizes a commit message off the UI thread (`KOVA-098`).
+pub type AiCommitMessageSink =
+    Arc<dyn Fn(AiCommitMessageRequest) -> Result<String, String> + Send + Sync>;
+
+/// Maximum size in UTF-8 bytes of the staged diff context passed to AI message generation.
+const AI_MESSAGE_DIFF_MAX_BYTES: usize = 16 * 1024;
+
 /// Events emitted by [`CommitPanel`] to [`crate::shell::WorkspaceShell`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitPanelEvent {
@@ -92,12 +115,18 @@ pub enum CommitPanelEvent {
     CloseRequested,
     /// A commit succeeded on `HEAD`.
     Committed(CommitSummary),
-    /// Repository branch or changed-file count refreshed.
+    /// A commit succeeded on `HEAD` and a subsequent push completed (succeeded or failed).
+    CommittedAndPushed(CommitAndPushOutcome),
+    /// Repository branch or changed-file list refreshed.
     StatusUpdated {
+        /// Worktree id the status belongs to.
+        worktree_id: Option<WorktreeId>,
         /// Current branch or short detached SHA.
         branch: String,
         /// Number of changed files in the working tree / index.
         changed_count: usize,
+        /// Changed file entries for syncing the pinned *Changed files* section.
+        entries: Vec<FileStatus>,
     },
     /// User requested opening a changed file in the editor (`F4`).
     OpenFile(String),
@@ -224,6 +253,8 @@ impl CommitMessageState {
 /// Pure headless state model of the Commit panel (`Cmd+K`).
 #[derive(Debug, Clone, Default)]
 pub struct CommitPanelModel {
+    worktree_id: Option<WorktreeId>,
+    repo_epoch: u64,
     branch: String,
     entries: Vec<FileStatus>,
     selected: usize,
@@ -232,6 +263,7 @@ pub struct CommitPanelModel {
     message: CommitMessageState,
     focus: CommitFocus,
     busy: bool,
+    ai_generating: bool,
     error: Option<String>,
 }
 
@@ -240,6 +272,123 @@ impl CommitPanelModel {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the worktree id this model is currently bound to.
+    #[must_use]
+    pub const fn worktree_id(&self) -> Option<&WorktreeId> {
+        self.worktree_id.as_ref()
+    }
+
+    /// Returns the monotonic repository epoch guarding async Git responses across switches.
+    #[must_use]
+    pub const fn repo_epoch(&self) -> u64 {
+        self.repo_epoch
+    }
+
+    /// Whether AI commit message generation is currently running.
+    #[must_use]
+    pub const fn is_ai_generating(&self) -> bool {
+        self.ai_generating
+    }
+
+    /// Resets repository-bound state for a new worktree/repo context and bumps `repo_epoch` so
+    /// any in-flight async status, diff, commit, or AI message result from the previous repo is
+    /// discarded.
+    pub fn reset_for_worktree(&mut self, worktree_id: Option<WorktreeId>) -> u64 {
+        self.worktree_id = worktree_id;
+        self.repo_epoch = self.repo_epoch.wrapping_add(1);
+        self.branch.clear();
+        self.entries.clear();
+        self.selected = 0;
+        self.diff_path = None;
+        self.diff_lines = Arc::from(Vec::new());
+        self.busy = false;
+        self.ai_generating = false;
+        self.error = None;
+        self.repo_epoch
+    }
+
+    /// Applies status only when `(worktree_id, repo_epoch)` matches the active context.
+    /// Returns `false` when the update is stale and ignored.
+    pub fn apply_status_for(
+        &mut self,
+        worktree_id: Option<&WorktreeId>,
+        repo_epoch: u64,
+        branch: String,
+        entries: Vec<FileStatus>,
+    ) -> bool {
+        if self.worktree_id.as_ref() != worktree_id || self.repo_epoch != repo_epoch {
+            return false;
+        }
+        self.set_status(branch, entries);
+        self.error = None;
+        true
+    }
+
+    /// Applies a diff preview only when `(worktree_id, repo_epoch)` matches the active context.
+    /// Returns `false` when the update is stale and ignored.
+    pub fn apply_diff_for(
+        &mut self,
+        worktree_id: Option<&WorktreeId>,
+        repo_epoch: u64,
+        path: String,
+        lines: Vec<DiffLine>,
+    ) -> bool {
+        if self.worktree_id.as_ref() != worktree_id || self.repo_epoch != repo_epoch {
+            return false;
+        }
+        self.set_diff(path, lines);
+        true
+    }
+
+    /// Marks AI commit message generation as started when idle and at least one file is staged.
+    pub fn begin_ai_message(&mut self) -> bool {
+        if self.busy || self.ai_generating || self.staged_count() == 0 {
+            return false;
+        }
+        self.ai_generating = true;
+        self.error = None;
+        true
+    }
+
+    /// Applies the result of an async AI commit message request only when `(worktree_id, repo_epoch)`
+    /// matches the active context. Returns `false` when stale (leaving message & error untouched).
+    pub fn apply_ai_message_for(
+        &mut self,
+        worktree_id: Option<&WorktreeId>,
+        repo_epoch: u64,
+        result: Result<String, String>,
+    ) -> bool {
+        if self.worktree_id.as_ref() != worktree_id || self.repo_epoch != repo_epoch {
+            return false;
+        }
+        self.ai_generating = false;
+        match result {
+            Ok(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    self.error = Some("AI returned an empty commit message".to_owned());
+                } else {
+                    self.message.set_text(trimmed);
+                    self.error = None;
+                }
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+        true
+    }
+
+    /// Returns repository-relative paths of all staged files.
+    #[must_use]
+    pub fn staged_paths(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.staged.is_some())
+            .map(|entry| entry.path.clone())
+            .collect()
     }
 
     /// Current branch label.
@@ -395,7 +544,10 @@ impl CommitPanelModel {
     /// message).
     #[must_use]
     pub fn can_commit(&self) -> bool {
-        !self.busy && self.staged_count() > 0 && !self.message.text().trim().is_empty()
+        !self.busy
+            && !self.ai_generating
+            && self.staged_count() > 0
+            && !self.message.text().trim().is_empty()
     }
 
     /// Returns the stage/unstage operation needed to toggle entry `index`.
@@ -447,6 +599,7 @@ impl CommitPanelModel {
 pub struct CommitPanel {
     repo: Option<Arc<GitRepository>>,
     model: CommitPanelModel,
+    ai_message_sink: Option<AiCommitMessageSink>,
     focus_handle: FocusHandle,
     list_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
@@ -456,6 +609,7 @@ pub struct CommitPanel {
     refresh_task: Option<Task<()>>,
     diff_task: Option<Task<()>>,
     op_task: Option<Task<()>>,
+    ai_task: Option<Task<()>>,
 }
 
 impl std::fmt::Debug for CommitPanel {
@@ -476,6 +630,7 @@ impl CommitPanel {
         Self {
             repo: None,
             model: CommitPanelModel::new(),
+            ai_message_sink: None,
             focus_handle: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
             diff_scroll: UniformListScrollHandle::new(),
@@ -485,6 +640,7 @@ impl CommitPanel {
             refresh_task: None,
             diff_task: None,
             op_task: None,
+            ai_task: None,
         }
     }
 
@@ -507,13 +663,30 @@ impl CommitPanel {
         cx.notify();
     }
 
-    /// Attaches a discovered repository (or clears it when `None`) and schedules a refresh.
+    /// Installs or replaces the AI commit message generator sink (`KOVA-098`).
+    pub fn set_ai_message_sink(&mut self, sink: Option<AiCommitMessageSink>) {
+        self.ai_message_sink = sink;
+    }
+
+    /// Attaches a discovered repository (or clears it when `None`) for the current worktree and
+    /// schedules a refresh.
     pub fn attach_repo(&mut self, repo: Option<Arc<GitRepository>>, cx: &mut Context<'_, Self>) {
+        let worktree_id = self.model.worktree_id().cloned();
+        self.attach_repo_for_worktree(worktree_id, repo, cx);
+    }
+
+    /// Switches the panel to `worktree_id` + `repo`, cancelling all in-flight background tasks
+    /// and immediately clearing previous repository state so nothing leaks across worktrees.
+    pub fn attach_repo_for_worktree(
+        &mut self,
+        worktree_id: Option<WorktreeId>,
+        repo: Option<Arc<GitRepository>>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.cancel_all_tasks();
         self.repo = repo;
+        self.model.reset_for_worktree(worktree_id);
         if self.repo.is_none() {
-            self.cancel_refresh();
-            self.model.set_status(String::new(), Vec::new());
-            self.model.set_error(None);
             cx.notify();
             return;
         }
@@ -527,6 +700,13 @@ impl CommitPanel {
         self.refresh_task = None;
     }
 
+    fn cancel_all_tasks(&mut self) {
+        self.cancel_refresh();
+        self.diff_task = None;
+        self.op_task = None;
+        self.ai_task = None;
+    }
+
     /// Cancels any stale status scan and computes branch + working-tree status on the
     /// background executor.
     pub fn refresh(&mut self, cx: &mut Context<'_, Self>) {
@@ -536,6 +716,8 @@ impl CommitPanel {
         self.cancel_refresh();
         self.refresh_epoch = self.refresh_epoch.wrapping_add(1);
         let epoch = self.refresh_epoch;
+        let expected_worktree = self.model.worktree_id().cloned();
+        let expected_repo_epoch = self.model.repo_epoch();
         let cancel = Arc::new(AtomicBool::new(false));
         self.refresh_cancel = Some(Arc::clone(&cancel));
 
@@ -548,20 +730,31 @@ impl CommitPanel {
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
             let result = scan.await;
             let _ignored = this.update(cx, |panel, cx| {
-                if panel.refresh_epoch != epoch {
+                if panel.refresh_epoch != epoch
+                    || panel.model.worktree_id() != expected_worktree.as_ref()
+                    || panel.model.repo_epoch() != expected_repo_epoch
+                {
                     return;
                 }
                 panel.refresh_cancel = None;
                 match result {
                     Ok((branch, entries)) => {
                         let changed_count = entries.len();
-                        panel.model.set_status(branch.clone(), entries);
-                        panel.model.set_error(None);
-                        panel.load_selected_diff(cx);
-                        cx.emit(CommitPanelEvent::StatusUpdated {
-                            branch,
-                            changed_count,
-                        });
+                        let entries_for_event = entries.clone();
+                        if panel.model.apply_status_for(
+                            expected_worktree.as_ref(),
+                            expected_repo_epoch,
+                            branch.clone(),
+                            entries,
+                        ) {
+                            panel.load_selected_diff(cx);
+                            cx.emit(CommitPanelEvent::StatusUpdated {
+                                worktree_id: expected_worktree,
+                                branch,
+                                changed_count,
+                                entries: entries_for_event,
+                            });
+                        }
                     }
                     Err(kova_tools::git::GitError::Cancelled) => {}
                     Err(err) => {
@@ -586,6 +779,8 @@ impl CommitPanel {
         };
         self.diff_epoch = self.diff_epoch.wrapping_add(1);
         let epoch = self.diff_epoch;
+        let expected_worktree = self.model.worktree_id().cloned();
+        let expected_repo_epoch = self.model.repo_epoch();
         let path_for_task = path.clone();
         let diff_job = cx
             .background_executor()
@@ -594,11 +789,21 @@ impl CommitPanel {
         self.diff_task = Some(cx.spawn(async move |this, cx| {
             let result = diff_job.await;
             let _ignored = this.update(cx, |panel, cx| {
-                if panel.diff_epoch != epoch {
+                if panel.diff_epoch != epoch
+                    || panel.model.worktree_id() != expected_worktree.as_ref()
+                    || panel.model.repo_epoch() != expected_repo_epoch
+                {
                     return;
                 }
                 match result {
-                    Ok(lines) => panel.model.set_diff(path, lines),
+                    Ok(lines) => {
+                        let _applied = panel.model.apply_diff_for(
+                            expected_worktree.as_ref(),
+                            expected_repo_epoch,
+                            path,
+                            lines,
+                        );
+                    }
                     Err(err) => panel.model.set_error(Some(err.to_string())),
                 }
                 cx.notify();
@@ -640,6 +845,8 @@ impl CommitPanel {
         self.model.set_error(None);
         cx.notify();
 
+        let expected_worktree = self.model.worktree_id().cloned();
+        let expected_repo_epoch = self.model.repo_epoch();
         let job = cx.background_executor().spawn(async move {
             for op in ops {
                 match op {
@@ -653,6 +860,11 @@ impl CommitPanel {
         self.op_task = Some(cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ignored = this.update(cx, |panel, cx| {
+                if panel.model.worktree_id() != expected_worktree.as_ref()
+                    || panel.model.repo_epoch() != expected_repo_epoch
+                {
+                    return;
+                }
                 panel.model.set_busy(false);
                 if let Err(err) = result {
                     panel.model.set_error(Some(err.to_string()));
@@ -703,6 +915,8 @@ impl CommitPanel {
         self.model.set_error(None);
         cx.notify();
 
+        let expected_worktree = self.model.worktree_id().cloned();
+        let expected_repo_epoch = self.model.repo_epoch();
         let job = cx
             .background_executor()
             .spawn(async move { repo.commit(&message, None) });
@@ -710,6 +924,11 @@ impl CommitPanel {
         self.op_task = Some(cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ignored = this.update(cx, |panel, cx| {
+                if panel.model.worktree_id() != expected_worktree.as_ref()
+                    || panel.model.repo_epoch() != expected_repo_epoch
+                {
+                    return;
+                }
                 panel.model.set_busy(false);
                 match result {
                     Ok(summary) => {
@@ -723,6 +942,132 @@ impl CommitPanel {
                     }
                 }
                 cx.notify();
+            });
+        }));
+    }
+
+    /// Commits staged changes and pushes the active worktree's branch on the background executor
+    /// (`KOVA-098`).
+    pub fn commit_and_push(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(repo) = self.repo.clone() else {
+            self.model
+                .set_error(Some("No Git repository open".to_owned()));
+            cx.notify();
+            return;
+        };
+        if self.model.is_busy() || self.model.is_ai_generating() {
+            return;
+        }
+        let message = self.model.message().text().trim().to_owned();
+        if message.is_empty() {
+            self.model
+                .set_error(Some("Enter a commit message".to_owned()));
+            cx.notify();
+            return;
+        }
+        if self.model.staged_count() == 0 {
+            self.model
+                .set_error(Some("Select at least one file to commit".to_owned()));
+            cx.notify();
+            return;
+        }
+        self.model.set_busy(true);
+        self.model.set_error(None);
+        cx.notify();
+
+        let expected_worktree = self.model.worktree_id().cloned();
+        let expected_repo_epoch = self.model.repo_epoch();
+        let job = cx
+            .background_executor()
+            .spawn(async move { repo.commit_and_push(&message, None) });
+
+        self.op_task = Some(cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ignored = this.update(cx, |panel, cx| {
+                if panel.model.worktree_id() != expected_worktree.as_ref()
+                    || panel.model.repo_epoch() != expected_repo_epoch
+                {
+                    return;
+                }
+                panel.model.set_busy(false);
+                match result {
+                    Ok(outcome) => {
+                        panel.model.message_mut().clear();
+                        if let Err(push_err) = &outcome.push_result {
+                            panel.model.set_error(Some(format!(
+                                "Committed {}, push failed: {push_err}",
+                                outcome.commit.short_id()
+                            )));
+                        } else {
+                            panel.model.set_error(None);
+                        }
+                        panel.refresh(cx);
+                        cx.emit(CommitPanelEvent::CommittedAndPushed(outcome));
+                    }
+                    Err(err) => {
+                        panel.model.set_error(Some(err.to_string()));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Generates a commit message from the active worktree's staged diff via [`AiCommitMessageSink`]
+    /// (or a deterministic staged-file summary fallback when no sink is wired) (`KOVA-098`).
+    pub fn request_ai_message(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(repo) = self.repo.clone() else {
+            self.model
+                .set_error(Some("No Git repository open".to_owned()));
+            cx.notify();
+            return;
+        };
+        if self.model.staged_count() == 0 {
+            self.model.set_error(Some(
+                "Stage at least one file before generating a commit message".to_owned(),
+            ));
+            cx.notify();
+            return;
+        }
+        if !self.model.begin_ai_message() {
+            return;
+        }
+        cx.notify();
+
+        let expected_worktree = self.model.worktree_id().cloned();
+        let expected_repo_epoch = self.model.repo_epoch();
+        let branch = self.model.branch().to_owned();
+        let staged_files = self.model.staged_paths();
+        let sink = self.ai_message_sink.clone();
+        let wt_for_req = expected_worktree.clone();
+
+        let job = cx.background_executor().spawn(async move {
+            let diff_summary = repo
+                .staged_diff_summary(AI_MESSAGE_DIFF_MAX_BYTES)
+                .map_err(|err| err.to_string())?;
+            let request = AiCommitMessageRequest {
+                worktree_id: wt_for_req,
+                branch,
+                staged_files: staged_files.clone(),
+                diff_summary,
+            };
+            if let Some(sink) = sink {
+                sink(request)
+            } else {
+                Ok(default_commit_message_for_staged(&staged_files))
+            }
+        });
+
+        self.ai_task = Some(cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ignored = this.update(cx, |panel, cx| {
+                if panel.model.apply_ai_message_for(
+                    expected_worktree.as_ref(),
+                    expected_repo_epoch,
+                    result,
+                ) {
+                    cx.notify();
+                }
             });
         }));
     }
@@ -1336,11 +1681,40 @@ impl CommitPanel {
                             .child(format!("{staged_count} staged")),
                     )
                     .child(
-                        Button::new(commit_shortcut, commit_btn_variant)
-                            .render("commit-submit", p)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.commit_staged(cx);
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                Button::ghost(
+                                    if self.model.is_ai_generating() {
+                                        "AI…"
+                                    } else {
+                                        "AI Message"
+                                    },
+                                    PluginVariant::Muted,
+                                )
+                                .render("commit-ai-message", p)
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, _, cx| {
+                                        this.request_ai_message(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                Button::ghost("Commit & Push", commit_btn_variant)
+                                    .render("commit-and-push", p)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.commit_and_push(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(commit_shortcut, commit_btn_variant)
+                                    .render("commit-submit", p)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.commit_staged(cx);
+                                    })),
+                            ),
                     ),
             )
     }
@@ -1428,6 +1802,15 @@ trait DivExt {
 impl DivExt for gpui::Stateful<Div> {
     fn when_bg(self, cond: bool, color: Hsla) -> Self {
         if cond { self.bg(color) } else { self }
+    }
+}
+
+fn default_commit_message_for_staged(staged_files: &[String]) -> String {
+    match staged_files {
+        [] => "chore: update workspace".to_owned(),
+        [only] => format!("chore: update {only}"),
+        [first, second] => format!("chore: update {first} and {second}"),
+        [first, rest @ ..] => format!("chore: update {first} and {} more files", rest.len()),
     }
 }
 

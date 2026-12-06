@@ -10,6 +10,7 @@ use gpui::{
     ParentElement as _, Render, SharedString, Stateful, StatefulInteractiveElement as _,
     Styled as _, Task, UniformListScrollHandle, Window, div, px, uniform_list,
 };
+use kova_core::WorktreeId;
 use kova_tools::git::{ChangeKind, CommitFileChange, CommitLogEntry, GitRepository};
 
 use crate::theme::{KovaTheme, hsla_from_rgba};
@@ -23,6 +24,8 @@ const LOG_ROW_HEIGHT_PX: f32 = 22.0;
 /// Headless Git Log state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GitLogModel {
+    worktree_id: Option<WorktreeId>,
+    repo_epoch: u64,
     entries: Vec<CommitLogEntry>,
     selected: Option<usize>,
     files: Vec<CommitFileChange>,
@@ -36,6 +39,65 @@ impl GitLogModel {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the worktree id this log model is currently bound to.
+    #[must_use]
+    pub const fn worktree_id(&self) -> Option<&WorktreeId> {
+        self.worktree_id.as_ref()
+    }
+
+    /// Returns the monotonic repository epoch guarding async log/file loads.
+    #[must_use]
+    pub const fn repo_epoch(&self) -> u64 {
+        self.repo_epoch
+    }
+
+    /// Resets all log entries, selected commit, changed files, and errors for `worktree_id`,
+    /// bumping `repo_epoch` so stale async results from the previous repo are rejected.
+    pub fn reset_for_worktree(&mut self, worktree_id: Option<WorktreeId>) -> u64 {
+        self.worktree_id = worktree_id;
+        self.repo_epoch = self.repo_epoch.wrapping_add(1);
+        self.entries.clear();
+        self.selected = None;
+        self.files.clear();
+        self.has_more = false;
+        self.loading = false;
+        self.error = None;
+        self.repo_epoch
+    }
+
+    /// Applies a page of commits only when `(worktree_id, repo_epoch)` matches the active context.
+    /// Returns `false` when stale and ignored.
+    pub fn apply_page_for(
+        &mut self,
+        worktree_id: Option<&WorktreeId>,
+        repo_epoch: u64,
+        offset: usize,
+        page: Vec<CommitLogEntry>,
+        page_size: usize,
+    ) -> bool {
+        if self.worktree_id.as_ref() != worktree_id || self.repo_epoch != repo_epoch {
+            return false;
+        }
+        self.apply_page(offset, page, page_size);
+        true
+    }
+
+    /// Applies commit changed files only when `(worktree_id, repo_epoch)` matches the active
+    /// context. Returns `false` when stale and ignored.
+    pub fn set_files_for(
+        &mut self,
+        worktree_id: Option<&WorktreeId>,
+        repo_epoch: u64,
+        commit_id: &str,
+        files: Vec<CommitFileChange>,
+    ) -> bool {
+        if self.worktree_id.as_ref() != worktree_id || self.repo_epoch != repo_epoch {
+            return false;
+        }
+        self.set_files(commit_id, files);
+        true
     }
 
     /// Loaded commits.
@@ -187,10 +249,26 @@ impl GitLogPanel {
         &self.model
     }
 
-    /// Attaches (or detaches) the repository and reloads.
+    /// Attaches (or detaches) the repository for the current worktree and reloads.
     pub fn attach_repo(&mut self, repo: Option<Arc<GitRepository>>, cx: &mut Context<'_, Self>) {
+        let worktree_id = self.model.worktree_id().cloned();
+        self.attach_repo_for_worktree(worktree_id, repo, cx);
+    }
+
+    /// Switches the Git Log panel to `worktree_id` + `repo`, cancelling in-flight tasks and
+    /// clearing path filters and cached history so nothing leaks between repositories.
+    pub fn attach_repo_for_worktree(
+        &mut self,
+        worktree_id: Option<WorktreeId>,
+        repo: Option<Arc<GitRepository>>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.load_task = None;
+        self.files_task = None;
+        self.filter_path = None;
+        self.filter_selection = None;
         self.repo = repo;
-        self.model = GitLogModel::new();
+        self.model.reset_for_worktree(worktree_id);
         self.refresh(cx);
     }
 
@@ -201,9 +279,12 @@ impl GitLogPanel {
         selection: Option<String>,
         cx: &mut Context<'_, Self>,
     ) {
+        self.load_task = None;
+        self.files_task = None;
         self.filter_path = path;
         self.filter_selection = selection;
-        self.model = GitLogModel::new();
+        let worktree_id = self.model.worktree_id().cloned();
+        self.model.reset_for_worktree(worktree_id);
         self.refresh(cx);
     }
 
@@ -220,6 +301,8 @@ impl GitLogPanel {
         self.model.begin_load();
         self.epoch = self.epoch.wrapping_add(1);
         let epoch = self.epoch;
+        let expected_worktree = self.model.worktree_id().cloned();
+        let expected_repo_epoch = self.model.repo_epoch();
         let filter_path = self.filter_path.clone();
         let filter_selection = self.filter_selection.clone();
         let job = cx.background_executor().spawn(async move {
@@ -232,13 +315,23 @@ impl GitLogPanel {
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ignored = this.update(cx, |panel, cx| {
-                if panel.epoch != epoch {
+                if panel.epoch != epoch
+                    || panel.model.worktree_id() != expected_worktree.as_ref()
+                    || panel.model.repo_epoch() != expected_repo_epoch
+                {
                     return;
                 }
                 match result {
                     Ok(page) => {
-                        panel.model.apply_page(offset, page, LOG_PAGE_SIZE);
-                        if offset == 0 && panel.model.files().is_empty() {
+                        if panel.model.apply_page_for(
+                            expected_worktree.as_ref(),
+                            expected_repo_epoch,
+                            offset,
+                            page,
+                            LOG_PAGE_SIZE,
+                        ) && offset == 0
+                            && panel.model.files().is_empty()
+                        {
                             panel.load_files(cx);
                         }
                     }
@@ -257,6 +350,8 @@ impl GitLogPanel {
         ) else {
             return;
         };
+        let expected_worktree = self.model.worktree_id().cloned();
+        let expected_repo_epoch = self.model.repo_epoch();
         let job_id = commit_id.clone();
         let job = cx
             .background_executor()
@@ -264,8 +359,20 @@ impl GitLogPanel {
         self.files_task = Some(cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ignored = this.update(cx, |panel, cx| {
+                if panel.model.worktree_id() != expected_worktree.as_ref()
+                    || panel.model.repo_epoch() != expected_repo_epoch
+                {
+                    return;
+                }
                 match result {
-                    Ok(files) => panel.model.set_files(&commit_id, files),
+                    Ok(files) => {
+                        let _applied = panel.model.set_files_for(
+                            expected_worktree.as_ref(),
+                            expected_repo_epoch,
+                            &commit_id,
+                            files,
+                        );
+                    }
                     Err(err) => panel.model.set_error(err.to_string()),
                 }
                 cx.notify();

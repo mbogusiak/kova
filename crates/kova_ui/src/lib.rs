@@ -51,13 +51,14 @@ pub use dock::{
     BadgeVariant, BottomPanelModel, BottomTab, BuildLogKind, BuildLogLine, BuildRunStatus,
     DockLayoutState, DockSide, DockToolId, FileIconKind, FocusedRegion, LeftPanelMode,
     PROJECT_BADGE_SIZE_PX, PROJECT_RAIL_WIDTH_PX, PROJECT_TILE_SIZE_PX, PaneId, PaneRect,
-    PortBadgeViewModel, ProblemEntry, ProblemRow, ProblemSeverity, ProjectHealthStatus,
-    ProjectNode, ProjectNodeKind, ProjectRailEntry, ProjectRailModel, ProjectRailTooltip,
-    ProjectRailTooltipSummary, ProjectTreeModel, RunDebugActionAvailability, RunDebugWidgetAction,
-    SplitAxis, SplitTree, StatusBarState, StructureModel, StructureSymbolItem, TITLEBAR_HEIGHT_PX,
-    TabBarRunContext, TabBarRunWidgetModel, TabGroupModel, TabId, TabItem, TreeActivation,
-    VimModeBadge, WORKTREE_BAR_HEIGHT_PX, WorktreeDocumentEntry, WorktreeEditorManager,
-    WorktreeEditorState, format_breadcrumb_label,
+    PinnedChangedFilesModel, PortBadgeViewModel, ProblemEntry, ProblemRow, ProblemSeverity,
+    ProjectHealthStatus, ProjectNode, ProjectNodeKind, ProjectRailEntry, ProjectRailModel,
+    ProjectRailTooltip, ProjectRailTooltipSummary, ProjectTreeModel, ReadOnlyTreeRootKind,
+    RunDebugActionAvailability, RunDebugWidgetAction, SplitAxis, SplitTree, StatusBarState,
+    StructureModel, StructureSymbolItem, TITLEBAR_HEIGHT_PX, TabBarRunContext,
+    TabBarRunWidgetModel, TabGroupModel, TabId, TabItem, TreeActivation, VimModeBadge,
+    WORKTREE_BAR_HEIGHT_PX, WorktreeDocumentEntry, WorktreeEditorManager, WorktreeEditorState,
+    format_breadcrumb_label, is_read_only_tree_path, read_only_root_kind,
 };
 pub use document::{
     CompletionOutcome, CompletionRequest, CompletionSink, DefinitionOutcome, DefinitionRequest,
@@ -65,7 +66,7 @@ pub use document::{
     HoverDocSink, LocalAnalysisRequest, LocalAnalysisSink, ParameterInfoOutcome,
     ParameterInfoRequest, ParameterInfoSink, QuickFixExecuteOutcome, QuickFixExecuteRequest,
     QuickFixExecuteSink, QuickFixOutcome, QuickFixRequest, QuickFixSink, SaveRequest, SaveSink,
-    SaveStatus, SaveTicket, StatusKind,
+    SaveStatus, SaveTicket, StatusKind, WorktreeDocumentKey,
 };
 pub use editor::hover_doc::HoverPopupState;
 pub use editor::parameter_info::ParameterInfoState;
@@ -73,7 +74,9 @@ pub use editor::quick_fix::QuickFixPopupState;
 pub use editor::shared::SharedBuffer;
 pub use editor::{EditorDiagnostic, EditorEvent, EditorView, is_go_to_def_modifiers};
 pub use git::{
-    CheckState, CommitPanel, CommitPanelEvent, CommitPanelModel, EditorGitState, StageOp,
+    AiCommitMessageRequest, AiCommitMessageSink, CheckState, CommitPanel, CommitPanelEvent,
+    CommitPanelModel, DiffSource, EditorGitState, GitLogEvent, GitLogModel, GitLogPanel, StageOp,
+    merge_tab_key, merge_tab_key_for_worktree,
 };
 pub use markdown_preview::{MarkdownPreviewEvent, MarkdownPreviewView};
 pub use plugin_ui::{PluginToolWindow, PluginUiEventSink};

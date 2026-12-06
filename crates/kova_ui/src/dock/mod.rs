@@ -41,8 +41,9 @@ pub use project_rail::{
     ProjectRailTooltipSummary, render_add_project_icon, render_project_tile,
 };
 pub use project_tree::{
-    FileIconKind, ProjectNode, ProjectNodeKind, ProjectTreeModel, TreeActivation,
-    file_icon_kind_for, format_tilde_path,
+    FileIconKind, PinnedChangedFilesModel, ProjectNode, ProjectNodeKind, ProjectTreeModel,
+    ReadOnlyTreeRootKind, TreeActivation, file_icon_kind_for, format_tilde_path,
+    is_read_only_tree_path, read_only_root_kind,
 };
 pub use split::{PaneId, PaneRect, SplitAxis, SplitTree};
 pub use status_bar::{BadgeVariant, StatusBarState, VimModeBadge};

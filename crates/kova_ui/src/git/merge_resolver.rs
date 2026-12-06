@@ -14,6 +14,7 @@ use gpui::{
     Stateful, StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle, Window,
     div, px, relative, uniform_list,
 };
+use kova_core::WorktreeId;
 use kova_theme::PluginVariant;
 use kova_tools::git::{ConflictChoice, GitRepository, MergeModel};
 
@@ -28,7 +29,17 @@ pub const MERGE_TAB_PREFIX: &str = "kova-merge://";
 /// Tab key of the resolver for `path`.
 #[must_use]
 pub fn merge_tab_key(path: &str) -> String {
-    format!("{MERGE_TAB_PREFIX}{path}")
+    merge_tab_key_for_worktree(None, path)
+}
+
+/// Tab key of the resolver for `path` scoped to `worktree_id` (`KOVA-098`).
+#[must_use]
+pub fn merge_tab_key_for_worktree(worktree_id: Option<&WorktreeId>, path: &str) -> String {
+    if let Some(id) = worktree_id {
+        format!("{MERGE_TAB_PREFIX}wt/{}/{path}", id.as_str())
+    } else {
+        format!("{MERGE_TAB_PREFIX}{path}")
+    }
 }
 
 /// One aligned row of the three columns.
