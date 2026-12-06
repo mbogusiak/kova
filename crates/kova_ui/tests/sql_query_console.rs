@@ -53,6 +53,7 @@ fn sample_explorer() -> DatabaseExplorerModel {
             id: src_id.clone(),
             name: "prod-orders-pg".to_owned(),
             engine: DbEngine::PostgreSql,
+            scope: kova_ui::database::ConnectionScope::Global,
             host: Some("127.0.0.1".to_owned()),
             port: Some(5432),
             database: Some("orders".to_owned()),

@@ -2180,7 +2180,9 @@ impl DatabaseResultsModel {
             | DatabaseEvent::TestConnectionResult { .. }
             | DatabaseEvent::OpenQueryConsoleRequested { .. }
             | DatabaseEvent::TransactionStateChanged { .. }
-            | DatabaseEvent::DdlGenerated { .. } => {}
+            | DatabaseEvent::DdlGenerated { .. }
+            | DatabaseEvent::DdlAgentReady { .. }
+            | DatabaseEvent::DdlSentToAgentResult { .. } => {}
         }
     }
 

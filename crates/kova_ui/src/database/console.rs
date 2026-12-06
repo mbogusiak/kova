@@ -1397,6 +1397,10 @@ mod tests {
         SchemaObjects, SecretRef, SshTunnelConfig, SslConfig, TableMeta, ViewMeta,
     };
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "test fixture populates multi-source explorer catalog"
+    )]
     fn sample_explorer() -> DatabaseExplorerModel {
         let mut model = DatabaseExplorerModel::new();
         let pg_id = DataSourceId("pg-orders".to_owned());
@@ -1407,6 +1411,7 @@ mod tests {
                     id: pg_id.clone(),
                     name: "prod-orders-pg".to_owned(),
                     engine: DbEngine::PostgreSql,
+                    scope: crate::database::ConnectionScope::Global,
                     host: Some("127.0.0.1".to_owned()),
                     port: Some(5432),
                     database: Some("orders".to_owned()),
@@ -1428,6 +1433,7 @@ mod tests {
                     id: sqlite_id.clone(),
                     name: "local-sqlite".to_owned(),
                     engine: DbEngine::Sqlite,
+                    scope: crate::database::ConnectionScope::Global,
                     host: None,
                     port: None,
                     database: None,

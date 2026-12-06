@@ -110,7 +110,8 @@ impl PostgresConnection {
         let (client, connection_task, healthy) =
             spawn_pg_connection(&pg_cfg, tls_connector.as_ref(), connect_timeout, cancel).await?;
 
-        if profile.read_only {
+        let read_only = profile.effective_read_only();
+        if read_only {
             client
                 .batch_execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
                 .await
@@ -130,7 +131,7 @@ impl PostgresConnection {
             connection_task: task_handle_or(connection_task),
             healthy,
             server_version,
-            read_only: profile.read_only,
+            read_only,
             query_timeout,
             tls_connector,
         })

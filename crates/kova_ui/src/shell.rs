@@ -124,7 +124,8 @@ use crate::database::console::{
 use crate::database::explorer::DatabaseExplorerModel;
 use crate::database::{
     ConnectionStatus, DataSourceConfig, DataSourceId, DataSourceSecrets, DataSourceSummary,
-    DatabaseCommand, DatabaseCommandSink, DatabaseEvent, DatabaseResultsModel, SecretRef,
+    DatabaseCommand, DatabaseCommandSink, DatabaseEvent, DatabaseResultsModel, DdlAgentPayload,
+    DdlAgentSink, SecretRef,
 };
 use crate::debugger::{DebugCommand, DebugCommandSink, DebugStateHandoffSink, DebuggerModel};
 use crate::dock::bottom_panel::BOTTOM_TAB_BAR_HEIGHT_PX;
@@ -920,6 +921,8 @@ pub struct WorkspaceShell {
     pub(crate) add_source_modal: Option<AddDataSourceModal>,
     /// Async host callback handling database commands (`KOVA-067`, `KOVA-068` & `KOVA-069`).
     db_sink: Option<DatabaseCommandSink>,
+    /// Callback routing sanitized DDL payloads to the captured worktree's agent (`KOVA-107`).
+    ddl_agent_sink: Option<DdlAgentSink>,
     /// Monotonic counter for `TestConnection` requests (`KOVA-067`).
     pub(crate) next_db_test_request_id: u64,
     /// `Database Results` SQL data grid state (`KOVA-069`).
@@ -1158,6 +1161,7 @@ impl WorkspaceShell {
             db_scroll: UniformListScrollHandle::new(),
             add_source_modal: None,
             db_sink: None,
+            ddl_agent_sink: None,
             next_db_test_request_id: 1,
             db_results: DatabaseResultsModel::new(),
             db_grid_scroll: UniformListScrollHandle::new(),
@@ -4560,6 +4564,111 @@ impl WorkspaceShell {
         self.db_sink = Some(sink);
     }
 
+    /// Installs the host callback routing DDL payloads to the target worktree's agent (`KOVA-107`).
+    pub fn set_ddl_agent_sink(&mut self, sink: DdlAgentSink) {
+        self.ddl_agent_sink = Some(sink);
+    }
+
+    /// Triggers `"Send DDL to Agent"` for the currently selected schema/table/object in the
+    /// Database Explorer, capturing `(ProjectId, WorktreeId)` at invocation time (`KOVA-107`).
+    ///
+    /// On missing worktree, non-DDL selection, or missing host sink, surfaces an error notice
+    /// while preserving the current explorer selection.
+    pub fn trigger_send_selected_ddl_to_agent(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(ctx) = self.active_worktree.clone() else {
+            self.set_notice(
+                StatusKind::Error,
+                "No active worktree to route DDL to agent".to_owned(),
+                cx,
+            );
+            return;
+        };
+        let Some(cmd) = self
+            .db_explorer
+            .send_ddl_to_agent_for_selected(ctx.project_id, ctx.worktree_id)
+        else {
+            self.set_notice(
+                StatusKind::Info,
+                "Select a schema, table, view, index, sequence, or function to send DDL to agent"
+                    .to_owned(),
+                cx,
+            );
+            return;
+        };
+        if self.db_sink.is_none() {
+            self.set_notice(
+                StatusKind::Error,
+                "Database backend unavailable; could not send DDL to agent".to_owned(),
+                cx,
+            );
+            return;
+        }
+        self.dispatch_database_command(cmd, window, cx);
+    }
+
+    pub(super) fn trigger_send_object_ddl_to_agent(
+        &mut self,
+        source_id: DataSourceId,
+        object_kind: crate::database::DbObjectKind,
+        schema: Option<String>,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(ctx) = self.active_worktree.clone() else {
+            self.set_notice(
+                StatusKind::Error,
+                "No active worktree to route DDL to agent".to_owned(),
+                cx,
+            );
+            return;
+        };
+        if self.db_sink.is_none() {
+            self.set_notice(
+                StatusKind::Error,
+                "Database backend unavailable; could not send DDL to agent".to_owned(),
+                cx,
+            );
+            return;
+        }
+        self.dispatch_database_command(
+            DatabaseCommand::SendDdlToAgent {
+                source_id,
+                object_kind,
+                schema,
+                name,
+                project_id: ctx.project_id,
+                worktree_id: ctx.worktree_id,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn route_ddl_agent_payload(&mut self, payload: DdlAgentPayload, cx: &mut Context<'_, Self>) {
+        let object_name = payload.name.clone();
+        let outcome = match self.ddl_agent_sink.as_ref() {
+            Some(sink) => sink(payload),
+            None => Err("no active worktree agent connected".to_owned()),
+        };
+        match outcome {
+            Ok(()) => self.set_notice(
+                StatusKind::Info,
+                format!("Sent DDL for `{object_name}` to worktree agent"),
+                cx,
+            ),
+            Err(err) => self.set_notice(
+                StatusKind::Error,
+                format!("Failed to send DDL for `{object_name}` to agent: {err}"),
+                cx,
+            ),
+        }
+    }
+
     /// Returns the headless `Database` explorer model (`KOVA-067`).
     #[must_use]
     pub const fn database_explorer(&self) -> &DatabaseExplorerModel {
@@ -4611,6 +4720,29 @@ impl WorkspaceShell {
             }
             DatabaseEvent::DdlGenerated { title, sql } => {
                 self.open_generated_sql_tab(title, &sql, window, cx);
+            }
+            DatabaseEvent::DdlAgentReady { payload } => {
+                self.route_ddl_agent_payload(payload, cx);
+                cx.notify();
+            }
+            DatabaseEvent::DdlSentToAgentResult {
+                object_name,
+                outcome,
+                ..
+            } => {
+                match outcome {
+                    Ok(()) => self.set_notice(
+                        StatusKind::Info,
+                        format!("Sent DDL for `{object_name}` to worktree agent"),
+                        cx,
+                    ),
+                    Err(err) => self.set_notice(
+                        StatusKind::Error,
+                        format!("Failed to send DDL for `{object_name}` to agent: {err}"),
+                        cx,
+                    ),
+                }
+                cx.notify();
             }
             DatabaseEvent::QueryStarted { .. }
             | DatabaseEvent::QuerySucceeded { .. }

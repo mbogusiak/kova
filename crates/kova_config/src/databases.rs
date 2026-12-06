@@ -4,7 +4,7 @@
 //! formatting, enforces `0600` Unix permissions on save, and strictly forbids
 //! storing plaintext passwords, passphrases, secrets, or tokens in TOML.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -299,6 +299,50 @@ impl PoolConfig {
     }
 }
 
+/// Visibility scope of a database connection profile (`KOVA-107`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConnectionScope {
+    /// Visible across every project.
+    #[default]
+    Global,
+    /// Visible only when the owning project is active.
+    Project {
+        /// Stable `ProjectId` string identifying the owning project.
+        project_id: String,
+    },
+}
+
+impl ConnectionScope {
+    /// Returns `true` when this profile should be shown for `active_project_id`.
+    ///
+    /// Global profiles are always visible; project-scoped profiles are visible only when
+    /// `active_project_id` matches the profile's `project_id`.
+    #[must_use]
+    pub fn is_visible_for_project(&self, active_project_id: Option<&str>) -> bool {
+        match self {
+            Self::Global => true,
+            Self::Project { project_id } => active_project_id == Some(project_id.as_str()),
+        }
+    }
+
+    /// Returns the owning project identifier when this scope is [`Self::Project`].
+    #[must_use]
+    pub fn project_id(&self) -> Option<&str> {
+        match self {
+            Self::Global => None,
+            Self::Project { project_id } => Some(project_id.as_str()),
+        }
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if let Self::Project { project_id } = self {
+            validate_project_id("connections.scope.project_id", project_id)?;
+        }
+        Ok(())
+    }
+}
+
 /// Persistent metadata for a single database connection profile (never contains passwords).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -309,6 +353,9 @@ pub struct ConnectionProfile {
     pub name: String,
     /// Database engine dialect.
     pub dialect: DatabaseDialect,
+    /// Visibility scope (global or bound to a specific `ProjectId`).
+    #[serde(default)]
+    pub scope: ConnectionScope,
     /// Optional environment classification tag.
     #[serde(default)]
     pub environment: EnvironmentTag,
@@ -353,6 +400,7 @@ impl ConnectionProfile {
     /// file path, TLS, SSH, or pool settings are invalid.
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_profile_id(&self.id)?;
+        self.scope.validate()?;
         if self.name.trim().is_empty() || self.name.contains('\0') {
             return Err(ConfigError::Validation {
                 field: "connections.name",
@@ -409,6 +457,21 @@ impl ConnectionProfile {
         self.ssh.validate()?;
         self.pool.validate()?;
         Ok(())
+    }
+
+    /// Returns `true` when this profile is visible for `active_project_id`.
+    #[must_use]
+    pub fn is_visible_for_project(&self, active_project_id: Option<&str>) -> bool {
+        self.scope.is_visible_for_project(active_project_id)
+    }
+
+    /// Returns `true` when write operations must be blocked by the database engine.
+    ///
+    /// Both explicit `read_only = true` profiles and `EnvironmentTag::Prod` profiles
+    /// enforce read-only execution at the engine layer (`KOVA-107`).
+    #[must_use]
+    pub const fn effective_read_only(&self) -> bool {
+        self.read_only || matches!(self.environment, EnvironmentTag::Prod)
     }
 
     /// Returns the explicit port or the dialect's default port.
@@ -471,6 +534,7 @@ impl ConnectionProfile {
 #[serde(default, deny_unknown_fields)]
 struct RawDatabasesFile {
     connections: Vec<ConnectionProfile>,
+    project_selection: BTreeMap<String, String>,
 }
 
 /// Lossless `toml_edit::DocumentMut` wrapper for `~/.config/kova/databases.toml`.
@@ -478,6 +542,7 @@ struct RawDatabasesFile {
 pub struct DatabasesDocument {
     doc: DocumentMut,
     profiles: Vec<ConnectionProfile>,
+    project_selection: BTreeMap<String, String>,
 }
 
 impl DatabasesDocument {
@@ -494,8 +559,12 @@ impl DatabasesDocument {
             .map_err(|err| ConfigError::ParseToml {
                 message: err.to_string(),
             })?;
-        let profiles = deserialize_and_validate_profiles(&doc)?;
-        Ok(Self { doc, profiles })
+        let (profiles, project_selection) = deserialize_and_validate_document(&doc)?;
+        Ok(Self {
+            doc,
+            profiles,
+            project_selection,
+        })
     }
 
     /// Creates an empty [`DatabasesDocument`] seeded with the default header comments.
@@ -531,6 +600,83 @@ impl DatabasesDocument {
         &self.profiles
     }
 
+    /// Returns all profiles visible for `project_id`: global profiles plus profiles
+    /// explicitly scoped to `project_id`.
+    #[must_use]
+    pub fn profiles_for_project(&self, project_id: Option<&str>) -> Vec<&ConnectionProfile> {
+        self.profiles
+            .iter()
+            .filter(|profile| profile.is_visible_for_project(project_id))
+            .collect()
+    }
+
+    /// Returns the remembered data source ID for `project_id` if it exists and is
+    /// visible for `project_id`. Unknown or foreign-project IDs yield `None`.
+    #[must_use]
+    pub fn selected_profile_for_project(&self, project_id: &str) -> Option<&str> {
+        let selected_id = self.project_selection.get(project_id)?;
+        let profile = self.profile(selected_id)?;
+        profile
+            .is_visible_for_project(Some(project_id))
+            .then_some(selected_id.as_str())
+    }
+
+    /// Persists or clears the remembered data source selection for `project_id` in
+    /// `[project_selection]` without mutating any [`ConnectionProfile`] or secrets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Validation`] if `project_id` is invalid or `profile_id`
+    /// does not refer to a profile visible for `project_id`.
+    pub fn set_selected_profile_for_project(
+        &mut self,
+        project_id: &str,
+        profile_id: Option<&str>,
+    ) -> Result<(), ConfigError> {
+        validate_project_id("project_selection", project_id)?;
+        if let Some(pid) = profile_id {
+            let Some(profile) = self.profile(pid) else {
+                return Err(ConfigError::Validation {
+                    field: "project_selection",
+                    reason: format!("unknown connection profile id `{pid}`"),
+                });
+            };
+            if !profile.is_visible_for_project(Some(project_id)) {
+                return Err(ConfigError::Validation {
+                    field: "project_selection",
+                    reason: format!(
+                        "connection profile `{pid}` is not visible for project `{project_id}`"
+                    ),
+                });
+            }
+        }
+
+        let prev_doc = self.doc.clone();
+        let prev_profiles = self.profiles.clone();
+        let prev_selection = self.project_selection.clone();
+
+        if let Err(err) = apply_project_selection_to_doc(&mut self.doc, project_id, profile_id) {
+            self.doc = prev_doc;
+            self.profiles = prev_profiles;
+            self.project_selection = prev_selection;
+            return Err(err);
+        }
+
+        match deserialize_and_validate_document(&self.doc) {
+            Ok((next_profiles, next_selection)) => {
+                self.profiles = next_profiles;
+                self.project_selection = next_selection;
+                Ok(())
+            }
+            Err(err) => {
+                self.doc = prev_doc;
+                self.profiles = prev_profiles;
+                self.project_selection = prev_selection;
+                Err(err)
+            }
+        }
+    }
+
     /// Looks up a connection profile by `id`.
     #[must_use]
     pub fn profile(&self, id: &str) -> Option<&ConnectionProfile> {
@@ -549,21 +695,25 @@ impl DatabasesDocument {
         profile.validate()?;
         let prev_doc = self.doc.clone();
         let prev_profiles = self.profiles.clone();
+        let prev_selection = self.project_selection.clone();
 
         if let Err(err) = apply_upsert_to_doc(&mut self.doc, profile) {
             self.doc = prev_doc;
             self.profiles = prev_profiles;
+            self.project_selection = prev_selection;
             return Err(err);
         }
 
-        match deserialize_and_validate_profiles(&self.doc) {
-            Ok(next_profiles) => {
+        match deserialize_and_validate_document(&self.doc) {
+            Ok((next_profiles, next_selection)) => {
                 self.profiles = next_profiles;
+                self.project_selection = next_selection;
                 Ok(())
             }
             Err(err) => {
                 self.doc = prev_doc;
                 self.profiles = prev_profiles;
+                self.project_selection = prev_selection;
                 Err(err)
             }
         }
@@ -588,19 +738,22 @@ impl DatabasesDocument {
 
         let prev_doc = self.doc.clone();
         let prev_profiles = self.profiles.clone();
+        let prev_selection = self.project_selection.clone();
 
         if let Some(Item::ArrayOfTables(aot_mut)) = self.doc.get_mut("connections") {
             aot_mut.remove(idx);
         }
 
-        match deserialize_and_validate_profiles(&self.doc) {
-            Ok(next_profiles) => {
+        match deserialize_and_validate_document(&self.doc) {
+            Ok((next_profiles, next_selection)) => {
                 self.profiles = next_profiles;
+                self.project_selection = next_selection;
                 Ok(true)
             }
             Err(err) => {
                 self.doc = prev_doc;
                 self.profiles = prev_profiles;
+                self.project_selection = prev_selection;
                 Err(err)
             }
         }
@@ -641,6 +794,24 @@ fn validate_profile_id(id: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn validate_project_id(field: &'static str, id: &str) -> Result<(), ConfigError> {
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.contains(['/', '\\', '\0'])
+        || id.contains("..")
+        || id.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ConfigError::Validation {
+            field,
+            reason: format!(
+                "invalid project id `{id}` (must be non-empty without path separators, `..`, whitespace, or NUL)"
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn validate_optional_path(field: &'static str, path: Option<&Path>) -> Result<(), ConfigError> {
     if let Some(p) = path {
         validate_non_empty_path(field, p)?;
@@ -662,9 +833,9 @@ fn validate_non_empty_path(field: &'static str, path: &Path) -> Result<(), Confi
     Ok(())
 }
 
-fn deserialize_and_validate_profiles(
+fn deserialize_and_validate_document(
     doc: &DocumentMut,
-) -> Result<Vec<ConnectionProfile>, ConfigError> {
+) -> Result<(Vec<ConnectionProfile>, BTreeMap<String, String>), ConfigError> {
     reject_forbidden_secret_keys_in_table(doc.as_table())?;
 
     let raw: RawDatabasesFile =
@@ -683,7 +854,38 @@ fn deserialize_and_validate_profiles(
         }
     }
 
-    Ok(raw.connections)
+    for (project_id, selected_id) in &raw.project_selection {
+        validate_project_id("project_selection", project_id)?;
+        validate_profile_id(selected_id)?;
+    }
+
+    Ok((raw.connections, raw.project_selection))
+}
+
+fn apply_project_selection_to_doc(
+    doc: &mut DocumentMut,
+    project_id: &str,
+    profile_id: Option<&str>,
+) -> Result<(), ConfigError> {
+    match doc.get_mut("project_selection") {
+        Some(Item::Table(tbl)) => {
+            set_str(tbl, project_id, profile_id);
+            Ok(())
+        }
+        Some(_) => Err(ConfigError::InvalidPath {
+            path: "project_selection".to_owned(),
+            reason: "`project_selection` must be a TOML table (`[project_selection]`)".to_owned(),
+        }),
+        None => {
+            if let Some(pid) = profile_id {
+                let mut tbl = Table::new();
+                tbl.set_implicit(false);
+                set_str(&mut tbl, project_id, Some(pid));
+                doc.insert("project_selection", Item::Table(tbl));
+            }
+            Ok(())
+        }
+    }
 }
 
 fn reject_forbidden_secret_keys_in_table(table: &dyn TableLike) -> Result<(), ConfigError> {
@@ -798,9 +1000,27 @@ fn write_connection_profile(table: &mut Table, profile: &ConnectionProfile) {
         );
     }
 
+    write_scope_subtable(table, &profile.scope);
     write_ssl_subtable(table, &profile.ssl);
     write_ssh_subtable(table, &profile.ssh);
     write_pool_subtable(table, &profile.pool);
+}
+
+fn write_scope_subtable(parent: &mut Table, scope: &ConnectionScope) {
+    match scope {
+        ConnectionScope::Global => {
+            if parent.contains_key("scope") {
+                let sub = ensure_subtable(parent, "scope");
+                set_str(sub, "kind", Some("global"));
+                drop(sub.remove("project_id"));
+            }
+        }
+        ConnectionScope::Project { project_id } => {
+            let sub = ensure_subtable(parent, "scope");
+            set_str(sub, "kind", Some("project"));
+            set_str(sub, "project_id", Some(project_id));
+        }
+    }
 }
 
 fn write_ssl_subtable(parent: &mut Table, ssl: &SslConfig) {
@@ -975,8 +1195,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        ConnectionProfile, DatabaseDialect, DatabasesDocument, EnvironmentTag, PasswordStorage,
-        PoolConfig, SshAuthMethod, SshTunnelConfig, SslConfig, SslMode,
+        ConnectionProfile, ConnectionScope, DatabaseDialect, DatabasesDocument, EnvironmentTag,
+        PasswordStorage, PoolConfig, SshAuthMethod, SshTunnelConfig, SslConfig, SslMode,
     };
     use crate::model::ConfigError;
 
@@ -985,6 +1205,7 @@ mod tests {
             id: id.to_owned(),
             name: "Local Postgres".to_owned(),
             dialect: DatabaseDialect::Postgres,
+            scope: ConnectionScope::Global,
             environment: EnvironmentTag::Dev,
             read_only: false,
             host: Some("db.internal".to_owned()),
@@ -1160,6 +1381,7 @@ ssl = { mode = "require", token = "leak" }
             id: "local-sqlite".to_owned(),
             name: "In Memory".to_owned(),
             dialect: DatabaseDialect::Sqlite,
+            scope: ConnectionScope::Global,
             environment: EnvironmentTag::None,
             read_only: false,
             host: None,
@@ -1210,5 +1432,143 @@ ssl = { mode = "require", token = "leak" }
         let reloaded = DatabasesDocument::load_or_default(&file).expect("reload");
         assert_eq!(reloaded.profiles().len(), 1);
         assert_eq!(reloaded.profiles()[0].id, "pg-2");
+    }
+
+    #[test]
+    fn legacy_toml_defaults_to_global_scope_and_filters_by_project() {
+        let legacy = r#"
+[[connections]]
+id = "global-pg"
+name = "Global PG"
+dialect = "postgres"
+host = "localhost"
+port = 5432
+database = "global"
+username = "dev"
+"#;
+        let mut doc = DatabasesDocument::from_toml_str(legacy).expect("parse legacy toml");
+        assert_eq!(doc.profiles().len(), 1);
+        assert_eq!(doc.profiles()[0].scope, ConnectionScope::Global);
+
+        let mut proj_a = sample_pg_profile("proj-a-db");
+        proj_a.scope = ConnectionScope::Project {
+            project_id: "proj-alpha".to_owned(),
+        };
+        let mut proj_b = sample_pg_profile("proj-b-db");
+        proj_b.scope = ConnectionScope::Project {
+            project_id: "proj-beta".to_owned(),
+        };
+        doc.upsert_profile(&proj_a).expect("upsert proj-a");
+        doc.upsert_profile(&proj_b).expect("upsert proj-b");
+
+        let alpha_ids: Vec<&str> = doc
+            .profiles_for_project(Some("proj-alpha"))
+            .into_iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(alpha_ids, vec!["global-pg", "proj-a-db"]);
+
+        let beta_ids: Vec<&str> = doc
+            .profiles_for_project(Some("proj-beta"))
+            .into_iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(beta_ids, vec!["global-pg", "proj-b-db"]);
+
+        let none_ids: Vec<&str> = doc
+            .profiles_for_project(None)
+            .into_iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(none_ids, vec!["global-pg"]);
+    }
+
+    #[test]
+    fn project_selection_persists_without_mutating_profiles_and_handles_unknown_safely() {
+        let dir = TempDir::new().expect("tempdir");
+        let file = dir.path().join("databases.toml");
+
+        let mut doc = DatabasesDocument::default_template().expect("template");
+        let global = sample_pg_profile("global-db");
+        let mut scoped = sample_pg_profile("alpha-db");
+        scoped.scope = ConnectionScope::Project {
+            project_id: "proj-alpha".to_owned(),
+        };
+        doc.upsert_profile(&global).expect("upsert global");
+        doc.upsert_profile(&scoped).expect("upsert scoped");
+        let profiles_before = doc.profiles().to_vec();
+
+        doc.set_selected_profile_for_project("proj-alpha", Some("alpha-db"))
+            .expect("select alpha-db for proj-alpha");
+        doc.set_selected_profile_for_project("proj-beta", Some("global-db"))
+            .expect("select global-db for proj-beta");
+
+        // Selecting a foreign-project profile must be rejected.
+        assert!(matches!(
+            doc.set_selected_profile_for_project("proj-beta", Some("alpha-db")),
+            Err(ConfigError::Validation {
+                field: "project_selection",
+                ..
+            })
+        ));
+        // Selection never modifies ConnectionProfile entries.
+        assert_eq!(doc.profiles(), profiles_before.as_slice());
+
+        doc.save_to_file(&file).expect("save");
+        let reloaded = DatabasesDocument::load_or_default(&file).expect("reload");
+        assert_eq!(
+            reloaded.selected_profile_for_project("proj-alpha"),
+            Some("alpha-db")
+        );
+        assert_eq!(
+            reloaded.selected_profile_for_project("proj-beta"),
+            Some("global-db")
+        );
+        assert_eq!(reloaded.selected_profile_for_project("proj-gamma"), None);
+
+        // Unknown profile ID in [project_selection] resolves safely to None.
+        let with_stale = format!(
+            "{}\n[project_selection]\nproj-orphan = \"deleted-profile\"\n",
+            reloaded
+                .to_toml_string()
+                .split("[project_selection]")
+                .next()
+                .unwrap_or("")
+        );
+        let parsed = DatabasesDocument::from_toml_str(&with_stale).expect("parse stale selection");
+        assert_eq!(parsed.selected_profile_for_project("proj-orphan"), None);
+    }
+
+    #[test]
+    fn scope_rejects_invalid_project_ids_and_prod_is_effectively_read_only() {
+        for bad in ["", ".", "..", "a/b", "a\\b", "has space", "bad\0id"] {
+            let mut profile = sample_pg_profile("bad-scope");
+            profile.scope = ConnectionScope::Project {
+                project_id: bad.to_owned(),
+            };
+            assert!(
+                matches!(
+                    profile.validate(),
+                    Err(ConfigError::Validation {
+                        field: "connections.scope.project_id",
+                        ..
+                    })
+                ),
+                "expected rejection for project_id `{bad:?}`"
+            );
+        }
+
+        let mut prod = sample_pg_profile("prod-pg");
+        prod.environment = EnvironmentTag::Prod;
+        prod.read_only = false;
+        assert!(prod.effective_read_only());
+
+        let mut dev_rw = sample_pg_profile("dev-pg");
+        dev_rw.environment = EnvironmentTag::Dev;
+        dev_rw.read_only = false;
+        assert!(!dev_rw.effective_read_only());
+
+        dev_rw.read_only = true;
+        assert!(dev_rw.effective_read_only());
     }
 }

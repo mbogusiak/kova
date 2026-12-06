@@ -816,6 +816,7 @@ mod tests {
                 id: src_id.clone(),
                 name: "Local PG".to_owned(),
                 engine: DbEngine::PostgreSql,
+                scope: crate::database::ConnectionScope::Global,
                 host: Some("127.0.0.1".to_owned()),
                 port: Some(5432),
                 database: Some("app".to_owned()),
