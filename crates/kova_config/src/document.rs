@@ -16,7 +16,7 @@ const DEFAULT_SETTINGS_TEMPLATE: &str = r#"# Kova IDE configuration (Omarchy dot
 
 [editor]
 font_family = "JetBrains Mono"
-font_size = 13.0
+font_size = 12.5
 line_height = 1.45
 tab_size = 4
 insert_spaces = true

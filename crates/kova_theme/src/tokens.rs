@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{color::RgbaColor, plugin::PluginVariants, syntax::SyntaxTokens};
 
+/// Required thickness of the stable worktree identity line in logical pixels.
+pub const WORKTREE_ID_LINE_WIDTH_PX: f32 = 2.0;
+
 /// Complete set of 8 semantic token sections defining an Aether theme.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,13 +27,72 @@ pub struct SemanticTokens {
     pub terminal: TerminalPalette,
     /// WASM plugin declarative UI component variants (`[plugins]`).
     pub plugins: PluginVariants,
+    /// State colors with fixed meanings shared by all themes (`[status]`).
+    #[serde(default)]
+    pub status: StatusTokens,
+    /// Stable, non-alarming worktree identity colors (`[worktree]`).
+    #[serde(default)]
+    pub worktree: WorktreeTokens,
+}
+
+/// Fixed semantic state colors (`[status]`); values are stable across themes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusTokens {
+    /// Blocked task or STAGING environment (`#E5A00D`).
+    pub blocked_staging: RgbaColor,
+    /// Errors, breakpoints, destructive actions, or PROD (`#E05252`).
+    pub error_breakpoint_destruction_prod: RgbaColor,
+    /// Ready, running, connected, or add action (`#3FB950`).
+    pub ready_running_connected_add: RgbaColor,
+    /// Working, modified, or active tool (`#3B82F6`).
+    pub working_modified_active_tool: RgbaColor,
+}
+
+impl Default for StatusTokens {
+    fn default() -> Self {
+        Self {
+            blocked_staging: RgbaColor::rgb(0xE5, 0xA0, 0x0D),
+            error_breakpoint_destruction_prod: RgbaColor::rgb(0xE0, 0x52, 0x52),
+            ready_running_connected_add: RgbaColor::rgb(0x3F, 0xB9, 0x50),
+            working_modified_active_tool: RgbaColor::rgb(0x3B, 0x82, 0xF6),
+        }
+    }
+}
+
+/// Stable cool line colors identifying worktrees (`[worktree]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeTokens {
+    /// Main worktree line (`#64748B`).
+    pub main: RgbaColor,
+    /// First worktree line (`#6366F1`).
+    pub wt1: RgbaColor,
+    /// Second worktree line (`#14B8A6`).
+    pub wt2: RgbaColor,
+    /// Third worktree line (`#8B5CF6`).
+    pub wt3: RgbaColor,
+    /// Fourth worktree line (`#0EA5E9`).
+    pub wt4: RgbaColor,
+}
+
+impl Default for WorktreeTokens {
+    fn default() -> Self {
+        Self {
+            main: RgbaColor::rgb(0x64, 0x74, 0x8B),
+            wt1: RgbaColor::rgb(0x63, 0x66, 0xF1),
+            wt2: RgbaColor::rgb(0x14, 0xB8, 0xA6),
+            wt3: RgbaColor::rgb(0x8B, 0x5C, 0xF6),
+            wt4: RgbaColor::rgb(0x0E, 0xA5, 0xE9),
+        }
+    }
 }
 
 /// Islands UI surface hierarchy and interaction backdrop tokens (`[surfaces]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SurfaceTokens {
-    /// Outer window backdrop and gap between floating Islands.
+    /// Outer window and dock surface (`#111215` in the dark preset).
     pub canvas: RgbaColor,
     /// Docked tool window islands (`Project`, `Structure`, `JUnit`, `Terminal`).
     pub island: RgbaColor,
@@ -50,7 +112,7 @@ pub struct SurfaceTokens {
     pub tab_active: RgbaColor,
     /// Bottom status bar surface.
     pub statusbar: RgbaColor,
-    /// Text input field background.
+    /// Recessed input surface (`#16171A` in the dark preset).
     pub input: RgbaColor,
     /// Resting overlay scrollbar thumb color.
     pub scrollbar_thumb: RgbaColor,

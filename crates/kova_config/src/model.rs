@@ -130,7 +130,7 @@ impl Default for EditorSettings {
     fn default() -> Self {
         Self {
             font_family: "JetBrains Mono".to_owned(),
-            font_size: 13.0,
+            font_size: 12.5,
             line_height: 1.45,
             tab_size: 4,
             insert_spaces: true,

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use kova_theme::{
     AetherTheme, BorderTokens, BuiltinTheme, EditorTokens, GutterTokens, RgbaColor, SemanticTokens,
-    SurfaceTokens, UiTextTokens,
+    StatusTokens, SurfaceTokens, UiTextTokens, WorktreeTokens,
 };
 
 /// Reactive theme state holding the active [`AetherTheme`] and a monotonic revision counter.
@@ -156,6 +156,18 @@ impl KovaTheme {
     pub fn gutter(&self) -> &GutterTokens {
         &self.active.tokens.gutter
     }
+
+    /// Returns fixed semantic state colors (`[status]`).
+    #[must_use]
+    pub fn status(&self) -> &StatusTokens {
+        &self.active.tokens.status
+    }
+
+    /// Returns stable, cool worktree identity line colors (`[worktree]`).
+    #[must_use]
+    pub fn worktree(&self) -> &WorktreeTokens {
+        &self.active.tokens.worktree
+    }
 }
 
 /// Installs `theme` as the global [`KovaTheme`] (bumping its revision) and repaints every
@@ -208,16 +220,16 @@ mod tests {
     fn converts_opaque_and_translucent_colors_without_loss() {
         let theme = KovaTheme::islands_dark();
         let canvas = theme.surfaces().canvas;
-        assert_eq!(canvas, RgbaColor::rgb(0x0D, 0x10, 0x17));
+        assert_eq!(canvas, RgbaColor::rgb(0x11, 0x12, 0x15));
 
         let gpui_canvas = rgba_to_gpui(canvas);
-        assert_close(gpui_canvas.r, 13.0 / 255.0);
-        assert_close(gpui_canvas.g, 16.0 / 255.0);
-        assert_close(gpui_canvas.b, 23.0 / 255.0);
+        assert_close(gpui_canvas.r, 17.0 / 255.0);
+        assert_close(gpui_canvas.g, 18.0 / 255.0);
+        assert_close(gpui_canvas.b, 21.0 / 255.0);
         assert_close(gpui_canvas.a, 1.0);
 
         let editor = theme.surfaces().editor;
-        assert_eq!(editor, RgbaColor::rgb(0x1A, 0x20, 0x2B));
+        assert_eq!(editor, RgbaColor::rgb(0x1E, 0x1F, 0x22));
         let hsla_editor = hsla_from_rgba(editor);
         let roundtrip_editor = gpui::Rgba::from(hsla_editor);
         assert_close(roundtrip_editor.r, f32::from(editor.r) / 255.0);
@@ -250,6 +262,8 @@ mod tests {
         assert_eq!(theme.tokens().borders.island, theme.borders().island);
         assert_eq!(theme.tokens().editor.cursor, theme.editor().cursor);
         assert_eq!(theme.tokens().gutter.run_icon, theme.gutter().run_icon);
+        assert_eq!(theme.tokens().status, *theme.status());
+        assert_eq!(theme.tokens().worktree, *theme.worktree());
 
         let mut state = theme.state();
         let light = Arc::new(AetherTheme::builtin(BuiltinTheme::KovaLight));

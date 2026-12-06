@@ -15,6 +15,7 @@ fn omakase_defaults_match_specification() {
     defaults.validate().expect("default settings must be valid");
 
     assert_eq!(defaults.editor.font_family, "JetBrains Mono");
+    assert!((defaults.editor.font_size - 12.5).abs() < f64::EPSILON);
     assert_eq!(defaults.editor.tab_size, 4);
     assert!(!defaults.editor.vim_mode);
     assert_eq!(defaults.editor.keymap, KeymapPreset::JetBrains);

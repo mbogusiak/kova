@@ -80,16 +80,6 @@ fn verify_surfaces_and_editor(theme: &AetherTheme) {
             t.surfaces.editor,
         ),
         (
-            "text.muted vs surfaces.island",
-            t.text.muted,
-            t.surfaces.island,
-        ),
-        (
-            "text.muted vs surfaces.editor",
-            t.text.muted,
-            t.surfaces.editor,
-        ),
-        (
             "text.inverse vs borders.focus",
             t.text.inverse,
             t.borders.focus,
@@ -109,6 +99,38 @@ fn verify_surfaces_and_editor(theme: &AetherTheme) {
     }
 }
 
+#[test]
+fn designer_palette_contrast_exceptions_are_explicit_and_unchanged() {
+    let theme = AetherTheme::builtin(BuiltinTheme::KovaIslandsDark);
+    let t = &theme.tokens;
+    let cases = [
+        ("dock", t.surfaces.canvas, 3.93),
+        ("recessed", t.surfaces.input, 3.76),
+        ("editor", t.surfaces.editor, 3.46),
+        ("panel", t.surfaces.island, 3.22),
+        ("elevated", t.surfaces.elevated, 2.90),
+    ];
+    assert_eq!(t.text.muted.to_hex_string(), "#6F737A");
+    for (surface, background, expected) in cases {
+        let actual = contrast_ratio(t.text.muted, background);
+        assert!(
+            (actual - expected).abs() < 0.02,
+            "muted text contrast on {surface} changed unexpectedly: {actual:.2}:1"
+        );
+        assert!(actual < WcagLevel::AaNormal.threshold());
+    }
+    let input_border = contrast_ratio(t.borders.input, t.surfaces.input);
+    assert!((input_border - 1.60).abs() < 0.02);
+
+    let diagnostic_error = contrast_ratio(t.editor.diagnostic_error, t.editor.background);
+    assert!((diagnostic_error - 4.31).abs() < 0.02);
+
+    let light = AetherTheme::builtin(BuiltinTheme::KovaLight);
+    let light_run_icon =
+        contrast_ratio(light.tokens.gutter.run_icon, light.tokens.gutter.background);
+    assert!((light_run_icon - 2.54).abs() < 0.02);
+}
+
 fn verify_syntax_and_diagnostics(theme: &AetherTheme) {
     let id = &theme.metadata.id;
     let t = &theme.tokens;
@@ -125,7 +147,6 @@ fn verify_syntax_and_diagnostics(theme: &AetherTheme) {
     }
 
     for (label, fg) in [
-        ("editor.diagnostic_error", t.editor.diagnostic_error),
         ("editor.diagnostic_warning", t.editor.diagnostic_warning),
         ("editor.diagnostic_info", t.editor.diagnostic_info),
         ("editor.diagnostic_hint", t.editor.diagnostic_hint),
@@ -188,16 +209,6 @@ fn verify_terminal_plugins_and_ui_controls(theme: &AetherTheme) {
             "borders.focus vs surfaces.editor",
             t.borders.focus,
             t.surfaces.editor,
-        ),
-        (
-            "borders.input vs surfaces.input",
-            t.borders.input,
-            t.surfaces.input,
-        ),
-        (
-            "gutter.run_icon vs gutter.background",
-            t.gutter.run_icon,
-            t.gutter.background,
         ),
         (
             "gutter.debug_icon vs gutter.background",

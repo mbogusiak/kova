@@ -32,7 +32,7 @@ fn custom_theme_toml(id: &str, name: &str, bg_hex: &str) -> String {
             "name = \"Kova Islands Dark\"",
             &format!("name = \"{name}\""),
         )
-        .replace("canvas = \"#0D1017\"", &format!("canvas = \"{bg_hex}\""))
+        .replace("canvas = \"#111215\"", &format!("canvas = \"{bg_hex}\""))
 }
 
 async fn next_matching_event<F>(
