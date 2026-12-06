@@ -1,21 +1,69 @@
-//! Maven / Gradle right dock and its local toolbar state (`KOVA-087`).
+//! Maven / Gradle `BuildTools` view hosted in the center editor area (`KOVA-087` / `KOVA-096`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, ClickEvent, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
-    Stateful, StatefulInteractiveElement as _, Styled as _, div, px,
+    StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use kova_core::{
-    BuildCommandOptions, BuildToolKind, BuildToolProject, build_tool_command,
+    BuildCommandOptions, BuildToolCommand, BuildToolKind, BuildToolProject, build_tool_command,
     parse_build_tool_project,
 };
 
 use super::{Palette, WorkspaceShell};
-use crate::dock::{BuildLogKind, DockToolId};
+use crate::dock::{BuildLogKind, DockLayoutState, DockToolId, FocusedRegion, TabGroupModel, TabId};
 
-/// Build-system-specific glyph shown for the Build Tools stripe button.
+/// Virtual document path used to open or focus the `BuildTools` tab in the center editor host.
+pub const BUILD_TOOLS_TAB_KEY: &str = "kova-build-tools://workspace";
+
+/// Display title of the `BuildTools` tab inside the center editor host.
+pub const BUILD_TOOLS_TAB_TITLE: &str = "Maven / Gradle";
+
+/// Action title registered in *Find Action* and the top-bar *Build* menu.
+pub const BUILD_TOOLS_ACTION_TITLE: &str = "Maven / Gradle BuildTools";
+
+/// Entry point from which a user opens Maven / Gradle `BuildTools` (`KOVA-096`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuildToolsEntryPoint {
+    /// Selected from the project top-bar *Build* dropdown menu.
+    TopBarBuildMenu,
+    /// Selected from *Find Action* (`Cmd+Shift+A` / `Ctrl+Shift+A`).
+    FindAction,
+}
+
+/// One flattened row rendered in the Maven / Gradle `BuildTools` task tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildToolRow {
+    /// Indented display label.
+    pub label: String,
+    /// Runnable goal/task or `profile:<name>` target identifier, if interactive.
+    pub target: Option<String>,
+    /// Whether clicking this row selects a runnable target or toggles a profile.
+    pub runnable: bool,
+}
+
+/// Opens or focuses the single virtual `BuildTools` tab in `tabs` without altering left/right docks.
+///
+/// Both [`BuildToolsEntryPoint::TopBarBuildMenu`] and [`BuildToolsEntryPoint::FindAction`] route
+/// through this helper so the center editor host remains the single destination for `BuildTools`.
+pub fn open_build_tools_in_center_tabs(
+    tabs: &mut TabGroupModel,
+    dock_layout: &mut DockLayoutState,
+    _entry_point: BuildToolsEntryPoint,
+) -> TabId {
+    let tab_id = tabs.open_or_focus(
+        Some(Path::new(BUILD_TOOLS_TAB_KEY)),
+        BUILD_TOOLS_TAB_TITLE,
+        "BuildTools",
+    );
+    dock_layout.focus(FocusedRegion::EditorPane(tabs.pane_id()));
+    tab_id
+}
+
+/// Build-system-specific glyph shown for the Build Tools icon.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BuildToolStripeIcon {
     /// Maven's lowercase `m` mark.
@@ -26,6 +74,7 @@ pub(super) enum BuildToolStripeIcon {
     Generic,
 }
 
+#[cfg(test)]
 pub(super) const fn stripe_icon_for(tool: Option<BuildToolKind>) -> BuildToolStripeIcon {
     match tool {
         Some(BuildToolKind::Maven) => BuildToolStripeIcon::Maven,
@@ -34,29 +83,9 @@ pub(super) const fn stripe_icon_for(tool: Option<BuildToolKind>) -> BuildToolStr
     }
 }
 
-pub(super) fn render_build_tool_stripe_icon(
-    icon: BuildToolStripeIcon,
-    color: gpui::Hsla,
-) -> AnyElement {
-    let glyph = match icon {
-        BuildToolStripeIcon::Maven => "m",
-        BuildToolStripeIcon::Gradle => "🐘",
-        BuildToolStripeIcon::Generic => "⌘",
-    };
-    div()
-        .size(px(16.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(13.0))
-        .font_weight(gpui::FontWeight::BOLD)
-        .text_color(color)
-        .child(glyph)
-        .into_any_element()
-}
-
+/// Headless state of the Maven / Gradle `BuildTools` view (`KOVA-087` / `KOVA-096`).
 #[derive(Debug, Clone, Default)]
-pub(super) struct BuildToolsState {
+pub struct BuildToolsState {
     root: Option<PathBuf>,
     project: Option<BuildToolProject>,
     selected: Option<String>,
@@ -67,20 +96,144 @@ pub(super) struct BuildToolsState {
 }
 
 impl BuildToolsState {
-    pub(super) fn stripe_icon(&self, root: Option<&Path>) -> BuildToolStripeIcon {
-        let tool = self
-            .project
-            .as_ref()
-            .filter(|_| self.root.as_deref() == root)
-            .map(|project| project.tool);
-        stripe_icon_for(tool)
-    }
-
-    pub(super) fn reload(&mut self, root: Option<PathBuf>) {
+    /// Reloads the Maven / Gradle project model for `root`.
+    pub fn reload(&mut self, root: Option<PathBuf>) {
         self.project = root.as_deref().and_then(parse_build_tool_project);
         self.root = root;
         self.selected = None;
         self.enabled_profiles.clear();
+        self.expanded = self.project.is_some();
+    }
+
+    /// Returns the parsed Maven / Gradle project model, if one was detected.
+    #[must_use]
+    pub const fn project(&self) -> Option<&BuildToolProject> {
+        self.project.as_ref()
+    }
+
+    /// Returns the root path this state was last loaded for.
+    #[must_use]
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    /// Returns the currently selected goal/task target, if any.
+    #[must_use]
+    pub fn selected_target(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
+    /// Selects a runnable goal/task target.
+    pub fn select_target(&mut self, target: impl Into<String>) {
+        self.selected = Some(target.into());
+    }
+
+    /// Toggles a Maven profile by name and returns whether it is now enabled.
+    pub fn toggle_profile(&mut self, profile: &str) -> bool {
+        if let Some(index) = self.enabled_profiles.iter().position(|p| p == profile) {
+            self.enabled_profiles.remove(index);
+            false
+        } else {
+            self.enabled_profiles.push(profile.to_owned());
+            true
+        }
+    }
+
+    /// Returns the currently enabled Maven profiles.
+    #[must_use]
+    pub fn enabled_profiles(&self) -> &[String] {
+        &self.enabled_profiles
+    }
+
+    /// Toggles offline build mode (`-o` / `--offline`) and returns the new value.
+    pub const fn toggle_offline(&mut self) -> bool {
+        self.offline = !self.offline;
+        self.offline
+    }
+
+    /// Whether offline mode is currently enabled.
+    #[must_use]
+    pub const fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    /// Toggles skip-tests mode (`-DskipTests` / `-x test`) and returns the new value.
+    pub const fn toggle_skip_tests(&mut self) -> bool {
+        self.skip_tests = !self.skip_tests;
+        self.skip_tests
+    }
+
+    /// Whether skip-tests mode is currently enabled.
+    #[must_use]
+    pub const fn is_skip_tests(&self) -> bool {
+        self.skip_tests
+    }
+
+    /// Expands or collapses the `BuildTools` tree.
+    pub const fn set_expanded(&mut self, expanded: bool) {
+        self.expanded = expanded;
+    }
+
+    /// Whether the `BuildTools` tree is currently expanded.
+    #[must_use]
+    pub const fn is_expanded(&self) -> bool {
+        self.expanded
+    }
+
+    /// Returns the flattened tree rows for the currently loaded project.
+    #[must_use]
+    pub fn flattened_rows(&self) -> Vec<BuildToolRow> {
+        let Some(project) = self.project.as_ref() else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        if self.expanded {
+            flatten_build_tree(
+                &project.sections,
+                0,
+                "",
+                None,
+                &self.enabled_profiles,
+                &mut rows,
+            );
+        } else {
+            for section in &project.sections {
+                rows.push(BuildToolRow {
+                    label: section.name.clone(),
+                    target: None,
+                    runnable: false,
+                });
+                if section.name == "Modules" {
+                    rows.extend(section.children.iter().map(|module| BuildToolRow {
+                        label: format!("  {}", module.name),
+                        target: None,
+                        runnable: false,
+                    }));
+                }
+            }
+        }
+        rows
+    }
+
+    /// Builds the CLI command for the currently selected goal/task (or download-sources action).
+    #[must_use]
+    pub fn build_selected_command(&self, download_sources: bool) -> Option<BuildToolCommand> {
+        let root = self.root.as_deref()?;
+        let project = self.project.as_ref()?;
+        if download_sources && project.tool == BuildToolKind::Gradle {
+            return None;
+        }
+        let target = if download_sources {
+            ""
+        } else {
+            self.selected.as_deref()?
+        };
+        Some(build_tool_command(
+            root,
+            project.tool,
+            target,
+            &self.options(download_sources),
+        ))
     }
 
     fn options(&self, download_sources: bool) -> BuildCommandOptions {
@@ -94,32 +247,29 @@ impl BuildToolsState {
 }
 
 impl WorkspaceShell {
+    /// Renders the Maven / Gradle `BuildTools` view inside a center editor host tab (`KOVA-096`).
     #[allow(
         clippy::too_many_lines,
-        reason = "The compact tool window keeps its tree rendering and row interaction together."
+        reason = "The BuildTools center view keeps its header, tree rows, and click interactions together."
     )]
-    pub(crate) fn render_build_tools_dock(
-        &self,
-        island: Stateful<Div>,
-        p: Palette,
-        cx: &Context<'_, Self>,
-    ) -> Stateful<Div> {
+    pub(crate) fn render_build_tools_view(&self, p: Palette, cx: &Context<'_, Self>) -> AnyElement {
         let state = &self.build_tools;
         let root = self.project.root_owned();
         let project = state.project.as_ref().filter(|_| state.root == root);
-        let title = project.map_or("Maven / Gradle", |m| match m.tool {
-            BuildToolKind::Maven => "Maven",
-            BuildToolKind::Gradle => "Gradle",
+        let title = project.map_or(BUILD_TOOLS_TAB_TITLE, |m| match m.tool {
+            BuildToolKind::Maven => "Maven BuildTools",
+            BuildToolKind::Gradle => "Gradle BuildTools",
         });
         let header = div()
-            .h(px(32.0))
+            .h(px(34.0))
             .flex_none()
-            .px(px(10.0))
+            .px(px(12.0))
             .flex()
             .items_center()
             .justify_between()
             .border_b_1()
             .border_color(p.border_subtle)
+            .bg(p.island)
             .child(
                 div()
                     .text_size(px(12.0))
@@ -128,91 +278,70 @@ impl WorkspaceShell {
                     .child(title),
             )
             .child(self.build_tools_toolbar(p, cx));
-        let body =
-            if let Some(project) = project {
-                let mut rows = Vec::new();
-                if state.expanded {
-                    flatten_build_tree(
-                        &project.sections,
-                        0,
-                        "",
-                        None,
-                        &self.build_tools.enabled_profiles,
-                        &mut rows,
-                    );
-                } else {
-                    for section in &project.sections {
-                        rows.push((section.name.clone(), None, false));
-                        if section.name == "Modules" {
-                            rows.extend(
-                                section
-                                    .children
-                                    .iter()
-                                    .map(|module| (format!("  {}", module.name), None, false)),
-                            );
-                        }
-                    }
-                }
-                div()
-                    .id("build-tools-tree")
-                    .flex_1()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .children(rows.into_iter().enumerate().map(
-                        |(index, (label, target, runnable))| {
-                            let selected = target.as_deref() == state.selected.as_deref();
-                            let mut row = div()
-                                .id(("build-tools-row", index))
-                                .h(px(24.0))
-                                .px(px(8.0))
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.0))
-                                .text_color(if selected {
-                                    p.text_primary
+        let body = if project.is_some() {
+            let rows = state.flattened_rows();
+            div()
+                .id("build-tools-tree")
+                .flex_1()
+                .w_full()
+                .overflow_y_scroll()
+                .py(px(4.0))
+                .children(rows.into_iter().enumerate().map(|(index, entry)| {
+                    let selected = entry.target.as_deref() == state.selected.as_deref()
+                        && entry.target.is_some();
+                    let mut row = div()
+                        .id(("build-tools-row", index))
+                        .h(px(24.0))
+                        .px(px(12.0))
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.0))
+                        .text_color(if selected {
+                            p.text_primary
+                        } else {
+                            p.text_secondary
+                        })
+                        .bg(if selected { p.active } else { p.island })
+                        .child(entry.label);
+                    if entry.runnable {
+                        let target = entry.target;
+                        row = row.cursor_pointer().hover(move |s| s.bg(p.hover)).on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if let Some(profile) =
+                                    target.as_deref().and_then(|t| t.strip_prefix("profile:"))
+                                {
+                                    this.build_tools.toggle_profile(profile);
                                 } else {
-                                    p.text_secondary
-                                })
-                                .bg(if selected { p.active } else { p.island })
-                                .child(label);
-                            if runnable {
-                                row = row.cursor_pointer().on_click(cx.listener(
-                                    move |this, _: &ClickEvent, _, cx| {
-                                        if let Some(profile) = target
-                                            .as_deref()
-                                            .and_then(|t| t.strip_prefix("profile:"))
-                                        {
-                                            let profile = profile.to_owned();
-                                            if let Some(index) = this
-                                                .build_tools
-                                                .enabled_profiles
-                                                .iter()
-                                                .position(|p| p == &profile)
-                                            {
-                                                this.build_tools.enabled_profiles.remove(index);
-                                            } else {
-                                                this.build_tools.enabled_profiles.push(profile);
-                                            }
-                                        } else {
-                                            this.build_tools.selected.clone_from(&target);
-                                        }
-                                        cx.notify();
-                                    },
-                                ));
-                            }
-                            row
-                        },
-                    ))
-            } else {
-                div()
-                    .id("build-tools-empty")
-                    .flex_1()
-                    .p(px(12.0))
-                    .text_size(px(11.0))
-                    .text_color(p.text_muted)
-                    .child("Open a project containing pom.xml or build.gradle(.kts)")
-            };
-        island.child(header).child(body)
+                                    this.build_tools.selected.clone_from(&target);
+                                }
+                                cx.notify();
+                            }),
+                        );
+                    }
+                    row
+                }))
+        } else {
+            div()
+                .id("build-tools-empty")
+                .flex_1()
+                .p(px(16.0))
+                .text_size(px(11.0))
+                .text_color(p.text_muted)
+                .child("Open a project containing pom.xml or build.gradle(.kts)")
+        };
+
+        div()
+            .id("center-host-build-tools")
+            .flex_1()
+            .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .bg(p.island)
+            .child(header)
+            .child(body)
+            .into_any_element()
     }
 
     fn build_tools_toolbar(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
@@ -261,7 +390,7 @@ impl WorkspaceShell {
                     "○"
                 })
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.build_tools.offline = !this.build_tools.offline;
+                    this.build_tools.toggle_offline();
                     cx.notify();
                 })),
             )
@@ -272,7 +401,7 @@ impl WorkspaceShell {
                     "T"
                 })
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.build_tools.skip_tests = !this.build_tools.skip_tests;
+                    this.build_tools.toggle_skip_tests();
                     cx.notify();
                 })),
             )
@@ -354,7 +483,7 @@ fn flatten_build_tree(
     parent: &str,
     active_module: Option<&str>,
     enabled_profiles: &[String],
-    rows: &mut Vec<(String, Option<String>, bool)>,
+    rows: &mut Vec<BuildToolRow>,
 ) {
     for node in nodes {
         let is_profile = parent == "Profiles";
@@ -392,7 +521,11 @@ fn flatten_build_tree(
         } else {
             None
         };
-        rows.push((label, target, node.runnable || is_profile));
+        rows.push(BuildToolRow {
+            label,
+            target,
+            runnable: node.runnable || is_profile,
+        });
         flatten_build_tree(
             &node.children,
             depth + 1,
@@ -449,10 +582,10 @@ mod tests {
 
         flatten_build_tree(&project_tree, 0, "", None, &[], &mut rows);
 
-        assert!(rows.iter().any(|(label, target, runnable)| {
-            label.contains("compiler:compile")
-                && target.as_deref() == Some("module:modules/app::compiler:compile")
-                && *runnable
+        assert!(rows.iter().any(|row| {
+            row.label.contains("compiler:compile")
+                && row.target.as_deref() == Some("module:modules/app::compiler:compile")
+                && row.runnable
         }));
     }
 }

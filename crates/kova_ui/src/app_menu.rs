@@ -53,6 +53,8 @@ gpui::actions!(
         ToggleFocusMode,
         /// Compiles the active project (`Cmd+F9` / `Ctrl+F9`).
         BuildProject,
+        /// Opens Maven / Gradle `BuildTools` in the center editor host (`KOVA-096`).
+        OpenBuildTools,
         /// Runs the selected or most recent configuration.
         RunLast,
         /// Runs the entry point or test at the caret context.
@@ -123,7 +125,10 @@ pub fn app_menus(recent: &[RecentProject]) -> Vec<Menu> {
         },
         Menu {
             name: "Build".into(),
-            items: vec![MenuItem::action("Build Project", BuildProject)],
+            items: vec![
+                MenuItem::action("Build Project", BuildProject),
+                MenuItem::action("Maven / Gradle BuildTools", OpenBuildTools),
+            ],
         },
         Menu {
             name: "Run".into(),
@@ -341,7 +346,10 @@ mod tests {
                 "Focus Mode"
             ]
         );
-        assert_eq!(labels(&menus[4].items), ["Build Project"]);
+        assert_eq!(
+            labels(&menus[4].items),
+            ["Build Project", "Maven / Gradle BuildTools"]
+        );
         assert_eq!(
             labels(&menus[5].items),
             ["Run", "Run Context", "Run All Tests", "-", "Stop"]

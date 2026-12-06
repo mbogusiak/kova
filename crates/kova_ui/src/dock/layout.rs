@@ -1,13 +1,14 @@
 //! Dock layout state, tool window identifiers, and focus tracking.
 
+use crate::dock::project_rail::LeftPanelMode;
 use crate::dock::split::PaneId;
 
 /// Minimum width of the left dock in logical pixels.
 pub const LEFT_DOCK_MIN_WIDTH_PX: f32 = 160.0;
 /// Maximum width of the left dock in logical pixels.
 pub const LEFT_DOCK_MAX_WIDTH_PX: f32 = 520.0;
-/// Default width of the left dock in logical pixels (matches `UiSettings::sidebar_width`).
-pub const LEFT_DOCK_DEFAULT_WIDTH_PX: f32 = 260.0;
+/// Default width of the left dock in logical pixels (`256 px`, `KOVA-096`).
+pub const LEFT_DOCK_DEFAULT_WIDTH_PX: f32 = 256.0;
 
 /// Minimum width of the right dock (`Structure` / `Database`) in logical pixels.
 pub const RIGHT_DOCK_MIN_WIDTH_PX: f32 = 220.0;
@@ -32,13 +33,13 @@ pub enum DockToolId {
     Commit,
     /// Run output tool window (`Alt+4`).
     Run,
-    /// Diagnostics / problems tool window (`Alt+6`).
+    /// Diagnostics / problems tool window.
     Problems,
     /// Document symbol structure outline (`Alt+7`).
     Structure,
-    /// Database & Schema Explorer tool window (`Cmd+2` / `Alt+2`, `KOVA-067`).
+    /// Database & Schema Explorer tool window (`⌘6` / `Alt+6`, `KOVA-067` / `KOVA-096`).
     Database,
-    /// Maven / Gradle goals and tasks (`KOVA-087`).
+    /// Maven / Gradle goals and tasks (`KOVA-087` / `KOVA-096`, hosted in center editor pane).
     BuildTools,
     /// Integrated terminal tool window (`Alt+F12`).
     Terminal,
@@ -109,9 +110,9 @@ impl DockToolId {
             Self::Project => "Alt+1",
             Self::Commit => "Alt+0",
             Self::Run => "Alt+4",
-            Self::Problems => "Alt+6",
+            Self::Problems => "Alt+Shift+6",
             Self::Structure => "Alt+7",
-            Self::Database => "Alt+2",
+            Self::Database => "Alt+6",
             Self::BuildTools => "Alt+M",
             Self::Terminal => "Alt+F12",
             Self::Tests => "Alt+8",
@@ -130,11 +131,11 @@ impl DockToolId {
                 Self::Commit => "⌘9",
                 Self::Run => "⌘4",
                 Self::Debug => "⌘5",
-                Self::Problems => "⌘6",
+                Self::Problems => "⌥6",
                 Self::Tests => "⌥8",
                 Self::Terminal => "⌥F12",
                 Self::Structure => "⌘7",
-                Self::Database => "⌘2",
+                Self::Database => "⌘6",
                 Self::BuildTools => "⌘M",
                 Self::DatabaseResults => "⌘3",
             }
@@ -146,11 +147,11 @@ impl DockToolId {
                 Self::Commit => "Alt+9",
                 Self::Run => "Alt+4",
                 Self::Debug => "Alt+5",
-                Self::Problems => "Alt+6",
+                Self::Problems => "Alt+Shift+6",
                 Self::Tests => "Alt+8",
                 Self::Terminal => "Alt+F12",
                 Self::Structure => "Alt+7",
-                Self::Database => "Alt+2",
+                Self::Database => "Alt+6",
                 Self::BuildTools => "Alt+M",
                 Self::DatabaseResults => "Alt+3",
             }
@@ -168,8 +169,8 @@ impl DockToolId {
     #[must_use]
     pub const fn side(self) -> DockSide {
         match self {
-            Self::Project | Self::Commit => DockSide::Left,
-            Self::Structure | Self::Database | Self::BuildTools => DockSide::Right,
+            Self::Project | Self::Commit | Self::Database => DockSide::Left,
+            Self::Structure | Self::BuildTools => DockSide::Right,
             Self::Run
             | Self::Problems
             | Self::Terminal
@@ -217,30 +218,28 @@ impl DockToolId {
     }
 }
 
-/// Top tool-window group rendered on the left stripe rail.
-pub const LEFT_STRIPE_TOP_TOOLS: [DockToolId; 4] = [
+/// Left-panel mutually exclusive modes exposed on the Project Rail bottom island (`KOVA-096`).
+pub const LEFT_STRIPE_TOP_TOOLS: [DockToolId; 3] = [
     DockToolId::Project,
     DockToolId::Commit,
-    DockToolId::Run,
-    DockToolId::Debug,
+    DockToolId::Database,
 ];
 
-/// Bottom tool-window group rendered on the left stripe rail.
-pub const LEFT_STRIPE_BOTTOM_TOOLS: [DockToolId; 3] = [
+/// Bottom drawer tool windows (independent from the left panel).
+pub const LEFT_STRIPE_BOTTOM_TOOLS: [DockToolId; 6] = [
+    DockToolId::Run,
+    DockToolId::Debug,
     DockToolId::Problems,
     DockToolId::Tests,
     DockToolId::Terminal,
+    DockToolId::DatabaseResults,
 ];
 
-/// Top tool-window group rendered on the right stripe rail.
-pub const RIGHT_STRIPE_TOP_TOOLS: [DockToolId; 3] = [
-    DockToolId::Structure,
-    DockToolId::Database,
-    DockToolId::BuildTools,
-];
+/// Right tool stripe is removed in `KOVA-096` (no fifth DB column or extra right tool-window).
+pub const RIGHT_STRIPE_TOP_TOOLS: [DockToolId; 0] = [];
 
-/// Bottom tool-window group rendered on the right stripe rail.
-pub const RIGHT_STRIPE_BOTTOM_TOOLS: [DockToolId; 1] = [DockToolId::DatabaseResults];
+/// Bottom group of the removed right tool stripe (`KOVA-096`).
+pub const RIGHT_STRIPE_BOTTOM_TOOLS: [DockToolId; 0] = [];
 
 /// Dock slot a tool window is anchored to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -326,7 +325,12 @@ impl DockLayoutState {
     /// Toggles `tool` in the dock slot it belongs to ([`DockToolId::side`]).
     ///
     /// Opening a tool focuses its dock; closing the focused dock returns focus to `editor_pane`.
+    /// [`DockToolId::BuildTools`] is hosted in the center editor area (`KOVA-096`) and never
+    /// opens a left or right dock column.
     pub fn toggle_tool(&mut self, tool: DockToolId, editor_pane: PaneId) {
+        if tool == DockToolId::BuildTools {
+            return;
+        }
         let was_open = self.is_tool_active(tool);
         match tool.side() {
             DockSide::Left => self.toggle_left(tool),
@@ -336,6 +340,20 @@ impl DockLayoutState {
         if was_open && self.focused == Self::region_for_side(tool.side()) {
             self.focused = FocusedRegion::EditorPane(editor_pane);
         }
+    }
+
+    /// Toggles one of the mutually exclusive left-panel modes (`Files` / `Git` / `Database`).
+    ///
+    /// Clicking an inactive mode switches to it; clicking the active mode collapses the left
+    /// panel and returns focus to `editor_pane`.
+    pub fn toggle_left_mode(&mut self, mode: LeftPanelMode, editor_pane: PaneId) {
+        self.toggle_tool(mode.tool(), editor_pane);
+    }
+
+    /// Returns the currently open [`LeftPanelMode`], if the left panel is open.
+    #[must_use]
+    pub fn active_left_mode(&self) -> Option<LeftPanelMode> {
+        self.left_open.and_then(LeftPanelMode::from_tool)
     }
 
     /// Returns the focus region that hosts tools anchored to `side`.
@@ -502,11 +520,11 @@ mod tests {
                 (DockToolId::Commit, "⌘9", "Commit (⌘9)"),
                 (DockToolId::Run, "⌘4", "Run (⌘4)"),
                 (DockToolId::Debug, "⌘5", "Debug (⌘5)"),
-                (DockToolId::Problems, "⌘6", "Problems (⌘6)"),
+                (DockToolId::Problems, "⌥6", "Problems (⌥6)"),
                 (DockToolId::Tests, "⌥8", "Tests (⌥8)"),
                 (DockToolId::Terminal, "⌥F12", "Terminal (⌥F12)"),
                 (DockToolId::Structure, "⌘7", "Structure (⌘7)"),
-                (DockToolId::Database, "⌘2", "Database (⌘2)"),
+                (DockToolId::Database, "⌘6", "Database (⌘6)"),
                 (DockToolId::BuildTools, "⌘M", "Maven / Gradle (⌘M)"),
                 (DockToolId::DatabaseResults, "⌘3", "Database Results (⌘3)"),
             ]
@@ -516,11 +534,15 @@ mod tests {
                 (DockToolId::Commit, "Alt+9", "Commit (Alt+9)"),
                 (DockToolId::Run, "Alt+4", "Run (Alt+4)"),
                 (DockToolId::Debug, "Alt+5", "Debug (Alt+5)"),
-                (DockToolId::Problems, "Alt+6", "Problems (Alt+6)"),
+                (
+                    DockToolId::Problems,
+                    "Alt+Shift+6",
+                    "Problems (Alt+Shift+6)",
+                ),
                 (DockToolId::Tests, "Alt+8", "Tests (Alt+8)"),
                 (DockToolId::Terminal, "Alt+F12", "Terminal (Alt+F12)"),
                 (DockToolId::Structure, "Alt+7", "Structure (Alt+7)"),
-                (DockToolId::Database, "Alt+2", "Database (Alt+2)"),
+                (DockToolId::Database, "Alt+6", "Database (Alt+6)"),
                 (DockToolId::BuildTools, "Alt+M", "Maven / Gradle (Alt+M)"),
                 (
                     DockToolId::DatabaseResults,
@@ -538,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn stripe_tool_lists_include_debug_and_cover_every_tool_once() {
+    fn stripe_tool_lists_expose_left_modes_without_right_column_duplicates() {
         let mut seen = Vec::new();
         for group in [
             LEFT_STRIPE_TOP_TOOLS.as_slice(),
@@ -555,23 +577,19 @@ mod tests {
             }
         }
 
-        assert_eq!(seen.len(), DockToolId::ALL.len());
-        for tool in DockToolId::ALL {
-            assert!(
-                seen.contains(&tool),
-                "missing tool {tool:?} in stripe lists"
-            );
-        }
-        assert!(LEFT_STRIPE_TOP_TOOLS.contains(&DockToolId::Debug));
         assert_eq!(
-            RIGHT_STRIPE_TOP_TOOLS,
+            LEFT_STRIPE_TOP_TOOLS,
             [
-                DockToolId::Structure,
-                DockToolId::Database,
-                DockToolId::BuildTools
+                DockToolId::Project,
+                DockToolId::Commit,
+                DockToolId::Database
             ]
         );
-        assert_eq!(RIGHT_STRIPE_BOTTOM_TOOLS, [DockToolId::DatabaseResults]);
+        assert!(LEFT_STRIPE_BOTTOM_TOOLS.contains(&DockToolId::Run));
+        assert!(LEFT_STRIPE_BOTTOM_TOOLS.contains(&DockToolId::Debug));
+        assert_eq!(RIGHT_STRIPE_TOP_TOOLS.as_slice(), []);
+        assert_eq!(RIGHT_STRIPE_BOTTOM_TOOLS.as_slice(), []);
+        assert_eq!(DockToolId::Database.side(), DockSide::Left);
     }
 
     #[test]

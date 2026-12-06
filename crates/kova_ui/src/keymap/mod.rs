@@ -301,6 +301,8 @@ pub enum ShellAction {
     FindInFiles,
     /// Compile main and test targets of the active project (`Cmd+F9` / `Ctrl+F9`).
     BuildProject,
+    /// Open Maven / Gradle `BuildTools` in the center editor host (`KOVA-096`).
+    OpenBuildTools,
     /// Run entry point at caret context (`Ctrl+Shift+R` / `Ctrl+Shift+F10`).
     RunContext,
     /// Re-run last executed configuration or entry point (`Ctrl+R` / `Shift+F10`).
@@ -622,6 +624,16 @@ impl KeyDispatchLayer {
     ) -> DispatchOutcome {
         self.update_cached_context(ctx.leaf);
         let had_pending = self.has_pending();
+        if !had_pending {
+            let db_shortcut = match self.resolver.platform() {
+                Platform::MacOs => KeyStroke::new(Modifiers::META, KeyCode::Char('6')),
+                Platform::Linux => KeyStroke::new(Modifiers::ALT, KeyCode::Char('6')),
+            };
+            if stroke == db_shortcut {
+                self.epoch = self.epoch.wrapping_add(1);
+                return DispatchOutcome::Action(ShellAction::ToggleTool(DockToolId::Database));
+            }
+        }
         let state_idx = Self::state_index(ctx);
         let result = self.session.on_key_down(
             &self.resolver,

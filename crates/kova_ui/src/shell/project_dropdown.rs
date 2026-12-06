@@ -271,6 +271,7 @@ impl WorkspaceShell {
     /// rebuilt in place (keeping the highlight when still in range).
     pub fn set_recent_projects(&mut self, recent: Vec<RecentProject>, cx: &mut Context<'_, Self>) {
         self.recent_projects = recent;
+        self.sync_project_rail();
         if let Some(state) = self.project_dropdown.as_mut() {
             let highlighted = state.model.highlighted();
             state.model = build_model(&self.recent_projects, self.project.root());

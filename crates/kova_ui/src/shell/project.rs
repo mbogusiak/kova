@@ -24,8 +24,9 @@ use super::open_project_modal::{
 };
 use super::{PaneState, WorkspaceShell};
 use crate::app_menu::{
-    BuildProject, CheckForUpdates, CloseTab, OpenSettings, RunAllTests, RunContext, RunLast,
-    SearchEverywhere, StopRun, ToggleFocusMode, ToggleGit, ToggleProjectTree, ToggleTerminal,
+    BuildProject, CheckForUpdates, CloseTab, OpenBuildTools, OpenSettings, RunAllTests, RunContext,
+    RunLast, SearchEverywhere, StopRun, ToggleFocusMode, ToggleGit, ToggleProjectTree,
+    ToggleTerminal,
 };
 use crate::database::DatabaseResultsModel;
 use crate::dock::{
@@ -1371,6 +1372,15 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) {
         self.run_menu_action(ShellAction::BuildProject, window, cx);
+    }
+
+    pub(super) fn open_build_tools_menu_action(
+        &mut self,
+        _: &OpenBuildTools,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.run_menu_action(ShellAction::OpenBuildTools, window, cx);
     }
 
     pub(super) fn run_last_menu_action(

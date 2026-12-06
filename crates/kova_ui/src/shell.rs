@@ -71,6 +71,10 @@ mod worktree_tabs;
 use context_menu::ContextMenuState;
 use worktree_tabs::WorktreeLiveSnapshot;
 
+pub use build_tools::{
+    BUILD_TOOLS_ACTION_TITLE, BUILD_TOOLS_TAB_KEY, BUILD_TOOLS_TAB_TITLE, BuildToolRow,
+    BuildToolsEntryPoint, BuildToolsState, open_build_tools_in_center_tabs,
+};
 pub use open_project_modal::{
     MAX_DIRTY_PREVIEW_ITEMS, OpenProjectButton, OpenProjectDirtyEntry, OpenProjectKeyOutcome,
     OpenProjectModal, OpenProjectModalMode, ProjectHostCommand, ProjectHostSink,
@@ -109,21 +113,20 @@ use crate::database::{
 };
 use crate::debugger::{DebugCommand, DebugCommandSink, DebugStateHandoffSink, DebuggerModel};
 use crate::dock::bottom_panel::BOTTOM_TAB_BAR_HEIGHT_PX;
-use crate::dock::focus::{
-    LEFT_STRIPE_WIDTH_PX, RIGHT_STRIPE_WIDTH_PX, STATUSBAR_HEIGHT_PX, TITLEBAR_HEIGHT_PX,
-};
+use crate::dock::focus::{STATUSBAR_HEIGHT_PX, TITLEBAR_HEIGHT_PX};
 use crate::dock::project_tree::{PROJECT_INDENT_PX, file_icon_kind_for, lang_hint_for};
 use crate::dock::structure::{STRUCTURE_ROW_HEIGHT_PX, kind_icon};
 use crate::dock::{
     BadgeVariant, BottomPanelModel, BottomTab, BuildLogKind, BuildRunStatus, Direction,
     DockLayoutState, DockToolId, FileIconKind, FocusModeVariant, FocusTilingController,
-    FocusToggle, FocusedRegion, LEFT_STRIPE_BOTTOM_TOOLS, LEFT_STRIPE_TOP_TOOLS, LayoutDensity,
-    PaneId, ProblemEntry, ProblemRow, ProblemSeverity, ProjectIconPalette, ProjectNode,
-    ProjectNodeKind, ProjectTreeModel, RIGHT_STRIPE_BOTTOM_TOOLS, RIGHT_STRIPE_TOP_TOOLS,
-    SplitAxis, SplitTree, StatusBarState, StructureModel, TabBarRunWidgetModel, TabGroupModel,
-    TabId, TabItem, ToolStripeTooltip, TreeActivation, VimModeBadge, format_breadcrumb_label,
-    render_build_hammer_icon, render_file_icon, render_kova_brand_icon, render_run_play_icon,
-    render_run_tests_icon, render_stop_icon, render_tool_icon, stripe_icon_color,
+    FocusToggle, FocusedRegion, LayoutDensity, LeftPanelMode, PROJECT_RAIL_WIDTH_PX, PaneId,
+    ProblemEntry, ProblemRow, ProblemSeverity, ProjectIconPalette, ProjectNode, ProjectNodeKind,
+    ProjectRailModel, ProjectRailTooltip, ProjectTreeModel, SplitAxis, SplitTree, StatusBarState,
+    StructureModel, TabBarRunWidgetModel, TabGroupModel, TabId, TabItem, ToolStripeTooltip,
+    TreeActivation, VimModeBadge, format_breadcrumb_label, render_add_project_icon,
+    render_build_hammer_icon, render_file_icon, render_kova_brand_icon, render_project_tile,
+    render_run_play_icon, render_run_tests_icon, render_stop_icon, render_tool_icon,
+    stripe_icon_color,
 };
 use crate::document::{
     CompletionSink, DefinitionOutcome, DefinitionRequest, DefinitionSink, DefinitionTargetKind,
@@ -520,6 +523,8 @@ struct PaneState {
     diff_views: HashMap<TabId, (Entity<DiffViewerView>, Subscription)>,
     /// 3-way Merge Resolver tabs (`KOVA-080`).
     merge_views: HashMap<TabId, (Entity<MergeResolverView>, Subscription)>,
+    /// Maven / Gradle `BuildTools` tabs hosted in this center pane (`KOVA-096`).
+    build_tools_tabs: HashSet<TabId>,
 }
 
 impl PaneState {
@@ -532,6 +537,7 @@ impl PaneState {
             markdown_previews: HashMap::new(),
             diff_views: HashMap::new(),
             merge_views: HashMap::new(),
+            build_tools_tabs: HashSet::new(),
         }
     }
 
@@ -572,6 +578,7 @@ impl PaneState {
         self.markdown_previews.remove(&tab);
         self.diff_views.remove(&tab);
         self.merge_views.remove(&tab);
+        self.build_tools_tabs.remove(&tab);
     }
 }
 
@@ -851,8 +858,10 @@ pub struct WorkspaceShell {
     refactor_origin: Option<(PaneId, TabId)>,
     /// Whether the cursor is currently hovering the left `Project` island (`KOVA-055`).
     project_dock_hovered: bool,
-    /// Tool-window stripe rail button currently under the pointer (`KOVA-059`).
-    hovered_stripe_tool: Option<DockToolId>,
+    /// Headless state of the 48 px Project Rail (`KOVA-096`).
+    project_rail: ProjectRailModel,
+    /// Whether the project top-bar *Build* dropdown menu is open (`KOVA-096`).
+    build_menu_open: bool,
     /// Inline `+` (*New File / New Folder*) modal state and bounds (`KOVA-055`).
     new_item_modal: NewProjectItemModal,
     /// Whether the `Project` header `Options (⋮)` popover is open (`KOVA-055`).
@@ -869,7 +878,7 @@ pub struct WorkspaceShell {
     /// Headless `Database` & Schema Explorer tree model (`KOVA-067`).
     pub(crate) db_explorer: DatabaseExplorerModel,
     /// Maven / Gradle project tree and toolbar options (`KOVA-087`).
-    build_tools: build_tools::BuildToolsState,
+    build_tools: BuildToolsState,
     /// Scroll handle for the virtualized `Database` tree (`KOVA-067`).
     pub(crate) db_scroll: UniformListScrollHandle,
     /// Active `+ Add Data Source` / `Data Source Properties` modal dialog (`KOVA-067`).
@@ -1091,7 +1100,8 @@ impl WorkspaceShell {
             refactor_popup: RefactorPopupState::new(),
             refactor_origin: None,
             project_dock_hovered: false,
-            hovered_stripe_tool: None,
+            project_rail: ProjectRailModel::default(),
+            build_menu_open: false,
             new_item_modal: NewProjectItemModal::default(),
             project_options_open: false,
             project_options_bounds: Rc::new(Cell::new(None)),
@@ -1101,7 +1111,7 @@ impl WorkspaceShell {
             always_select_opened_file: false,
             show_indent_guides: false,
             db_explorer: DatabaseExplorerModel::new(),
-            build_tools: build_tools::BuildToolsState::default(),
+            build_tools: BuildToolsState::default(),
             db_scroll: UniformListScrollHandle::new(),
             add_source_modal: None,
             db_sink: None,
@@ -1173,7 +1183,42 @@ impl WorkspaceShell {
         let root = root.into();
         self.project.set_root(root.clone());
         self.build_tools.reload(Some(root));
+        self.sync_project_rail();
         self
+    }
+
+    /// Synchronizes the 48 px Project Rail model with the active and recent projects.
+    pub(super) fn sync_project_rail(&mut self) {
+        let active_root = self.project.root_owned();
+        let active_branch = self.status_bar.git_branch.clone();
+        let is_running = self.is_any_run_active();
+        self.project_rail.sync_projects(
+            active_root.as_deref(),
+            Some(active_branch.as_str()),
+            &self.recent_projects,
+            is_running,
+        );
+    }
+
+    /// Opens or focuses the Maven / Gradle `BuildTools` view in the center editor host (`KOVA-096`).
+    ///
+    /// Never opens a right dock column or switches the mutually exclusive left-panel mode.
+    pub fn open_build_tools_in_center_host(
+        &mut self,
+        entry_point: BuildToolsEntryPoint,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.build_menu_open = false;
+        self.build_tools.reload(self.project.root_owned());
+        let pane_id = self.active_pane;
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            let tab_id =
+                open_build_tools_in_center_tabs(&mut pane.tabs, &mut self.dock_layout, entry_point);
+            pane.build_tools_tabs.insert(tab_id);
+        }
+        window.focus(&self.focus_handle);
+        cx.notify();
     }
 
     /// The project shown in this window.
@@ -3183,6 +3228,10 @@ impl WorkspaceShell {
     }
 
     fn toggle_tool(&mut self, tool: DockToolId, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if tool == DockToolId::BuildTools {
+            self.open_build_tools_in_center_host(BuildToolsEntryPoint::FindAction, window, cx);
+            return;
+        }
         // An explicit tool window request leaves Focus Mode deterministically (FR-1.2).
         self.focus_tiling.exit_for_explicit_tool();
         self.dock_layout.toggle_tool(tool, self.active_pane);
@@ -3274,14 +3323,14 @@ impl WorkspaceShell {
                 kova_core::FocusContext::Terminal
             }
             (None, _) => match self.dock_layout.focused {
-                FocusedRegion::ProjectDock => kova_core::FocusContext::ProjectTree,
-                FocusedRegion::StructureDock => {
-                    if self.dock_layout.right_open == Some(DockToolId::Database) {
+                FocusedRegion::ProjectDock => {
+                    if self.dock_layout.left_open == Some(DockToolId::Database) {
                         kova_core::FocusContext::ToolWindow
                     } else {
-                        kova_core::FocusContext::StructureView
+                        kova_core::FocusContext::ProjectTree
                     }
                 }
+                FocusedRegion::StructureDock => kova_core::FocusContext::StructureView,
                 FocusedRegion::BottomPanel => kova_core::FocusContext::ToolWindow,
                 FocusedRegion::EditorPane(_) => kova_core::FocusContext::Workspace,
             },
@@ -3665,6 +3714,10 @@ impl WorkspaceShell {
     }
 
     /// Runs one keymap-resolved shell command.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "central shell action dispatcher covering all keymap and menu commands"
+    )]
     fn run_shell_action(
         &mut self,
         action: ShellAction,
@@ -3728,6 +3781,9 @@ impl WorkspaceShell {
             ShellAction::NextProblem => self.jump_adjacent_problem(true, window, cx),
             ShellAction::PrevProblem => self.jump_adjacent_problem(false, window, cx),
             ShellAction::BuildProject => self.build_project_action(cx),
+            ShellAction::OpenBuildTools => {
+                self.open_build_tools_in_center_host(BuildToolsEntryPoint::FindAction, window, cx);
+            }
             ShellAction::RunContext => self.run_context_action(cx),
             ShellAction::RunLast => self.run_last_action(cx),
             ShellAction::RunAllTests => self.run_all_tests_action(cx),
@@ -5453,6 +5509,15 @@ impl WorkspaceShell {
                 target: SearchTarget::Action(action),
             });
         }
+        entries.push(SearchEntry {
+            kind: SearchEntryKind::Action,
+            title: BUILD_TOOLS_ACTION_TITLE.to_owned(),
+            subtitle: "build.build_tools".to_owned(),
+            match_text: format!("{BUILD_TOOLS_ACTION_TITLE} maven gradle build tools"),
+            icon: SearchEntryKind::Action.default_icon(),
+            shortcut_hint: None,
+            target: SearchTarget::Action(ShellAction::OpenBuildTools),
+        });
     }
 
     pub(crate) fn render_search_rows(
@@ -6114,11 +6179,10 @@ impl WorkspaceShell {
         {
             let tool = match key {
                 "1" => Some(DockToolId::Project),
-                "2" => Some(DockToolId::Database),
-                "0" => Some(DockToolId::Commit),
+                "2" | "6" => Some(DockToolId::Database),
+                "0" | "9" => Some(DockToolId::Commit),
                 "3" => Some(DockToolId::DatabaseResults),
                 "4" => Some(DockToolId::Run),
-                "6" => Some(DockToolId::Problems),
                 "7" => Some(DockToolId::Structure),
                 "f12" => Some(DockToolId::Terminal),
                 "8" => Some(DockToolId::Tests),
@@ -6145,8 +6209,8 @@ impl WorkspaceShell {
         }
 
         if self.focus_handle.is_focused(window)
-            && ((self.dock_layout.focused == FocusedRegion::StructureDock
-                && self.dock_layout.right_open == Some(DockToolId::Database)
+            && ((self.dock_layout.focused == FocusedRegion::ProjectDock
+                && self.dock_layout.left_open == Some(DockToolId::Database)
                 && self.handle_database_key(keystroke, window, cx))
                 || (self.dock_layout.focused == FocusedRegion::BottomPanel
                     && self.dock_layout.bottom_open == Some(DockToolId::DatabaseResults)
@@ -6418,7 +6482,7 @@ impl WorkspaceShell {
             .gap(px(6.0))
             .child(
                 div()
-                    .id("titlebar-build-project")
+                    .id("titlebar-build-menu")
                     .h(px(22.0))
                     .px(px(7.0))
                     .flex()
@@ -6426,22 +6490,33 @@ impl WorkspaceShell {
                     .gap(px(4.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(if building {
+                    .border_color(if building || self.build_menu_open {
                         p.border_focus
                     } else {
                         p.border_island
                     })
-                    .bg(if building { p.active } else { p.island })
+                    .bg(if building || self.build_menu_open {
+                        p.active
+                    } else {
+                        p.island
+                    })
                     .cursor_pointer()
                     .hover(|style| style.bg(p.hover).border_color(p.text_muted))
                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                        this.build_project_action(cx);
+                        this.build_menu_open = !this.build_menu_open;
+                        cx.notify();
                     }))
                     .child(render_build_hammer_icon(if building {
                         p.border_focus
                     } else {
                         p.text_secondary
-                    })),
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.text_secondary)
+                            .child("Build ▾"),
+                    ),
             )
             .child(
                 div()
@@ -6680,18 +6755,179 @@ impl WorkspaceShell {
             .child(self.render_titlebar_run_controls(p, cx))
     }
 
-    fn render_stripe(
-        &self,
-        width_px: f32,
-        top: &[DockToolId],
-        bottom: &[DockToolId],
-        indicator_on_right: bool,
-        p: Palette,
-        cx: &Context<'_, Self>,
-    ) -> Div {
-        let render_item = |tool: DockToolId| {
-            let is_active = self.dock_layout.is_tool_active(tool);
-            let is_hovered = self.hovered_stripe_tool == Some(tool);
+    /// Renders the top-bar *Build* dropdown popover exposing *Build Project* and
+    /// *Maven / Gradle `BuildTools`* (`KOVA-096`).
+    fn render_build_menu_overlay(&self, p: Palette, cx: &Context<'_, Self>) -> Option<Div> {
+        if !self.build_menu_open {
+            return None;
+        }
+        let elevated = hsla_from_rgba(cx.global::<KovaTheme>().surfaces().elevated);
+        let strong_border = hsla_from_rgba(cx.global::<KovaTheme>().borders().strong);
+        let item_row = |id: &'static str, label: &'static str, hint: &'static str| {
+            div()
+                .id(id)
+                .h(px(26.0))
+                .px(px(10.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .text_color(p.text_primary)
+                .hover(move |s| s.bg(p.hover))
+                .child(label)
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(p.text_muted)
+                        .child(hint),
+                )
+        };
+        Some(
+            div()
+                .absolute()
+                .top(px(TITLEBAR_HEIGHT_PX + 2.0))
+                .right(px(160.0))
+                .w(px(230.0))
+                .p(px(4.0))
+                .rounded(px(8.0))
+                .bg(elevated)
+                .border_1()
+                .border_color(strong_border)
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    item_row(
+                        "build-menu-build-project",
+                        "Build Project",
+                        if cfg!(target_os = "macos") {
+                            "⌘F9"
+                        } else {
+                            "Ctrl+F9"
+                        },
+                    )
+                    .on_click(cx.listener(
+                        |this, _: &ClickEvent, _window, cx| {
+                            this.build_menu_open = false;
+                            this.build_project_action(cx);
+                        },
+                    )),
+                )
+                .child(
+                    item_row(
+                        "build-menu-open-build-tools",
+                        BUILD_TOOLS_ACTION_TITLE,
+                        "Center Tab",
+                    )
+                    .on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| {
+                            this.open_build_tools_in_center_host(
+                                BuildToolsEntryPoint::TopBarBuildMenu,
+                                window,
+                                cx,
+                            );
+                        },
+                    )),
+                ),
+        )
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "renders the 48 px Project Rail: upper 28 px SVG project tiles + Add Project, lower Files/Git/DB mode island"
+    )]
+    fn render_project_rail(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
+        let theme = cx.global::<KovaTheme>();
+
+        let project_tiles = self
+            .project_rail
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| {
+                let is_hovered = self.project_rail.hovered_project == Some(idx);
+                let tooltip_entry = entry.clone();
+                let target_path = entry.root.clone();
+                let is_active = entry.is_active;
+                let mut btn = div()
+                    .id(("project-rail-tile", idx))
+                    .relative()
+                    .w(px(36.0))
+                    .h(px(34.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                        let next = if *hovered {
+                            Some(idx)
+                        } else if this.project_rail.hovered_project == Some(idx) {
+                            None
+                        } else {
+                            this.project_rail.hovered_project
+                        };
+                        if this.project_rail.hovered_project != next {
+                            this.project_rail.hovered_project = next;
+                            cx.notify();
+                        }
+                    }))
+                    .tooltip(move |_window, cx| {
+                        let tip = ProjectRailTooltip::new(&tooltip_entry, cx.global::<KovaTheme>());
+                        cx.new(|_| tip).into()
+                    })
+                    .on_click(cx.listener(move |_this, _: &ClickEvent, window, cx| {
+                        if !is_active {
+                            let path = target_path.clone();
+                            window.defer(cx, move |window, cx| {
+                                window.dispatch_action(
+                                    Box::new(crate::app_menu::OpenRecentProject { path }),
+                                    cx,
+                                );
+                            });
+                        }
+                    }));
+                if is_active {
+                    btn = btn.child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(7.0))
+                            .w(px(STRIPE_INDICATOR_WIDTH_PX))
+                            .h(px(20.0))
+                            .rounded(px(1.0))
+                            .bg(p.tab_indicator),
+                    );
+                }
+                btn.child(render_project_tile(entry, is_hovered, theme))
+            });
+
+        let add_project_btn = div()
+            .id("project-rail-add-project")
+            .size(px(28.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(p.border_subtle)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover).border_color(p.text_muted))
+            .on_click(cx.listener(|_this, _: &ClickEvent, window, cx| {
+                window.defer(cx, |window, cx| {
+                    window.dispatch_action(Box::new(crate::app_menu::OpenProject), cx);
+                });
+            }))
+            .child(render_add_project_icon(p.text_secondary));
+
+        let mode_buttons = LeftPanelMode::ALL.into_iter().map(|mode| {
+            let tool = mode.tool();
+            let is_active = self.dock_layout.active_left_mode() == Some(mode);
+            let is_hovered = self.project_rail.hovered_mode == Some(mode);
             let icon_color = stripe_icon_color(
                 is_active,
                 is_hovered,
@@ -6700,26 +6936,28 @@ impl WorkspaceShell {
                 p.text_muted,
             );
             let mut item = div()
-                .id(SharedString::from(format!("stripe-{}", tool.title())))
+                .id(SharedString::from(format!("rail-mode-{}", mode.label())))
                 .relative()
-                .w(px(width_px - 6.0))
-                .h(px(26.0))
+                .w(px(38.0))
+                .py(px(4.0))
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
+                .gap(px(2.0))
                 .rounded(px(6.0))
                 .cursor_pointer()
                 .hover(|s| s.bg(p.hover))
                 .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                     let next = if *hovered {
-                        Some(tool)
-                    } else if this.hovered_stripe_tool == Some(tool) {
+                        Some(mode)
+                    } else if this.project_rail.hovered_mode == Some(mode) {
                         None
                     } else {
-                        this.hovered_stripe_tool
+                        this.project_rail.hovered_mode
                     };
-                    if this.hovered_stripe_tool != next {
-                        this.hovered_stripe_tool = next;
+                    if this.project_rail.hovered_mode != next {
+                        this.project_rail.hovered_mode = next;
                         cx.notify();
                     }
                 }))
@@ -6731,35 +6969,29 @@ impl WorkspaceShell {
                     this.toggle_tool(tool, window, cx);
                 }));
             if is_active {
-                let mut indicator = div()
-                    .absolute()
-                    .top(px(5.0))
-                    .w(px(STRIPE_INDICATOR_WIDTH_PX))
-                    .h(px(16.0))
-                    .rounded(px(1.0))
-                    .bg(p.tab_indicator);
-                indicator = if indicator_on_right {
-                    indicator.right(px(0.0))
-                } else {
-                    indicator.left(px(0.0))
-                };
-                item = item.bg(p.active).child(indicator);
+                item = item.bg(p.active).child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(6.0))
+                        .w(px(STRIPE_INDICATOR_WIDTH_PX))
+                        .h(px(18.0))
+                        .rounded(px(1.0))
+                        .bg(p.tab_indicator),
+                );
             }
-            let icon = if tool == DockToolId::BuildTools {
-                let root = self.project.root_owned();
-                build_tools::render_build_tool_stripe_icon(
-                    self.build_tools.stripe_icon(root.as_deref()),
-                    icon_color,
-                )
-            } else {
-                render_tool_icon(tool, icon_color)
-            };
-            item.child(icon)
-        };
+            item.child(render_tool_icon(tool, icon_color)).child(
+                div()
+                    .text_size(px(9.0))
+                    .text_color(icon_color)
+                    .child(mode.label()),
+            )
+        });
 
         div()
-            .w(px(width_px))
+            .w(px(PROJECT_RAIL_WIDTH_PX))
             .h_full()
+            .flex_none()
             .flex()
             .flex_col()
             .items_center()
@@ -6773,15 +7005,21 @@ impl WorkspaceShell {
                 div()
                     .flex()
                     .flex_col()
+                    .items_center()
                     .gap(px(6.0))
-                    .children(top.iter().map(|tool| render_item(*tool))),
+                    .children(project_tiles)
+                    .child(add_project_btn),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
-                    .children(bottom.iter().map(|tool| render_item(*tool))),
+                    .items_center()
+                    .gap(px(4.0))
+                    .pt(px(6.0))
+                    .border_t_1()
+                    .border_color(p.border_subtle)
+                    .children(mode_buttons),
             )
     }
 
@@ -6865,6 +7103,13 @@ impl WorkspaceShell {
             return Some(self.render_commit_dock(island, p, cx).into_any_element());
         }
 
+        if tool == DockToolId::Database {
+            return Some(
+                self.render_database_dock(island.id("left-dock-database"), p, cx)
+                    .into_any_element(),
+            );
+        }
+
         Some(
             self.render_project_dock(island.id("left-dock-island"), p, cx)
                 .into_any_element(),
@@ -6873,6 +7118,9 @@ impl WorkspaceShell {
 
     fn render_right_dock(&self, p: Palette, cx: &Context<'_, Self>) -> Option<AnyElement> {
         let tool = self.dock_layout.right_open?;
+        if matches!(tool, DockToolId::Database | DockToolId::BuildTools) {
+            return None;
+        }
         let island = self
             .island(FocusedRegion::StructureDock, p)
             .w(px(self.dock_layout.right_width))
@@ -6884,20 +7132,6 @@ impl WorkspaceShell {
                     this.focus_dock(FocusedRegion::StructureDock, window, cx);
                 }),
             );
-
-        if tool == DockToolId::Database {
-            return Some(
-                self.render_database_dock(island.id("right-dock-database"), p, cx)
-                    .into_any_element(),
-            );
-        }
-
-        if tool == DockToolId::BuildTools {
-            return Some(
-                self.render_build_tools_dock(island.id("right-dock-build-tools"), p, cx)
-                    .into_any_element(),
-            );
-        }
 
         Some(
             island
@@ -7722,97 +7956,100 @@ impl WorkspaceShell {
             Some((path.clone(), console))
         });
 
-        let content: AnyElement = if let Some(view) = Self::render_git_view(pane) {
-            view
-        } else {
-            match (
-                pane.active_editor(),
-                pane.active_markdown_mode(),
-                pane.active_markdown_preview(),
-            ) {
-                (Some(editor), Some(MarkdownViewMode::Split), Some(preview)) => div()
-                    .flex_1()
-                    .size_full()
-                    .min_w(px(0.0))
-                    .min_h(px(0.0))
-                    .flex()
-                    .flex_row()
-                    .child(
-                        div()
-                            .w(relative(0.5))
-                            .h_full()
-                            .min_w(px(0.0))
-                            .min_h(px(0.0))
-                            .overflow_hidden()
-                            .child(editor.clone()),
-                    )
-                    .child(div().w(px(1.0)).h_full().flex_none().bg(p.border_subtle))
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .min_w(px(0.0))
-                            .min_h(px(0.0))
-                            .overflow_hidden()
-                            .child(preview.clone()),
-                    )
-                    .into_any_element(),
-                (_, Some(MarkdownViewMode::Preview), Some(preview)) => div()
-                    .flex_1()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .min_h(px(0.0))
-                    .overflow_hidden()
-                    .child(preview.clone())
-                    .into_any_element(),
-                (Some(editor), _, _) => {
-                    if let (Some(tab_id), Some((console_path, console))) =
-                        (active_tab_id, active_console_pair)
-                    {
-                        let header = render_console_header(
-                            pane_id,
-                            tab_id,
-                            console,
-                            &self.db_explorer,
-                            cx.global::<KovaTheme>(),
-                            move |action, shell, _window, cx| {
-                                shell.handle_console_header_action(&console_path, action, cx);
-                            },
-                            cx,
-                        );
-                        div()
-                            .flex_1()
-                            .w_full()
-                            .min_w(px(0.0))
-                            .min_h(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .child(header)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .w_full()
-                                    .min_w(px(0.0))
-                                    .min_h(px(0.0))
-                                    .child(editor.clone()),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex_1()
-                            .w_full()
-                            .min_w(px(0.0))
-                            .min_h(px(0.0))
-                            .child(editor.clone())
+        let content: AnyElement =
+            if active_tab_id.is_some_and(|tab_id| pane.build_tools_tabs.contains(&tab_id)) {
+                self.render_build_tools_view(p, cx)
+            } else if let Some(view) = Self::render_git_view(pane) {
+                view
+            } else {
+                match (
+                    pane.active_editor(),
+                    pane.active_markdown_mode(),
+                    pane.active_markdown_preview(),
+                ) {
+                    (Some(editor), Some(MarkdownViewMode::Split), Some(preview)) => div()
+                        .flex_1()
+                        .size_full()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .flex()
+                        .flex_row()
+                        .child(
+                            div()
+                                .w(relative(0.5))
+                                .h_full()
+                                .min_w(px(0.0))
+                                .min_h(px(0.0))
+                                .overflow_hidden()
+                                .child(editor.clone()),
+                        )
+                        .child(div().w(px(1.0)).h_full().flex_none().bg(p.border_subtle))
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .min_w(px(0.0))
+                                .min_h(px(0.0))
+                                .overflow_hidden()
+                                .child(preview.clone()),
+                        )
+                        .into_any_element(),
+                    (_, Some(MarkdownViewMode::Preview), Some(preview)) => div()
+                        .flex_1()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .overflow_hidden()
+                        .child(preview.clone())
+                        .into_any_element(),
+                    (Some(editor), _, _) => {
+                        if let (Some(tab_id), Some((console_path, console))) =
+                            (active_tab_id, active_console_pair)
+                        {
+                            let header = render_console_header(
+                                pane_id,
+                                tab_id,
+                                console,
+                                &self.db_explorer,
+                                cx.global::<KovaTheme>(),
+                                move |action, shell, _window, cx| {
+                                    shell.handle_console_header_action(&console_path, action, cx);
+                                },
+                                cx,
+                            );
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .min_h(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .child(header)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .min_h(px(0.0))
+                                        .child(editor.clone()),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .min_h(px(0.0))
+                                .child(editor.clone())
+                                .into_any_element()
+                        }
+                    }
+                    (None, _, _) => {
+                        placeholder("No open files — pick one in the Project dock (Alt+1).", p)
                             .into_any_element()
                     }
                 }
-                (None, _, _) => {
-                    placeholder("No open files — pick one in the Project dock (Alt+1).", p)
-                        .into_any_element()
-                }
-            }
-        };
+            };
 
         base.child(tab_bar).child(content)
     }
@@ -8237,10 +8474,12 @@ impl WorkspaceShell {
     }
 
     const fn status_focus_label(&self, region: FocusedRegion) -> &'static str {
-        if matches!(region, FocusedRegion::StructureDock)
-            && matches!(self.dock_layout.right_open, Some(DockToolId::Database))
-        {
-            "Focus: Database"
+        if matches!(region, FocusedRegion::ProjectDock) {
+            match self.dock_layout.left_open {
+                Some(DockToolId::Database) => "Focus: Database",
+                Some(DockToolId::Commit) => "Focus: Git",
+                _ => region.label(),
+            }
         } else {
             region.label()
         }
@@ -8366,14 +8605,7 @@ impl WorkspaceShell {
         let mut row = div().flex_1().w_full().min_h(px(0.0)).flex().flex_row();
         if stripes {
             row = row
-                .child(self.render_stripe(
-                    LEFT_STRIPE_WIDTH_PX,
-                    &LEFT_STRIPE_TOP_TOOLS,
-                    &LEFT_STRIPE_BOTTOM_TOOLS,
-                    false,
-                    p,
-                    cx,
-                ))
+                .child(self.render_project_rail(p, cx))
                 .child(div().w(px(gap)).flex_none());
         }
         if let Some(left) = self.render_left_dock(p, cx) {
@@ -8396,18 +8628,6 @@ impl WorkspaceShell {
                     cx,
                 ))
                 .child(right);
-        }
-        if stripes {
-            row = row
-                .child(div().w(px(gap)).flex_none())
-                .child(self.render_stripe(
-                    RIGHT_STRIPE_WIDTH_PX,
-                    &RIGHT_STRIPE_TOP_TOOLS,
-                    &RIGHT_STRIPE_BOTTOM_TOOLS,
-                    true,
-                    p,
-                    cx,
-                ));
         }
         row
     }
@@ -8484,6 +8704,7 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::toggle_git_action))
             .on_action(cx.listener(Self::toggle_focus_mode_action))
             .on_action(cx.listener(Self::build_project_menu_action))
+            .on_action(cx.listener(Self::open_build_tools_menu_action))
             .on_action(cx.listener(Self::run_last_menu_action))
             .on_action(cx.listener(Self::run_context_menu_action))
             .on_action(cx.listener(Self::run_all_tests_menu_action))
@@ -8507,6 +8728,10 @@ impl Render for WorkspaceShell {
                 this.handle_parameter_info_outside_click(event, cx);
                 this.handle_project_overlay_outside_click(event, window, cx);
                 this.close_tab_bar_run_dropdown();
+                if this.build_menu_open {
+                    this.build_menu_open = false;
+                    cx.notify();
+                }
             }))
             .child(self.render_titlebar(p, cx))
             .child(workspace);
@@ -8551,6 +8776,10 @@ impl WorkspaceShell {
             None => root,
         };
         let root = match self.render_project_dropdown_overlay(p, cx) {
+            Some(overlay) => root.child(overlay),
+            None => root,
+        };
+        let root = match self.render_build_menu_overlay(p, cx) {
             Some(overlay) => root.child(overlay),
             None => root,
         };
