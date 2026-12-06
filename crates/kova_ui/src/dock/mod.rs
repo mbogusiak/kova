@@ -50,6 +50,7 @@ pub use structure::{StructureModel, StructureSymbolItem};
 pub use tabs::{TabGroupModel, TabId, TabItem};
 pub use tool_icons::{ToolStripeTooltip, render_tool_icon, stripe_icon_color};
 pub use worktree_editor::{
-    RunDebugActionAvailability, RunDebugWidgetAction, TabBarRunContext, TabBarRunWidgetModel,
-    WorktreeDocumentEntry, WorktreeEditorManager, WorktreeEditorState, format_breadcrumb_label,
+    PortBadgeViewModel, RunDebugActionAvailability, RunDebugWidgetAction, TabBarRunContext,
+    TabBarRunWidgetModel, WorktreeDocumentEntry, WorktreeEditorManager, WorktreeEditorState,
+    format_breadcrumb_label,
 };

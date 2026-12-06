@@ -18,6 +18,8 @@ pub mod git;
 
 pub mod herdr;
 
+pub mod port_probe;
+
 /// Name of this crate as declared in its `Cargo.toml`.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 

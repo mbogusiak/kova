@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 use kova_config::RunConfiguration;
 use kova_core::{
     ActiveWorkspaceContext, CursorScrollState, EditorDocumentKey, EditorDocumentMode,
-    EditorTabKind, WorktreeContextKey,
+    EditorTabKind, PortLifecycleState, WorktreeContextKey, WorktreePortBadge,
 };
 
 use crate::dock::split::{PaneId, SplitAxis, SplitTree};
+use crate::dock::status_bar::BadgeVariant;
 use crate::dock::tabs::{TabGroupModel, TabId, TabItem};
 
 /// User action dispatched by the pinned Run/Debug widget at the right edge of the editor tab bar.
@@ -773,6 +774,59 @@ impl WorktreeEditorManager {
     }
 }
 
+/// Headless presentation model for a worktree's listening-service port badge (`KOVA-105`).
+///
+/// Always distinguishes configured offset/port from the actual confirmed listening port, and
+/// exposes `open_url` / `can_open` **only** when the listener is confirmed active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortBadgeViewModel {
+    /// Human-readable configured target (`":8180"` or `"+100"`).
+    pub configured_label: String,
+    /// Confirmed active listening port (`Some(":8180")` only while listening).
+    pub active_label: Option<String>,
+    /// Concise badge pill label combining configured and active port state.
+    pub label: String,
+    /// Openable URL (`Some(...)` only when listener is confirmed).
+    pub open_url: Option<String>,
+    /// Whether the UI should render an enabled Open link/action.
+    pub can_open: bool,
+    /// Colour variant for the badge pill.
+    pub variant: BadgeVariant,
+}
+
+impl PortBadgeViewModel {
+    /// Builds a presentation model from a headless [`WorktreePortBadge`].
+    #[must_use]
+    pub fn from_badge(badge: &WorktreePortBadge) -> Self {
+        let configured_label = badge.configured_port.map_or_else(
+            || format!("+{}", badge.configured_offset),
+            |port| format!(":{port}"),
+        );
+        let active_label = badge.active_port.map(|port| format!(":{port}"));
+        let can_open = badge.can_open();
+        let open_url = can_open.then(|| badge.open_url.clone()).flatten();
+        let variant = match &badge.state {
+            PortLifecycleState::Listening { .. } => {
+                if badge.active_matches_configured() == Some(false) {
+                    BadgeVariant::Warning
+                } else {
+                    BadgeVariant::Success
+                }
+            }
+            PortLifecycleState::Reserved => BadgeVariant::Accent,
+            PortLifecycleState::Exited { .. } => BadgeVariant::Muted,
+        };
+        Self {
+            configured_label,
+            active_label,
+            label: badge.label(),
+            open_url,
+            can_open,
+            variant,
+        }
+    }
+}
+
 /// Formats the discrete breadcrumb label (`src › main › java`) for an editor tab bar.
 #[must_use]
 pub fn format_breadcrumb_label(path: &Path) -> String {
@@ -787,5 +841,86 @@ pub fn format_breadcrumb_label(path: &Path) -> String {
         format!("{} › … › {}", parts[0], tail.join(" › "))
     } else {
         parts.join(" › ")
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit tests assert deterministic port badge presentation"
+)]
+mod port_badge_tests {
+    use kova_core::{
+        ListeningEndpoint, PortOffsetConfig, PortReservationRequest, WorktreeId,
+        WorktreePortRegistry,
+    };
+
+    use super::*;
+
+    fn worktree_id() -> WorktreeId {
+        let dir = std::env::temp_dir();
+        let paths = kova_config::KovaPaths::from_roots(
+            dir.join("cfg"),
+            dir.join("data"),
+            dir.join("cache"),
+        )
+        .expect("valid paths");
+        WorktreeId::from_root(&dir, &paths).expect("valid worktree id")
+    }
+
+    #[test]
+    fn port_badge_view_model_gates_open_action_on_confirmed_listener() {
+        let mut registry = WorktreePortRegistry::new();
+        let wt = worktree_id();
+        let reserved = registry
+            .reserve(PortReservationRequest {
+                worktree_id: wt.clone(),
+                run_id: 1,
+                service_label: "API".to_owned(),
+                config: PortOffsetConfig::explicit(Some(8080), 20),
+            })
+            .unwrap();
+
+        let starting_vm = PortBadgeViewModel::from_badge(&reserved.to_badge());
+        assert_eq!(starting_vm.configured_label, ":8100");
+        assert_eq!(starting_vm.active_label, None);
+        assert!(!starting_vm.can_open);
+        assert_eq!(starting_vm.open_url, None);
+        assert_eq!(starting_vm.variant, BadgeVariant::Accent);
+
+        // Listener confirmed on matching configured port -> Success + open_url enabled.
+        let listening = registry
+            .mark_listening(&wt, 1, ListeningEndpoint::http_localhost(8100))
+            .unwrap();
+        let listening_vm = PortBadgeViewModel::from_badge(&listening.to_badge());
+        assert_eq!(listening_vm.configured_label, ":8100");
+        assert_eq!(listening_vm.active_label.as_deref(), Some(":8100"));
+        assert!(listening_vm.can_open);
+        assert_eq!(
+            listening_vm.open_url.as_deref(),
+            Some("http://127.0.0.1:8100")
+        );
+        assert_eq!(listening_vm.variant, BadgeVariant::Success);
+
+        // Listener confirmed on a different port -> Warning + distinguishes cfg and active.
+        let drifted = registry
+            .mark_listening(&wt, 1, ListeningEndpoint::http_localhost(9000))
+            .unwrap();
+        let drifted_vm = PortBadgeViewModel::from_badge(&drifted.to_badge());
+        assert_eq!(drifted_vm.configured_label, ":8100");
+        assert_eq!(drifted_vm.active_label.as_deref(), Some(":9000"));
+        assert!(drifted_vm.can_open);
+        assert_eq!(drifted_vm.variant, BadgeVariant::Warning);
+        assert!(drifted_vm.label.contains("8100"));
+        assert!(drifted_vm.label.contains("9000"));
+
+        // On exit, open action is immediately disabled.
+        let exited = registry.release_on_exit(&wt, 1, Some(0)).unwrap();
+        let exited_vm = PortBadgeViewModel::from_badge(&exited);
+        assert!(!exited_vm.can_open);
+        assert_eq!(exited_vm.open_url, None);
+        assert_eq!(exited_vm.active_label, None);
+        assert_eq!(exited_vm.variant, BadgeVariant::Muted);
     }
 }

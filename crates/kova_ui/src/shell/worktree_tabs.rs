@@ -53,6 +53,7 @@ pub(super) struct WorktreeLiveSnapshot {
     pub(super) active_build_run_id: Option<u64>,
     pub(super) active_project_run_id: Option<u64>,
     pub(super) project_run_status: Option<ProjectRunStatus>,
+    pub(super) active_port_badge: Option<kova_core::WorktreePortBadge>,
     pub(super) run_panel_shows_project: bool,
     pub(super) last_test_run: Option<LastTestRun>,
 }
@@ -167,6 +168,7 @@ impl WorkspaceShell {
                 active_build_run_id: self.active_build_run_id.take(),
                 active_project_run_id: self.active_project_run_id.take(),
                 project_run_status: self.project_run_status.take(),
+                active_port_badge: self.active_port_badge.take(),
                 run_panel_shows_project: std::mem::take(&mut self.run_panel_shows_project),
                 last_test_run: self.last_test_run.take(),
             };
@@ -191,6 +193,7 @@ impl WorkspaceShell {
             self.active_build_run_id = restored.active_build_run_id;
             self.active_project_run_id = restored.active_project_run_id;
             self.project_run_status = restored.project_run_status;
+            self.active_port_badge = restored.active_port_badge;
             self.run_panel_shows_project = restored.run_panel_shows_project;
             self.last_test_run = restored.last_test_run;
         } else {
@@ -212,6 +215,7 @@ impl WorkspaceShell {
             self.active_build_run_id = None;
             self.active_project_run_id = None;
             self.project_run_status = None;
+            self.active_port_badge = None;
             self.run_panel_shows_project = false;
             self.last_test_run = None;
         }
@@ -534,7 +538,7 @@ impl WorkspaceShell {
             }))
             .child("Debug");
 
-        div()
+        let mut strip = div()
             .flex()
             .flex_none()
             .items_center()
@@ -544,7 +548,47 @@ impl WorkspaceShell {
             .child(run_btn)
             .child(rerun_btn)
             .child(stop_btn)
-            .child(debug_btn)
+            .child(debug_btn);
+
+        if let Some(badge_vm) = self.active_port_badge_view_model() {
+            let (bg_rgb, border_rgb, fg_rgb) = badge_vm.variant.colors_rgb();
+            let mut port_pill = div()
+                .h(px(22.0))
+                .px(px(6.0))
+                .ml(px(2.0))
+                .rounded(px(4.0))
+                .bg(gpui::rgb(bg_rgb))
+                .border_1()
+                .border_color(gpui::rgb(border_rgb))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(10.5))
+                .text_color(gpui::rgb(fg_rgb))
+                .child(badge_vm.label);
+            if badge_vm.can_open {
+                port_pill = port_pill.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "tabbar-port-open-{}",
+                            pane_id.0
+                        )))
+                        .px(px(4.0))
+                        .rounded(px(3.0))
+                        .bg(p.hover)
+                        .text_color(p.text_primary)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                            this.open_listening_service_action(cx);
+                        }))
+                        .child("↗"),
+                );
+            }
+            strip = strip.child(port_pill);
+        }
+
+        strip
     }
 
     /// Renders the floating configuration dropdown menu when the pinned Run/Debug widget dropdown
