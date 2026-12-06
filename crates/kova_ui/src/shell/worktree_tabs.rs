@@ -133,6 +133,10 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) {
         let next_key = WorktreeContextKey::from_active(active);
+        // Sync active project in Database Explorer: switching worktrees of the same project
+        // preserves source selection; switching projects filters and restores remembered source.
+        self.db_explorer
+            .set_active_project(Some(active.project_id.as_str()));
         if self.active_worktree.as_ref() == Some(&next_key) {
             self.sync_tab_bar_run_widget();
             cx.notify();

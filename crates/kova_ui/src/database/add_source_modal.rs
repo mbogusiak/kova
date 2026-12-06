@@ -16,9 +16,9 @@ use crate::controls::{
 };
 use crate::database::explorer::render_header_database_icon;
 use crate::database::{
-    ConnectionTestError, ConnectionTestSuccess, DataSourceConfig, DataSourceId, DataSourceSecrets,
-    DatabaseCommand, DbEngine, EnvironmentTag, PasswordStorage, SecretRef, SshAuthMethod,
-    SshTunnelConfig, SslConfig, SslMode,
+    ConnectionScope, ConnectionTestError, ConnectionTestSuccess, DataSourceConfig, DataSourceId,
+    DataSourceSecrets, DatabaseCommand, DbEngine, EnvironmentTag, PasswordStorage, SecretRef,
+    SshAuthMethod, SshTunnelConfig, SslConfig, SslMode,
 };
 use crate::document::StatusKind;
 use crate::shell::WorkspaceShell;
@@ -188,6 +188,8 @@ pub struct AddDataSourceModal {
     open_dropdown: Option<OpenSelectDropdown>,
 
     name: TextInputState,
+    scope: ConnectionScope,
+    active_project_id: Option<String>,
     environment: EnvironmentTag,
     read_only: bool,
     host: TextInputState,
@@ -238,6 +240,8 @@ impl AddDataSourceModal {
             focused_field: AddSourceField::Host,
             open_dropdown: None,
             name: TextInputState::default(),
+            scope: ConnectionScope::Global,
+            active_project_id: None,
             environment: EnvironmentTag::None,
             read_only: false,
             host: TextInputState::new("localhost"),
@@ -288,6 +292,8 @@ impl AddDataSourceModal {
             },
             open_dropdown: None,
             name: TextInputState::new(&config.name),
+            scope: config.scope.clone(),
+            active_project_id: config.scope.project_id().map(str::to_owned),
             environment: config.environment,
             read_only: config.read_only,
             host: TextInputState::new(config.host.as_deref().unwrap_or("localhost")),
@@ -341,6 +347,22 @@ impl AddDataSourceModal {
             show_validation: false,
             test_state: TestConnectionState::Idle,
         }
+    }
+
+    /// Sets the active project ID offered by the `Scope` selector (`KOVA-107`).
+    pub fn set_active_project_id(&mut self, project_id: Option<String>) {
+        self.active_project_id = project_id;
+    }
+
+    /// Returns the currently selected profile scope (`Global` or `Project`).
+    #[must_use]
+    pub const fn scope(&self) -> &ConnectionScope {
+        &self.scope
+    }
+
+    /// Updates the profile scope without modifying `DataSourceId` or `SecretRef`.
+    pub fn set_scope(&mut self, scope: ConnectionScope) {
+        self.scope = scope;
     }
 
     /// Returns modal mode (`Create` or `Edit`).
@@ -1061,6 +1083,7 @@ impl AddDataSourceModal {
                 id,
                 name: self.name.text().trim().to_owned(),
                 engine: self.engine,
+                scope: self.scope.clone(),
                 host: None,
                 port: None,
                 database: None,
@@ -1079,6 +1102,7 @@ impl AddDataSourceModal {
             id,
             name: self.name.text().trim().to_owned(),
             engine: self.engine,
+            scope: self.scope.clone(),
             host: non_empty_owned(self.host.text()),
             port: parse_port(self.port.text()).or_else(|| self.engine.default_port()),
             database: non_empty_owned(self.database.text()),
@@ -1209,12 +1233,15 @@ impl WorkspaceShell {
         self.keymap.reset();
         self.chord_hint = None;
 
-        let modal = existing
+        let mut modal = existing
             .and_then(|id| self.db_explorer.source_config(id))
             .map_or_else(
                 AddDataSourceModal::new_create,
                 AddDataSourceModal::from_existing,
             );
+        if let Some(active_pid) = self.db_explorer.active_project() {
+            modal.set_active_project_id(Some(active_pid.to_owned()));
+        }
         self.add_source_modal = Some(modal);
         window.focus(&self.focus_handle);
         cx.notify();
@@ -1791,6 +1818,51 @@ impl WorkspaceShell {
                 .child(field_column("Environment", env_wrap, cp))
                 .child(field_column("Read-only", ro_toggle, cp)),
         );
+
+        let is_global = matches!(modal.scope, ConnectionScope::Global);
+        let project_scope_target = modal
+            .active_project_id
+            .clone()
+            .or_else(|| modal.scope.project_id().map(str::to_owned));
+        let mut scope_row = div().flex().items_center().gap(px(6.0)).child(
+            Button::new(
+                "Global",
+                if is_global {
+                    PluginVariant::Primary
+                } else {
+                    PluginVariant::Muted
+                },
+            )
+            .render("db-scope-global", cp)
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                if let Some(m) = this.add_source_modal.as_mut() {
+                    m.set_scope(ConnectionScope::Global);
+                    cx.notify();
+                }
+            })),
+        );
+        if let Some(pid) = project_scope_target {
+            scope_row = scope_row.child(
+                Button::new(
+                    "Project",
+                    if is_global {
+                        PluginVariant::Muted
+                    } else {
+                        PluginVariant::Primary
+                    },
+                )
+                .render("db-scope-project", cp)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    if let Some(m) = this.add_source_modal.as_mut() {
+                        m.set_scope(ConnectionScope::Project {
+                            project_id: pid.clone(),
+                        });
+                        cx.notify();
+                    }
+                })),
+            );
+        }
+        form = form.child(field_column("Scope", scope_row, cp));
 
         if modal.engine().is_file_based() {
             let file_input = render_text_field_widget(

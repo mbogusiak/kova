@@ -120,6 +120,17 @@ pub(super) enum ContextMenuAction {
         /// Object name.
         name: String,
     },
+    /// Resolve DDL for the selected schema/object and route it to the active worktree agent (`KOVA-107`).
+    DbSendDdlToAgent {
+        /// Owning data source.
+        source_id: DataSourceId,
+        /// Object kind.
+        object_kind: DbObjectKind,
+        /// Optional schema name.
+        schema: Option<String>,
+        /// Object name.
+        name: String,
+    },
     /// Open or focus a SQL Query Console for a data source / schema (`KOVA-067`).
     DbOpenQueryConsole {
         /// Owning data source.
@@ -803,6 +814,19 @@ pub(super) fn build_database_context_menu(
                 },
             });
             items.push(ContextMenuItem::Action {
+                id: "db-send-ddl-to-agent",
+                icon: ContextMenuIcon::None,
+                label: "Send DDL to Agent".to_owned(),
+                shortcut: None,
+                enabled: true,
+                action: ContextMenuAction::DbSendDdlToAgent {
+                    source_id: source_id.clone(),
+                    object_kind,
+                    schema: schema_opt.clone(),
+                    name: name.clone(),
+                },
+            });
+            items.push(ContextMenuItem::Action {
                 id: "db-open-console",
                 icon: ContextMenuIcon::None,
                 label: "Open Query Console".to_owned(),
@@ -899,6 +923,19 @@ pub(super) fn build_database_context_menu(
         }
         DbNodeKey::Schema(source_id, schema) => {
             items.push(ContextMenuItem::Action {
+                id: "db-send-ddl-to-agent",
+                icon: ContextMenuIcon::None,
+                label: "Send DDL to Agent".to_owned(),
+                shortcut: None,
+                enabled: true,
+                action: ContextMenuAction::DbSendDdlToAgent {
+                    source_id: source_id.clone(),
+                    object_kind: DbObjectKind::Schema,
+                    schema: Some(schema.clone()),
+                    name: schema.clone(),
+                },
+            });
+            items.push(ContextMenuItem::Action {
                 id: "db-open-console",
                 icon: ContextMenuIcon::None,
                 label: "Open Query Console".to_owned(),
@@ -959,6 +996,19 @@ pub(super) fn build_database_context_menu(
                 shortcut: Some(sc_ddl),
                 enabled: true,
                 action: ContextMenuAction::DbGenerateDdl {
+                    source_id: source_id.clone(),
+                    object_kind,
+                    schema: (!schema.is_empty()).then(|| schema.clone()),
+                    name: name.clone(),
+                },
+            });
+            items.push(ContextMenuItem::Action {
+                id: "db-send-ddl-to-agent",
+                icon: ContextMenuIcon::None,
+                label: "Send DDL to Agent".to_owned(),
+                shortcut: None,
+                enabled: true,
+                action: ContextMenuAction::DbSendDdlToAgent {
                     source_id: source_id.clone(),
                     object_kind,
                     schema: (!schema.is_empty()).then(|| schema.clone()),
@@ -2224,6 +2274,21 @@ impl WorkspaceShell {
                     cx,
                 );
             }
+            ContextMenuAction::DbSendDdlToAgent {
+                source_id,
+                object_kind,
+                schema,
+                name,
+            } => {
+                self.trigger_send_object_ddl_to_agent(
+                    source_id,
+                    object_kind,
+                    schema,
+                    name,
+                    window,
+                    cx,
+                );
+            }
             ContextMenuAction::DbOpenQueryConsole {
                 source_id,
                 default_schema,
@@ -3039,6 +3104,7 @@ mod tests {
             vec![
                 "Jump to Data",
                 "Generate DDL",
+                "Send DDL to Agent",
                 "Open Query Console",
                 "Copy Qualified Name",
                 "Refresh",

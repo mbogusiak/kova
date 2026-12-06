@@ -145,8 +145,10 @@ pub(crate) fn ensure_read_only_sql(read_only: bool, sql: &str) -> Result<(), DbE
         }
         let first_kw = first_sql_keyword(trimmed).to_ascii_uppercase();
         let allowed = match first_kw.as_str() {
-            "SELECT" | "WITH" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "VALUES" | "TABLE"
-            | "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "END" => true,
+            "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "VALUES" | "TABLE" | "COMMIT"
+            | "ROLLBACK" | "END" => true,
+            "WITH" | "EXPLAIN" => !contains_unquoted_mutating_keyword(trimmed),
+            "BEGIN" | "START" => !contains_unquoted_read_write(trimmed),
             "PRAGMA" => !trimmed.contains('='),
             _ => false,
         };
@@ -294,6 +296,78 @@ fn first_sql_keyword(s: &str) -> &str {
         .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .unwrap_or(trimmed.len());
     &trimmed[..end]
+}
+
+fn unquoted_sql_keywords(sql: &str) -> Vec<String> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut words = Vec::new();
+
+    while i < len {
+        match bytes[i] {
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(len);
+            }
+            quote @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && quote == b'\'' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        if i + 1 < len && bytes[i + 1] == quote {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                i += 1;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                words.push(sql[start..i].to_ascii_uppercase());
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    words
+}
+
+fn contains_unquoted_mutating_keyword(sql: &str) -> bool {
+    const MUTATING: [&str; 15] = [
+        "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "CREATE", "ALTER", "DROP", "TRUNCATE",
+        "GRANT", "REVOKE", "ATTACH", "DETACH", "VACUUM", "REINDEX",
+    ];
+    unquoted_sql_keywords(sql)
+        .iter()
+        .any(|kw| MUTATING.contains(&kw.as_str()))
+}
+
+fn contains_unquoted_read_write(sql: &str) -> bool {
+    let words = unquoted_sql_keywords(sql);
+    words
+        .windows(2)
+        .any(|pair| pair[0] == "READ" && pair[1] == "WRITE")
 }
 
 #[cfg(test)]

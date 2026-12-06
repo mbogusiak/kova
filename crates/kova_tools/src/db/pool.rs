@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use kova_config::{ConnectionProfile, DatabaseDialect};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 
-use crate::db::driver::{DbConnection, await_with_cancel_and_timeout, open_connection};
+use crate::db::driver::{
+    DbConnection, await_with_cancel_and_timeout, ensure_read_only_sql, open_connection,
+};
 use crate::db::error::DbError;
 use crate::db::model::{
     CellValue, ConnectionTestSuccess, ParameterizedStatement, QueryCancelHandle, QueryResultSet,
@@ -348,6 +350,12 @@ impl DatabaseSession {
         Ok(self.lease.conn()?.dialect())
     }
 
+    /// Returns `true` when this session enforces read-only execution.
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// Returns the configured transaction mode (`Auto` or `Manual`).
     #[must_use]
     pub const fn transaction_mode(&self) -> TransactionMode {
@@ -390,6 +398,7 @@ impl DatabaseSession {
         max_rows: usize,
         cancel: &QueryCancelHandle,
     ) -> Result<QueryResultSet, DbError> {
+        ensure_read_only_sql(self.read_only, sql)?;
         if self.tx_mode == TransactionMode::Manual && !self.in_transaction {
             self.begin(cancel).await?;
         }
@@ -410,6 +419,7 @@ impl DatabaseSession {
         max_rows: usize,
         cancel: &QueryCancelHandle,
     ) -> Result<QueryResultSet, DbError> {
+        ensure_read_only_sql(self.read_only, sql)?;
         if self.tx_mode == TransactionMode::Manual && !self.in_transaction {
             self.begin(cancel).await?;
         }

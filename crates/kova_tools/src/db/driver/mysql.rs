@@ -64,7 +64,8 @@ impl MySqlConnection {
         )
         .await?;
 
-        if profile.read_only {
+        let read_only = profile.effective_read_only();
+        if read_only {
             conn.query_drop("SET SESSION TRANSACTION READ ONLY")
                 .await
                 .map_err(map_mysql_error)?;
@@ -87,7 +88,7 @@ impl MySqlConnection {
             conn: Mutex::new(conn),
             connection_id,
             server_version,
-            read_only: profile.read_only,
+            read_only,
             query_timeout,
             healthy: Arc::new(AtomicBool::new(true)),
         })

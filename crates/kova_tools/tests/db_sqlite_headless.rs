@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kova_config::{
-    ConnectionProfile, DatabaseDialect, EnvironmentTag, KovaPaths, PasswordStorage, PoolConfig,
-    SshTunnelConfig, SslConfig,
+    ConnectionProfile, ConnectionScope, DatabaseDialect, EnvironmentTag, KovaPaths,
+    PasswordStorage, PoolConfig, SshTunnelConfig, SslConfig,
 };
 use kova_tools::db::{
     CellValue, ConnectionSecrets, DatabaseEngine, DbError, DbObjectKind, InMemorySecretStore,
@@ -26,6 +26,7 @@ fn sqlite_profile(id: &str, path: PathBuf, read_only: bool) -> ConnectionProfile
         id: id.to_owned(),
         name: format!("SQLite {id}"),
         dialect: DatabaseDialect::Sqlite,
+        scope: ConnectionScope::Global,
         environment: EnvironmentTag::Dev,
         read_only,
         host: None,
@@ -443,4 +444,177 @@ async fn sqlite_query_cancel_handle_interrupts_running_query() {
         matches!(res, DbError::Cancelled),
         "expected DbError::Cancelled, got {res:?}"
     );
+}
+
+#[tokio::test]
+async fn prod_read_only_enforced_across_every_write_path_while_reads_succeed() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("prod.sqlite");
+    let engine = DatabaseEngine::in_memory();
+    let cancel = QueryCancelHandle::new();
+
+    // Seed table using a local dev writable profile on the same file.
+    let seed_profile = sqlite_profile("seed-dev", db_path.clone(), false);
+    engine
+        .upsert_profile(&seed_profile, None)
+        .await
+        .expect("upsert seed profile");
+    engine
+        .execute(
+            "seed-dev",
+            "CREATE TABLE ledger (id INTEGER PRIMARY KEY, amount INTEGER); INSERT INTO ledger VALUES (1, 100);",
+            10,
+            None,
+            None,
+            &cancel,
+        )
+        .await
+        .expect("seed ledger");
+
+    // Register a PROD profile even with `read_only = false`: engine MUST enforce read-only.
+    let mut prod_profile = sqlite_profile("prod-ledger", db_path, false);
+    prod_profile.environment = EnvironmentTag::Prod;
+    engine
+        .upsert_profile(&prod_profile, None)
+        .await
+        .expect("upsert prod profile");
+
+    // Reads must succeed.
+    let rows = engine
+        .execute(
+            "prod-ledger",
+            "SELECT id, amount FROM ledger",
+            10,
+            None,
+            None,
+            &cancel,
+        )
+        .await
+        .expect("read query on prod must succeed");
+    assert_eq!(rows.rows.len(), 1);
+    assert_eq!(rows.rows[0][1], CellValue::I64(100));
+
+    // Direct execute write paths (including CTE / EXPLAIN / BEGIN READ WRITE bypass attempts).
+    for bad_sql in [
+        "INSERT INTO ledger VALUES (2, 200)",
+        "UPDATE ledger SET amount = 0",
+        "DELETE FROM ledger",
+        "DROP TABLE ledger",
+        "WITH d AS (DELETE FROM ledger RETURNING id) SELECT * FROM d",
+        "EXPLAIN QUERY PLAN DELETE FROM ledger",
+        "BEGIN TRANSACTION READ WRITE",
+    ] {
+        let err = engine
+            .execute("prod-ledger", bad_sql, 10, None, None, &cancel)
+            .await
+            .expect_err("prod write must be rejected");
+        assert!(
+            matches!(err, DbError::ReadOnlyViolation(_)),
+            "expected ReadOnlyViolation for `{bad_sql}`, got {err:?}"
+        );
+    }
+
+    // Parameterized DML via DatabaseEngine::execute_params must be rejected.
+    let param_err = engine
+        .execute_params(
+            "prod-ledger",
+            &ParameterizedStatement {
+                sql: "INSERT INTO ledger (id, amount) VALUES (?, ?)".to_owned(),
+                params: vec![CellValue::I64(3), CellValue::I64(300)],
+            },
+            10,
+            None,
+            None,
+            &cancel,
+        )
+        .await
+        .expect_err("prod parameterized insert must be rejected");
+    assert!(matches!(param_err, DbError::ReadOnlyViolation(_)));
+
+    // Pinned DatabaseSession (Manual tx mode) must enforce read-only on execute, execute_params, and batch.
+    let mut session = engine
+        .open_session("prod-ledger", TransactionMode::Manual, None, None, &cancel)
+        .await
+        .expect("open prod session");
+    assert!(session.is_read_only());
+
+    let session_read = session
+        .execute("SELECT COUNT(*) FROM ledger", 10, &cancel)
+        .await
+        .expect("session read must succeed");
+    assert_eq!(session_read.rows[0][0], CellValue::I64(1));
+
+    let session_exec_err = session
+        .execute("UPDATE ledger SET amount = 999", 10, &cancel)
+        .await
+        .expect_err("session execute write must be rejected");
+    assert!(matches!(session_exec_err, DbError::ReadOnlyViolation(_)));
+
+    let session_param_err = session
+        .execute_params(
+            "DELETE FROM ledger WHERE id = ?",
+            &[CellValue::I64(1)],
+            10,
+            &cancel,
+        )
+        .await
+        .expect_err("session execute_params write must be rejected");
+    assert!(matches!(session_param_err, DbError::ReadOnlyViolation(_)));
+
+    let batch_err = session
+        .execute_batch_in_transaction(
+            &[ParameterizedStatement {
+                sql: "INSERT INTO ledger (id, amount) VALUES (?, ?)".to_owned(),
+                params: vec![CellValue::I64(4), CellValue::I64(400)],
+            }],
+            &cancel,
+        )
+        .await
+        .expect_err("session batch write must be rejected");
+    assert!(matches!(batch_err, DbError::ReadOnlyViolation(_)));
+
+    session.close().await;
+}
+
+#[tokio::test]
+async fn engine_filters_profiles_by_project_and_persists_selection() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = Arc::new(InMemorySecretStore::new());
+    let engine = DatabaseEngine::with_secret_store(dir.path().join("databases.toml"), store)
+        .expect("engine init");
+
+    let global = sqlite_profile("global-sqlite", PathBuf::from(":memory:"), false);
+    let mut proj_a = sqlite_profile("proj-a-sqlite", PathBuf::from(":memory:"), false);
+    proj_a.scope = ConnectionScope::Project {
+        project_id: "proj-a".to_owned(),
+    };
+    let mut proj_b = sqlite_profile("proj-b-sqlite", PathBuf::from(":memory:"), false);
+    proj_b.scope = ConnectionScope::Project {
+        project_id: "proj-b".to_owned(),
+    };
+
+    engine.upsert_profile(&global, None).await.expect("global");
+    engine.upsert_profile(&proj_a, None).await.expect("proj-a");
+    engine.upsert_profile(&proj_b, None).await.expect("proj-b");
+
+    let visible_a: Vec<String> = engine
+        .profiles_for_project(Some("proj-a"))
+        .await
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(visible_a, vec!["global-sqlite", "proj-a-sqlite"]);
+
+    engine
+        .set_selected_profile_for_project("proj-a", Some("proj-a-sqlite"))
+        .await
+        .expect("select proj-a");
+    assert_eq!(
+        engine
+            .selected_profile_for_project("proj-a")
+            .await
+            .as_deref(),
+        Some("proj-a-sqlite")
+    );
+    assert_eq!(engine.selected_profile_for_project("proj-b").await, None);
 }

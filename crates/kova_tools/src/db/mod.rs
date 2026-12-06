@@ -5,6 +5,7 @@
 //! `KOVA-068` Query Console, and `KOVA-069` Data Grid & Export).
 
 pub mod ddl;
+pub mod discovery;
 pub mod error;
 pub mod introspect;
 pub mod model;
@@ -19,10 +20,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use ddl::{generate_ddl, generate_ddl_from_catalog};
+pub use discovery::{
+    DiscoveredProfile, discover_project_databases, discover_project_databases_for_project,
+};
 pub use error::DbError;
 pub use kova_config::{
-    ConnectionProfile, DatabaseDialect, DatabasesDocument, EnvironmentTag, KovaPaths,
-    PasswordStorage, PoolConfig, SshAuthMethod, SshTunnelConfig, SslConfig, SslMode,
+    ConnectionProfile, ConnectionScope, DatabaseDialect, DatabasesDocument, EnvironmentTag,
+    KovaPaths, PasswordStorage, PoolConfig, SshAuthMethod, SshTunnelConfig, SslConfig, SslMode,
 };
 pub use model::{
     CellValue, ColumnInfo, ConnectionTestSuccess, DbObjectKind, ForeignKeyInfo, ForeignKeyRef,
@@ -126,6 +130,45 @@ impl DatabaseEngine {
     /// Returns a snapshot of all configured connection profiles.
     pub async fn profiles(&self) -> Vec<ConnectionProfile> {
         self.document.read().await.profiles().to_vec()
+    }
+
+    /// Returns all connection profiles visible for `project_id` (global + matching project).
+    pub async fn profiles_for_project(&self, project_id: Option<&str>) -> Vec<ConnectionProfile> {
+        self.document
+            .read()
+            .await
+            .profiles_for_project(project_id)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Returns the remembered data source ID for `project_id`, if valid and visible.
+    pub async fn selected_profile_for_project(&self, project_id: &str) -> Option<String> {
+        self.document
+            .read()
+            .await
+            .selected_profile_for_project(project_id)
+            .map(str::to_owned)
+    }
+
+    /// Updates the remembered data source selection for `project_id` without copying
+    /// or mutating credentials.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`DbError`] on validation or persistence failures.
+    pub async fn set_selected_profile_for_project(
+        &self,
+        project_id: &str,
+        profile_id: Option<&str>,
+    ) -> Result<(), DbError> {
+        let mut doc = self.document.write().await;
+        doc.set_selected_profile_for_project(project_id, profile_id)?;
+        if let Some(path) = self.databases_path.as_deref() {
+            doc.save_to_file(path)?;
+        }
+        Ok(())
     }
 
     /// Looks up a configured profile by `profile_id`.
@@ -237,6 +280,7 @@ impl DatabaseEngine {
         let (profile, secrets) = self
             .load_profile_and_secrets(profile_id, secrets_override)
             .await?;
+        driver::ensure_read_only_sql(profile.effective_read_only(), sql)?;
         let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
         lease.conn()?.execute(sql, max_rows, schema, cancel).await
     }
@@ -258,6 +302,7 @@ impl DatabaseEngine {
         let (profile, secrets) = self
             .load_profile_and_secrets(profile_id, secrets_override)
             .await?;
+        driver::ensure_read_only_sql(profile.effective_read_only(), &stmt.sql)?;
         let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
         lease
             .conn()?
@@ -284,7 +329,7 @@ impl DatabaseEngine {
         let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
         Ok(DatabaseSession::new(
             lease,
-            profile.read_only,
+            profile.effective_read_only(),
             tx_mode,
             active_schema,
         ))

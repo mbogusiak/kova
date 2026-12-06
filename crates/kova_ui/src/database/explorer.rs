@@ -1,6 +1,6 @@
 //! Headless `Database` & Schema Explorer tree model, vector icons, and virtualized GPUI dock (`KOVA-067`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
 use gpui::prelude::FluentBuilder as _;
@@ -10,14 +10,15 @@ use gpui::{
     ParentElement as _, PathBuilder, ScrollStrategy, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window, div, px, uniform_list,
 };
+use kova_core::{ProjectId, WorktreeId};
 use kova_theme::{PluginVariant, ThemePolarity};
 
 use crate::controls::{Button, ControlPalette, TextInputEvent, TextInputState};
 use crate::database::{
-    ColumnMeta, ConnectionStatus, DataSourceConfig, DataSourceId, DataSourceSummary,
-    DatabaseCommand, DatabaseEvent, DbEngine, DbObjectKind, EnvironmentTag, ForeignKeyRef,
-    FunctionMeta, IndexMeta, LoadState, RefreshScope, SchemaMeta, SchemaObjects, SequenceMeta,
-    TableMeta, ViewMeta,
+    ColumnMeta, ConnectionStatus, DataSourceConfig, DataSourceId, DataSourceSecrets,
+    DataSourceSummary, DatabaseCommand, DatabaseEvent, DbEngine, DbObjectKind,
+    DiscoveredDataSource, EnvironmentTag, ForeignKeyRef, FunctionMeta, IndexMeta, LoadState,
+    RefreshScope, SchemaMeta, SchemaObjects, SequenceMeta, TableMeta, ViewMeta,
 };
 use crate::dock::project_icons::{
     paint_folder_outline, paint_outlined_rounded_rect, pt, render_chevron,
@@ -318,10 +319,13 @@ pub enum DbTreeKeyOutcome {
     Ignored,
 }
 
-/// Pure headless state machine for the `Database` & Schema Explorer panel (`KOVA-067`).
+/// Pure headless state machine for the `Database` & Schema Explorer panel (`KOVA-067`, `KOVA-107`).
 #[derive(Debug, Clone, Default)]
 pub struct DatabaseExplorerModel {
     sources: Vec<DataSourceEntry>,
+    active_project: Option<String>,
+    project_selections: BTreeMap<String, DataSourceId>,
+    discovered: Vec<DiscoveredDataSource>,
     expanded: HashSet<DbNodeKey>,
     selected: Option<DbNodeKey>,
     filter: TextInputState,
@@ -336,10 +340,121 @@ impl DatabaseExplorerModel {
         Self::default()
     }
 
-    /// Returns all configured data sources.
+    /// Returns all configured data sources (across all scopes).
     #[must_use]
     pub fn sources(&self) -> &[DataSourceEntry] {
         &self.sources
+    }
+
+    /// Returns the currently active `ProjectId` string used for profile filtering (`KOVA-107`).
+    #[must_use]
+    pub fn active_project(&self) -> Option<&str> {
+        self.active_project.as_deref()
+    }
+
+    /// Returns all configured sources visible for the active project (global + exact active project).
+    #[must_use]
+    pub fn visible_sources(&self) -> Vec<&DataSourceEntry> {
+        self.sources
+            .iter()
+            .filter(|entry| {
+                entry
+                    .summary
+                    .config
+                    .scope
+                    .is_visible_for_project(self.active_project.as_deref())
+            })
+            .collect()
+    }
+
+    /// Switches the active project context (`KOVA-107`).
+    ///
+    /// Switching worktrees within the same project (same `project_id`) is a no-op that
+    /// preserves the current source and object selection. Switching to another project
+    /// saves the outgoing project's selected source, filters visible profiles, and restores
+    /// the incoming project's remembered source selection without copying credentials.
+    pub fn set_active_project(&mut self, project_id: Option<&str>) {
+        if self.active_project.as_deref() == project_id {
+            return;
+        }
+        if let (Some(prev_pid), Some(sel)) = (&self.active_project, &self.selected) {
+            self.project_selections
+                .insert(prev_pid.clone(), sel.source_id().clone());
+        }
+        self.active_project = project_id.map(str::to_owned);
+        self.selected = self.active_project.as_deref().and_then(|pid| {
+            let remembered = self.project_selections.get(pid)?;
+            let visible = self.sources.iter().any(|entry| {
+                &entry.summary.config.id == remembered
+                    && entry.summary.config.scope.is_visible_for_project(Some(pid))
+            });
+            visible.then(|| DbNodeKey::DataSource(remembered.clone()))
+        });
+        self.rebuild_visible_rows();
+    }
+
+    /// Records or clears the remembered data source selection for `project_id` (`KOVA-107`).
+    pub fn set_project_selection(&mut self, project_id: &str, source_id: Option<DataSourceId>) {
+        match source_id {
+            Some(id) => {
+                self.project_selections
+                    .insert(project_id.to_owned(), id.clone());
+                if self.active_project.as_deref() == Some(project_id)
+                    && self.sources.iter().any(|entry| {
+                        entry.summary.config.id == id
+                            && entry
+                                .summary
+                                .config
+                                .scope
+                                .is_visible_for_project(Some(project_id))
+                    })
+                {
+                    self.selected = Some(DbNodeKey::DataSource(id));
+                    self.rebuild_visible_rows();
+                }
+            }
+            None => {
+                self.project_selections.remove(project_id);
+            }
+        }
+    }
+
+    /// Returns the remembered [`DataSourceId`] for `project_id`, if any.
+    #[must_use]
+    pub fn selected_source_for_project(&self, project_id: &str) -> Option<&DataSourceId> {
+        self.project_selections.get(project_id)
+    }
+
+    /// Returns non-secret database profiles discovered for the active project (`KOVA-107`).
+    #[must_use]
+    pub fn discovered_sources(&self) -> &[DiscoveredDataSource] {
+        &self.discovered
+    }
+
+    /// Replaces the list of non-secret discovered profiles shown in the explorer (`KOVA-107`).
+    pub fn set_discovered_sources(&mut self, discovered: Vec<DiscoveredDataSource>) {
+        self.discovered = discovered;
+    }
+
+    /// Promotes the discovered non-secret profile at `index` into saved sources and emits
+    /// a [`DatabaseCommand::SaveDataSource`] with empty [`DataSourceSecrets`] (`KOVA-107`).
+    pub fn save_discovered_source_command(&mut self, index: usize) -> Option<DatabaseCommand> {
+        if index >= self.discovered.len() {
+            return None;
+        }
+        let item = self.discovered.remove(index);
+        let config = item.config;
+        let source_id = config.id.clone();
+        self.upsert_source(DataSourceSummary {
+            config: config.clone(),
+            status: ConnectionStatus::Disconnected,
+        });
+        self.select_key(DbNodeKey::DataSource(source_id));
+        Some(DatabaseCommand::SaveDataSource {
+            config,
+            secrets: DataSourceSecrets::default(),
+            is_edit: false,
+        })
     }
 
     /// Looks up a configured data source summary by ID.
@@ -390,15 +505,26 @@ impl DatabaseExplorerModel {
             .map(|s| &s.summary.status)
     }
 
-    /// Number of configured sources and number currently connected.
+    /// Number of visible sources and number currently connected for the active project.
     #[must_use]
     pub fn connection_counts(&self) -> (usize, usize) {
-        let connected = self
-            .sources
-            .iter()
-            .filter(|s| matches!(s.summary.status, ConnectionStatus::Connected { .. }))
-            .count();
-        (connected, self.sources.len())
+        let mut total = 0usize;
+        let mut connected = 0usize;
+        for entry in &self.sources {
+            if !entry
+                .summary
+                .config
+                .scope
+                .is_visible_for_project(self.active_project.as_deref())
+            {
+                continue;
+            }
+            total += 1;
+            if matches!(entry.summary.status, ConnectionStatus::Connected { .. }) {
+                connected += 1;
+            }
+        }
+        (connected, total)
     }
 
     /// Returns the flattened visible rows for O(1) `uniform_list` rendering.
@@ -428,15 +554,24 @@ impl DatabaseExplorerModel {
         self.visible_rows.iter().position(|r| &r.key == sel)
     }
 
-    /// Selects a visible row by index.
+    /// Selects a visible row by index and remembers the owning source for the active project.
     pub fn select_index(&mut self, index: usize) {
         if let Some(row) = self.visible_rows.get(index) {
-            self.selected = Some(row.key.clone());
+            let key = row.key.clone();
+            if let Some(pid) = &self.active_project {
+                self.project_selections
+                    .insert(pid.clone(), key.source_id().clone());
+            }
+            self.selected = Some(key);
         }
     }
 
-    /// Selects a specific node key directly.
+    /// Selects a specific node key directly and remembers the owning source for the active project.
     pub fn select_key(&mut self, key: DbNodeKey) {
+        if let Some(pid) = &self.active_project {
+            self.project_selections
+                .insert(pid.clone(), key.source_id().clone());
+        }
         self.selected = Some(key);
     }
 
@@ -585,6 +720,8 @@ impl DatabaseExplorerModel {
             | DatabaseEvent::OpenQueryConsoleRequested { .. }
             | DatabaseEvent::TransactionStateChanged { .. }
             | DatabaseEvent::DdlGenerated { .. }
+            | DatabaseEvent::DdlAgentReady { .. }
+            | DatabaseEvent::DdlSentToAgentResult { .. }
             | DatabaseEvent::QueryStarted { .. }
             | DatabaseEvent::QuerySucceeded { .. }
             | DatabaseEvent::StatementExecuted { .. }
@@ -860,6 +997,95 @@ impl DatabaseExplorerModel {
             schema: (!schema.is_empty()).then(|| schema.clone()),
             name: name.clone(),
         })
+    }
+
+    /// Builds a [`DatabaseCommand::SendDdlToAgent`] command for the currently selected
+    /// schema, table, view, index, sequence, or function (`KOVA-107`).
+    ///
+    /// Captures both `project_id` and `worktree_id` at invocation time so async DDL
+    /// generation always routes to the worktree where the user triggered the action.
+    #[must_use]
+    pub fn send_ddl_to_agent_for_selected(
+        &self,
+        project_id: ProjectId,
+        worktree_id: WorktreeId,
+    ) -> Option<DatabaseCommand> {
+        let sel = self.selected.as_ref()?;
+        self.send_ddl_to_agent_for_key(sel, project_id, worktree_id)
+    }
+
+    /// Builds a [`DatabaseCommand::SendDdlToAgent`] command for `key` if it targets a
+    /// schema or DDL-able database object (`KOVA-107`).
+    #[must_use]
+    pub fn send_ddl_to_agent_for_key(
+        &self,
+        key: &DbNodeKey,
+        project_id: ProjectId,
+        worktree_id: WorktreeId,
+    ) -> Option<DatabaseCommand> {
+        let (object_kind, schema, name) = match key {
+            DbNodeKey::Schema(_, schema) => {
+                (DbObjectKind::Schema, Some(schema.clone()), schema.clone())
+            }
+            DbNodeKey::Table(_, schema, name) => (
+                DbObjectKind::Table,
+                (!schema.is_empty()).then(|| schema.clone()),
+                name.clone(),
+            ),
+            DbNodeKey::View(_, schema, name) => (
+                DbObjectKind::View,
+                (!schema.is_empty()).then(|| schema.clone()),
+                name.clone(),
+            ),
+            DbNodeKey::Index(_, schema, name) => (
+                DbObjectKind::Index,
+                (!schema.is_empty()).then(|| schema.clone()),
+                name.clone(),
+            ),
+            DbNodeKey::Sequence(_, schema, name) => (
+                DbObjectKind::Sequence,
+                (!schema.is_empty()).then(|| schema.clone()),
+                name.clone(),
+            ),
+            DbNodeKey::Function(_, schema, name) => (
+                DbObjectKind::Function,
+                (!schema.is_empty()).then(|| schema.clone()),
+                name.clone(),
+            ),
+            DbNodeKey::Column(_, schema, table, _) => (
+                DbObjectKind::Table,
+                (!schema.is_empty()).then(|| schema.clone()),
+                table.clone(),
+            ),
+            DbNodeKey::DataSource(_) | DbNodeKey::Category(..) | DbNodeKey::Placeholder(..) => {
+                return None;
+            }
+        };
+        Some(DatabaseCommand::SendDdlToAgent {
+            source_id: key.source_id().clone(),
+            object_kind,
+            schema,
+            name,
+            project_id,
+            worktree_id,
+        })
+    }
+
+    /// Returns `true` when the currently selected node supports `"Send DDL to Agent"`.
+    #[must_use]
+    pub fn can_send_ddl_for_selected(&self) -> bool {
+        matches!(
+            self.selected,
+            Some(
+                DbNodeKey::Schema(..)
+                    | DbNodeKey::Table(..)
+                    | DbNodeKey::View(..)
+                    | DbNodeKey::Index(..)
+                    | DbNodeKey::Sequence(..)
+                    | DbNodeKey::Function(..)
+                    | DbNodeKey::Column(..)
+            )
+        )
     }
 
     /// Handles a GPUI keystroke while the Database panel owns focus.
@@ -1149,24 +1375,46 @@ impl DatabaseExplorerModel {
     }
 
     fn ensure_valid_selection(&mut self) {
+        let active_project = self.active_project.as_deref();
         if let Some(sel) = &self.selected {
             let id = sel.source_id();
-            if self.sources.iter().any(|s| &s.summary.config.id == id) {
+            if self.sources.iter().any(|s| {
+                &s.summary.config.id == id
+                    && s.summary
+                        .config
+                        .scope
+                        .is_visible_for_project(active_project)
+            }) {
                 return;
             }
         }
         self.selected = self
             .sources
-            .first()
+            .iter()
+            .find(|s| {
+                s.summary
+                    .config
+                    .scope
+                    .is_visible_for_project(active_project)
+            })
             .map(|s| DbNodeKey::DataSource(s.summary.config.id.clone()));
     }
 
     fn rebuild_visible_rows(&mut self) {
         let needle = self.filter.text().trim().to_lowercase();
         let filtering = !needle.is_empty();
+        let active_project = self.active_project.as_deref();
         let mut rows = Vec::new();
 
         for entry in &self.sources {
+            if !entry
+                .summary
+                .config
+                .scope
+                .is_visible_for_project(active_project)
+            {
+                continue;
+            }
             let id = &entry.summary.config.id;
             let ds_key = DbNodeKey::DataSource(id.clone());
             let ds_label = entry.summary.config.effective_name();
@@ -1261,7 +1509,7 @@ fn data_source_row_kind(summary: &DataSourceSummary) -> DbTreeRowKind {
         engine: summary.config.engine,
         status: summary.status.clone(),
         environment: summary.config.environment,
-        read_only: summary.config.read_only,
+        read_only: summary.config.effective_read_only(),
         server_version,
     }
 }
@@ -2140,7 +2388,7 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    /// Renders the `Database` right dock island (`header` + `filter bar` + virtualized tree / empty state).
+    /// Renders the `Database` left dock island (`header` + `filter bar` + virtualized tree / empty state + discovered section).
     pub(crate) fn render_database_dock(
         &self,
         island: Stateful<Div>,
@@ -2150,15 +2398,17 @@ impl WorkspaceShell {
         let theme = cx.global::<KovaTheme>();
         let cp = ControlPalette::from_theme(theme);
         let (connected, total) = self.db_explorer.connection_counts();
-        let any_loading = self.db_explorer.sources().iter().any(|s| {
+        let any_loading = self.db_explorer.visible_sources().iter().any(|s| {
             matches!(s.summary.status, ConnectionStatus::Connecting)
                 || matches!(s.schemas, LoadState::Loading)
         });
+        let can_send_ddl = self.db_explorer.can_send_ddl_for_selected();
 
-        let header = Self::render_database_header(connected, total, any_loading, p, cx);
+        let header =
+            Self::render_database_header(connected, total, any_loading, can_send_ddl, p, cx);
         let filter_bar = self.render_database_filter_bar(p, cx);
 
-        let body: AnyElement = if self.db_explorer.sources().is_empty() {
+        let body: AnyElement = if total == 0 {
             Self::render_database_empty_state(p, &cp, cx).into_any_element()
         } else {
             uniform_list(
@@ -2173,13 +2423,94 @@ impl WorkspaceShell {
             .into_any_element()
         };
 
-        island.child(header).child(filter_bar).child(body)
+        let mut dock = island.child(header).child(filter_bar).child(body);
+        if !self.db_explorer.discovered_sources().is_empty() {
+            dock = dock.child(self.render_discovered_sources_section(p, &cp, cx));
+        }
+        dock
+    }
+
+    fn render_discovered_sources_section(
+        &self,
+        p: Palette,
+        cp: &ControlPalette,
+        cx: &Context<'_, Self>,
+    ) -> Div {
+        let mut section = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .border_t_1()
+            .border_color(p.border_subtle)
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_muted)
+                    .child("Discovered (non-secret)"),
+            );
+
+        for (idx, item) in self.db_explorer.discovered_sources().iter().enumerate() {
+            let label = item.config.effective_name();
+            let detail = format!(
+                "{} · {}",
+                item.source_file.display(),
+                item.config.preview_url()
+            );
+            section = section.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w(px(0.0))
+                            .flex_1()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_primary)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_muted)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(detail),
+                            ),
+                    )
+                    .child(
+                        Button::new("Save", PluginVariant::Muted)
+                            .render(SharedString::from(format!("db-discovered-save-{idx}")), cp)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                if let Some(cmd) =
+                                    this.db_explorer.save_discovered_source_command(idx)
+                                {
+                                    this.dispatch_database_command(cmd, window, cx);
+                                }
+                            })),
+                    ),
+            );
+        }
+        section
     }
 
     fn render_database_header(
         connected: usize,
         total: usize,
         any_loading: bool,
+        can_send_ddl: bool,
         p: Palette,
         cx: &Context<'_, Self>,
     ) -> Div {
@@ -2216,11 +2547,17 @@ impl WorkspaceShell {
             .border_b_1()
             .border_color(p.border_subtle)
             .child(left)
-            .child(Self::render_database_header_actions(any_loading, p, cx))
+            .child(Self::render_database_header_actions(
+                any_loading,
+                can_send_ddl,
+                p,
+                cx,
+            ))
     }
 
     fn render_database_header_actions(
         any_loading: bool,
+        can_send_ddl: bool,
         p: Palette,
         cx: &Context<'_, Self>,
     ) -> Div {
@@ -2242,17 +2579,35 @@ impl WorkspaceShell {
         } else {
             p.text_secondary
         };
-        div()
-            .flex()
-            .items_center()
-            .gap(px(2.0))
-            .child(
-                action_btn("db-btn-add")
+        let mut actions = div().flex().items_center().gap(px(2.0)).child(
+            action_btn("db-btn-add")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.open_add_data_source_modal(None, window, cx);
+                }))
+                .child(render_plus_icon(p.text_secondary)),
+        );
+        if can_send_ddl {
+            actions = actions.child(
+                div()
+                    .id("db-btn-send-ddl-agent")
+                    .h(px(20.0))
+                    .px(px(5.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .text_size(px(10.0))
+                    .text_color(p.text_secondary)
+                    .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.open_add_data_source_modal(None, window, cx);
+                        this.trigger_send_selected_ddl_to_agent(window, cx);
                     }))
-                    .child(render_plus_icon(p.text_secondary)),
-            )
+                    .child("DDL→Agent"),
+            );
+        }
+        actions
             .child(
                 action_btn("db-btn-refresh")
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -2527,16 +2882,15 @@ fn render_db_row_content(
                         .text_color(p.text_primary)
                         .child(node.label.clone()),
                 );
-            if *read_only {
-                inner = inner.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(9.5))
-                        .text_color(p.text_muted)
-                        .child("RO"),
-                );
+            if *read_only || *environment == EnvironmentTag::Prod {
+                inner = inner.child(render_compact_pill(
+                    "READ-ONLY",
+                    cp.muted.subtle_bg,
+                    cp.muted.border,
+                    cp.muted.subtle_fg,
+                ));
             }
-            if let Some(badge_text) = environment.short_badge() {
+            if let Some(badge_text) = environment.explorer_badge_label() {
                 let colors = match environment {
                     EnvironmentTag::Prod => cp.danger,
                     EnvironmentTag::Staging => cp.warning,
@@ -2842,7 +3196,9 @@ mod tests {
 
     use std::path::PathBuf;
 
-    use crate::database::{PasswordStorage, SecretRef, SshTunnelConfig, SslConfig};
+    use crate::database::{
+        ConnectionScope, PasswordStorage, SecretRef, SshTunnelConfig, SslConfig,
+    };
 
     use super::*;
 
@@ -2852,6 +3208,7 @@ mod tests {
                 id: DataSourceId(id.to_owned()),
                 name: name.to_owned(),
                 engine: DbEngine::PostgreSql,
+                scope: ConnectionScope::Global,
                 host: Some("localhost".to_owned()),
                 port: Some(5432),
                 database: Some("app".to_owned()),
@@ -3086,6 +3443,7 @@ mod tests {
                 id: DataSourceId("sq".to_owned()),
                 name: String::new(),
                 engine: DbEngine::Sqlite,
+                scope: ConnectionScope::Global,
                 host: None,
                 port: None,
                 database: None,
@@ -3177,5 +3535,265 @@ mod tests {
 
         assert!(model.visible_rows().len() > 5_200);
         assert_eq!(model.visible_range(100..120).len(), 20);
+    }
+
+    #[test]
+    fn project_scoping_filters_foreign_profiles_and_preserves_selection_across_switches() {
+        let mut model = DatabaseExplorerModel::new();
+        let global = sample_source("global-pg", "Global PG");
+        let mut proj_a = sample_source("alpha-pg", "Alpha Local");
+        proj_a.config.scope = ConnectionScope::Project {
+            project_id: "proj-alpha".to_owned(),
+        };
+        proj_a.config.environment = EnvironmentTag::Dev;
+        proj_a.config.read_only = false;
+
+        let mut proj_b = sample_source("beta-pg", "Beta Staging");
+        proj_b.config.scope = ConnectionScope::Project {
+            project_id: "proj-beta".to_owned(),
+        };
+        proj_b.config.environment = EnvironmentTag::Staging;
+        proj_b.config.read_only = false;
+
+        model.set_sources(vec![global, proj_a, proj_b]);
+
+        // Activate project alpha: global + alpha visible, beta hidden.
+        model.set_active_project(Some("proj-alpha"));
+        let visible_a: Vec<&str> = model
+            .visible_rows()
+            .iter()
+            .map(|r| r.key.source_id().as_str())
+            .collect();
+        assert_eq!(visible_a, vec!["global-pg", "alpha-pg"]);
+        assert_eq!(model.connection_counts(), (2, 2));
+
+        // Select alpha-pg explicitly.
+        model.select_key(DbNodeKey::DataSource(DataSourceId("alpha-pg".to_owned())));
+        assert_eq!(
+            model.selected_source_for_project("proj-alpha"),
+            Some(&DataSourceId("alpha-pg".to_owned()))
+        );
+
+        // Worktree switch within the SAME project must preserve selection without mutating credentials.
+        let secret_before = model
+            .source_config(&DataSourceId("alpha-pg".to_owned()))
+            .expect("alpha")
+            .secret_ref
+            .clone();
+        model.set_active_project(Some("proj-alpha"));
+        assert_eq!(
+            model.selected(),
+            Some(&DbNodeKey::DataSource(DataSourceId("alpha-pg".to_owned())))
+        );
+        assert_eq!(
+            model
+                .source_config(&DataSourceId("alpha-pg".to_owned()))
+                .expect("alpha")
+                .secret_ref,
+            secret_before
+        );
+
+        // Switch to project beta: global + beta visible, alpha hidden.
+        model.set_active_project(Some("proj-beta"));
+        let visible_b: Vec<&str> = model
+            .visible_rows()
+            .iter()
+            .map(|r| r.key.source_id().as_str())
+            .collect();
+        assert_eq!(visible_b, vec!["global-pg", "beta-pg"]);
+        model.select_key(DbNodeKey::DataSource(DataSourceId("beta-pg".to_owned())));
+
+        // Switch back to project alpha: alpha-pg selection is restored.
+        model.set_active_project(Some("proj-alpha"));
+        assert_eq!(
+            model.selected(),
+            Some(&DbNodeKey::DataSource(DataSourceId("alpha-pg".to_owned())))
+        );
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            let unique = format!(
+                "kova-107-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            );
+            let dir = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    #[test]
+    fn discovered_profile_carries_no_secrets_and_saves_cleanly() {
+        let dir = TempDirGuard::new("discovered");
+        let sentinel = "COMPOSE_SECRET_DO_NOT_LEAK_7711";
+        std::fs::write(
+            dir.path().join("docker-compose.yml"),
+            format!(
+                "services:\n  db:\n    image: postgres:16\n    ports:\n      - \"5434:5432\"\n    environment:\n      POSTGRES_DB: app_db\n      POSTGRES_USER: dev\n      POSTGRES_PASSWORD: {sentinel}\n"
+            ),
+        )
+        .expect("write compose");
+
+        let raw = kova_tools::db::discover_project_databases_for_project(dir.path(), "proj-alpha")
+            .expect("discover");
+        let discovered: Vec<DiscoveredDataSource> =
+            raw.into_iter().map(DiscoveredDataSource::from).collect();
+        assert_eq!(discovered.len(), 1);
+        assert!(!format!("{discovered:?}").contains(sentinel));
+
+        let mut model = DatabaseExplorerModel::new();
+        model.set_active_project(Some("proj-alpha"));
+        model.set_discovered_sources(discovered);
+
+        let cmd = model
+            .save_discovered_source_command(0)
+            .expect("save discovered command");
+        match cmd {
+            DatabaseCommand::SaveDataSource {
+                config,
+                secrets,
+                is_edit,
+            } => {
+                assert!(!is_edit);
+                assert_eq!(secrets, DataSourceSecrets::default());
+                assert_eq!(
+                    config.scope,
+                    ConnectionScope::Project {
+                        project_id: "proj-alpha".to_owned()
+                    }
+                );
+                assert!(!format!("{config:?}").contains(sentinel));
+            }
+            other => panic!("expected SaveDataSource, got {other:?}"),
+        }
+        assert_eq!(model.discovered_sources(), []);
+        assert_eq!(model.visible_sources().len(), 1);
+    }
+
+    #[test]
+    fn env_badges_prod_read_only_and_single_left_db_tree() {
+        assert_eq!(EnvironmentTag::Dev.explorer_badge_label(), Some("LOCAL"));
+        assert_eq!(
+            EnvironmentTag::Staging.explorer_badge_label(),
+            Some("STAGING")
+        );
+        assert_eq!(EnvironmentTag::Prod.explorer_badge_label(), Some("PROD"));
+        assert_eq!(EnvironmentTag::None.explorer_badge_label(), None);
+
+        // Even if a Prod config has read_only=false, effective_read_only and row kind force true.
+        let mut prod = sample_source("prod-db", "Prod DB");
+        prod.config.environment = EnvironmentTag::Prod;
+        prod.config.read_only = false;
+        assert!(prod.config.effective_read_only());
+        match data_source_row_kind(&prod) {
+            DbTreeRowKind::DataSource {
+                environment,
+                read_only,
+                ..
+            } => {
+                assert_eq!(environment, EnvironmentTag::Prod);
+                assert!(read_only);
+            }
+            other => panic!("expected DataSource row kind, got {other:?}"),
+        }
+
+        // Single DB tree invariant: Database lives strictly on Left dock.
+        assert_eq!(DockToolId::Database.side(), crate::dock::DockSide::Left);
+        let mut layout = crate::dock::DockLayoutState::default();
+        layout.toggle_tool(DockToolId::Database, crate::dock::PaneId(1));
+        assert_eq!(layout.left_open, Some(DockToolId::Database));
+        assert_ne!(layout.right_open, Some(DockToolId::Database));
+    }
+
+    #[test]
+    fn send_ddl_to_agent_routes_selected_object_and_worktree_with_redaction() {
+        let mut model = populated_model();
+        let id = DataSourceId("pg-prod".to_owned());
+        let dir = TempDirGuard::new("ddl-route");
+        let alpha_worktree_dir = dir.path().join("wt-alpha");
+        let beta_worktree_dir = dir.path().join("wt-beta");
+        std::fs::create_dir_all(&alpha_worktree_dir).expect("mkdir alpha");
+        std::fs::create_dir_all(&beta_worktree_dir).expect("mkdir beta");
+        let paths = kova_config::KovaPaths::from_roots(
+            dir.path().join("cfg"),
+            dir.path().join("data"),
+            dir.path().join("cache"),
+        )
+        .expect("kova paths");
+        let project_id = ProjectId::from_root(dir.path(), &paths).expect("project id");
+        let wt_a = WorktreeId::from_root(&alpha_worktree_dir, &paths).expect("wt a");
+        let wt_b = WorktreeId::from_root(&beta_worktree_dir, &paths).expect("wt b");
+
+        // Schema selection routes Schema DDL to active worktree.
+        model.select_key(DbNodeKey::Schema(id.clone(), "public".to_owned()));
+        assert!(model.can_send_ddl_for_selected());
+        let schema_cmd = model
+            .send_ddl_to_agent_for_selected(project_id.clone(), wt_a.clone())
+            .expect("schema send ddl");
+        assert_eq!(
+            schema_cmd,
+            DatabaseCommand::SendDdlToAgent {
+                source_id: id.clone(),
+                object_kind: DbObjectKind::Schema,
+                schema: Some("public".to_owned()),
+                name: "public".to_owned(),
+                project_id: project_id.clone(),
+                worktree_id: wt_a.clone(),
+            }
+        );
+
+        // Table selection routes Table DDL to captured worktree, while GenerateDdl still works.
+        let table_key = DbNodeKey::Table(id.clone(), "public".to_owned(), "orders".to_owned());
+        model.select_key(table_key.clone());
+        let table_cmd = model
+            .send_ddl_to_agent_for_selected(project_id.clone(), wt_b.clone())
+            .expect("table send ddl");
+        assert_eq!(
+            table_cmd,
+            DatabaseCommand::SendDdlToAgent {
+                source_id: id.clone(),
+                object_kind: DbObjectKind::Table,
+                schema: Some("public".to_owned()),
+                name: "orders".to_owned(),
+                project_id: project_id.clone(),
+                worktree_id: wt_b,
+            }
+        );
+        assert!(matches!(
+            model.generate_ddl_for_key(&table_key),
+            Some(DatabaseCommand::GenerateDdl { .. })
+        ));
+
+        // DdlAgentPayload redacts credentials in both text and Debug representation.
+        let payload = crate::database::DdlAgentPayload::new(
+            project_id,
+            wt_a,
+            id,
+            DbObjectKind::Table,
+            Some("public".to_owned()),
+            "orders".to_owned(),
+            "CREATE TABLE orders (id INT); -- password=TOP_SECRET_PASS_8821",
+        );
+        assert!(!payload.ddl.contains("TOP_SECRET_PASS_8821"));
+        assert!(!format!("{payload:?}").contains("TOP_SECRET_PASS_8821"));
+
+        // Failure event preserves current explorer selection.
+        assert_eq!(model.selected(), Some(&table_key));
     }
 }

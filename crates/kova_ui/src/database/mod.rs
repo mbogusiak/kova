@@ -15,9 +15,14 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use kova_config::ConnectionScope;
 pub use kova_core::sql_console::{QueryConsoleId, SqlDialect, TransactionMode};
+use kova_core::{ProjectId, WorktreeId};
 use kova_tools::db::{
-    CellValue, DatabaseDialect, DbError, QueryResultSet, TransactionMode as ToolsTransactionMode,
+    CellValue, ConnectionProfile as ConfigConnectionProfile, DatabaseDialect, DbError,
+    DiscoveredProfile, PasswordStorage as ConfigPasswordStorage, QueryResultSet,
+    SshAuthMethod as ConfigSshAuthMethod, SslMode as ConfigSslMode,
+    TransactionMode as ToolsTransactionMode,
 };
 
 pub use add_source_modal::{
@@ -299,6 +304,18 @@ impl EnvironmentTag {
             Self::Prod => Some("PROD"),
         }
     }
+
+    /// Returns the explicit environment pill label (`LOCAL`, `STAGING`, `PROD`) for the
+    /// left Database Explorer panel (`KOVA-107`).
+    #[must_use]
+    pub const fn explorer_badge_label(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Dev => Some("LOCAL"),
+            Self::Staging => Some("STAGING"),
+            Self::Prod => Some("PROD"),
+        }
+    }
 }
 
 /// TLS/SSL verification mode for network database connections.
@@ -469,6 +486,8 @@ pub struct DataSourceConfig {
     pub name: String,
     /// Database engine / dialect.
     pub engine: DbEngine,
+    /// Profile visibility scope (`Global` or `Project { project_id }`, `KOVA-107`).
+    pub scope: ConnectionScope,
     /// Network host (for PostgreSQL / MySQL / MariaDB).
     pub host: Option<String>,
     /// TCP port (for PostgreSQL / MySQL / MariaDB).
@@ -494,6 +513,71 @@ pub struct DataSourceConfig {
 }
 
 impl DataSourceConfig {
+    /// Returns `true` when this source enforces read-only mode (`read_only` or `PROD`).
+    #[must_use]
+    pub const fn effective_read_only(&self) -> bool {
+        self.read_only || matches!(self.environment, EnvironmentTag::Prod)
+    }
+
+    /// Converts a password-free [`ConfigConnectionProfile`] (e.g. from `databases.toml`
+    /// or auto-discovery) into a UI [`DataSourceConfig`] without attaching any secrets.
+    #[must_use]
+    pub fn from_connection_profile(profile: &ConfigConnectionProfile) -> Self {
+        let id = DataSourceId(profile.id.clone());
+        let password_storage = match profile.password_storage {
+            ConfigPasswordStorage::Keychain => PasswordStorage::Keychain,
+            ConfigPasswordStorage::SessionOnly => PasswordStorage::SessionOnly,
+            ConfigPasswordStorage::Prompt => PasswordStorage::Prompt,
+        };
+        let secret_ref = match password_storage {
+            PasswordStorage::Keychain => SecretRef::Keychain(id.clone()),
+            PasswordStorage::SessionOnly => SecretRef::SessionOnly,
+            PasswordStorage::Prompt => SecretRef::Prompt,
+        };
+        let ssl_mode = match profile.ssl.mode {
+            ConfigSslMode::Disable => SslMode::Disable,
+            ConfigSslMode::Prefer => SslMode::Prefer,
+            ConfigSslMode::Require => SslMode::Require,
+            ConfigSslMode::VerifyCa => SslMode::VerifyCa,
+            ConfigSslMode::VerifyFull => SslMode::VerifyFull,
+        };
+        let ssh_auth = match profile.ssh.auth_method {
+            ConfigSshAuthMethod::KeyPair => SshAuthMethod::KeyPair,
+            ConfigSshAuthMethod::Agent => SshAuthMethod::Agent,
+            ConfigSshAuthMethod::Password => SshAuthMethod::Password,
+        };
+
+        Self {
+            id,
+            name: profile.name.clone(),
+            engine: DbEngine::from_dialect(profile.dialect),
+            scope: profile.scope.clone(),
+            host: profile.host.clone(),
+            port: profile.port,
+            database: profile.database.clone(),
+            file_path: profile.file_path.clone(),
+            username: profile.username.clone(),
+            environment: EnvironmentTag::from(profile.environment),
+            read_only: profile.effective_read_only(),
+            ssl: SslConfig {
+                mode: ssl_mode,
+                ca_cert: profile.ssl.ca_cert.clone(),
+                client_cert: profile.ssl.client_cert.clone(),
+                client_key: profile.ssl.client_key.clone(),
+            },
+            ssh: SshTunnelConfig {
+                enabled: profile.ssh.enabled,
+                host: profile.ssh.host.clone(),
+                port: profile.ssh.port,
+                username: profile.ssh.username.clone(),
+                auth_method: ssh_auth,
+                private_key_path: profile.ssh.private_key_path.clone(),
+            },
+            password_storage,
+            secret_ref,
+        }
+    }
+
     /// Builds a password-free preview URI for display in tooltips and the modal footer.
     #[must_use]
     pub fn preview_url(&self) -> String {
@@ -1446,9 +1530,32 @@ pub struct DataSourceSummary {
     pub status: ConnectionStatus,
 }
 
+/// Non-secret database profile discovered from project files (`KOVA-107`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredDataSource {
+    /// Relative path to the configuration file (e.g. `docker-compose.yml`).
+    pub source_file: PathBuf,
+    /// Docker Compose service name or Spring profile label.
+    pub service: String,
+    /// Password-free, project-scoped data source configuration.
+    pub config: DataSourceConfig,
+}
+
+impl From<DiscoveredProfile> for DiscoveredDataSource {
+    fn from(discovered: DiscoveredProfile) -> Self {
+        Self {
+            source_file: discovered.source_file,
+            service: discovered.service,
+            config: DataSourceConfig::from_connection_profile(&discovered.profile),
+        }
+    }
+}
+
 /// Kind of relational object targeted by DDL generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DbObjectKind {
+    /// Schema / namespace (`KOVA-107`).
+    Schema,
     /// Base table.
     Table,
     /// View.
@@ -1460,6 +1567,67 @@ pub enum DbObjectKind {
     /// Stored function or procedure.
     Function,
 }
+
+/// Sanitized DDL handoff payload routed from the Database Explorer to the active
+/// worktree's agent (`KOVA-107`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct DdlAgentPayload {
+    /// Owning project captured when the action was triggered.
+    pub project_id: ProjectId,
+    /// Target worktree captured when the action was triggered (never re-read after async wait).
+    pub worktree_id: WorktreeId,
+    /// Active data source identifier.
+    pub source_id: DataSourceId,
+    /// Kind of selected database object.
+    pub object_kind: DbObjectKind,
+    /// Optional schema name.
+    pub schema: Option<String>,
+    /// Selected object name.
+    pub name: String,
+    /// Redacted DDL SQL text (never contains passwords, tokens, or credentials).
+    pub ddl: String,
+}
+
+impl DdlAgentPayload {
+    /// Builds a [`DdlAgentPayload`] with sensitive credential patterns redacted from `ddl`.
+    #[must_use]
+    pub fn new(
+        project_id: ProjectId,
+        worktree_id: WorktreeId,
+        source_id: DataSourceId,
+        object_kind: DbObjectKind,
+        schema: Option<String>,
+        name: String,
+        ddl: &str,
+    ) -> Self {
+        Self {
+            project_id,
+            worktree_id,
+            source_id,
+            object_kind,
+            schema,
+            name,
+            ddl: kova_config::redact_sensitive_text(ddl),
+        }
+    }
+}
+
+impl fmt::Debug for DdlAgentPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DdlAgentPayload")
+            .field("project_id", &self.project_id)
+            .field("worktree_id", &self.worktree_id)
+            .field("source_id", &self.source_id)
+            .field("object_kind", &self.object_kind)
+            .field("schema", &self.schema)
+            .field("name", &self.name)
+            .field("ddl_len", &self.ddl.len())
+            .finish()
+    }
+}
+
+/// Callback routing a [`DdlAgentPayload`] to the target worktree's agent (`KOVA-107`).
+pub type DdlAgentSink = Arc<dyn Fn(DdlAgentPayload) -> Result<(), String> + Send + Sync>;
 
 /// Scope of an on-demand metadata refresh command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1566,6 +1734,30 @@ pub enum DatabaseCommand {
         schema: Option<String>,
         /// Object name.
         name: String,
+    },
+    /// Resolve DDL for the selected object from `source_id` and route it to the agent
+    /// bound to `(project_id, worktree_id)` (`KOVA-107`).
+    SendDdlToAgent {
+        /// Target data source.
+        source_id: DataSourceId,
+        /// Object category.
+        object_kind: DbObjectKind,
+        /// Optional schema name.
+        schema: Option<String>,
+        /// Object name.
+        name: String,
+        /// Snapshot of the active `ProjectId` when the action was invoked.
+        project_id: ProjectId,
+        /// Snapshot of the active `WorktreeId` when the action was invoked.
+        worktree_id: WorktreeId,
+    },
+    /// Persist the remembered data source selection for `project_id` without copying
+    /// or mutating credentials (`KOVA-107`).
+    SelectProjectDataSource {
+        /// Owning project identifier.
+        project_id: ProjectId,
+        /// Selected data source ID, or `None` to clear.
+        source_id: Option<DataSourceId>,
     },
     /// Open or focus a SQL Query Console attached to `source_id` (`KOVA-068`).
     OpenQueryConsole {
@@ -1735,6 +1927,24 @@ pub enum DatabaseEvent {
         title: String,
         /// Generated SQL DDL text.
         sql: String,
+    },
+    /// Generated DDL script ready to be routed to the captured worktree's agent (`KOVA-107`).
+    DdlAgentReady {
+        /// Sanitized payload containing the captured `(ProjectId, WorktreeId)` and DDL.
+        payload: DdlAgentPayload,
+    },
+    /// Final delivery status for a [`DatabaseCommand::SendDdlToAgent`] action (`KOVA-107`).
+    DdlSentToAgentResult {
+        /// Owning project identifier.
+        project_id: ProjectId,
+        /// Target worktree identifier.
+        worktree_id: WorktreeId,
+        /// Data source identifier.
+        source_id: DataSourceId,
+        /// Target database object name.
+        object_name: String,
+        /// Delivery success or user-facing error message (failure preserves explorer selection).
+        outcome: Result<(), String>,
     },
     /// A query started executing; creates or updates a result tab in `Loading` state.
     QueryStarted {
@@ -1962,6 +2172,7 @@ mod tests {
             id: DataSourceId("prod-orders".to_owned()),
             name: String::new(),
             engine: DbEngine::PostgreSql,
+            scope: ConnectionScope::Global,
             host: Some("10.0.1.42".to_owned()),
             port: Some(5432),
             database: Some("orders_prod".to_owned()),
@@ -2022,6 +2233,7 @@ mod tests {
             id: DataSourceId("local-sqlite".to_owned()),
             name: String::new(),
             engine: DbEngine::Sqlite,
+            scope: ConnectionScope::Global,
             host: None,
             port: None,
             database: None,

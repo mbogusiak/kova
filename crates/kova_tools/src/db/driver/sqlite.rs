@@ -73,7 +73,7 @@ impl SqliteConnection {
             .file_path
             .clone()
             .ok_or_else(|| DbError::Validation("SQLite profile requires `file_path`".to_owned()))?;
-        let read_only = profile.read_only;
+        let read_only = profile.effective_read_only();
         let query_timeout = Duration::from_secs(profile.pool.query_timeout_secs.max(1));
         let connect_timeout = Duration::from_secs(profile.pool.connect_timeout_secs.max(1));
 
