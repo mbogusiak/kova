@@ -327,6 +327,7 @@ impl WorkspaceShell {
                     epoch,
                     entries.clone(),
                 );
+                self.sync_batch_review_files(cx);
                 cx.notify();
             }
             CommitPanelEvent::OpenFile(rel_path) => {

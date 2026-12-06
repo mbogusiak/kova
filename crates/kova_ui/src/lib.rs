@@ -84,9 +84,15 @@ pub use editor::quick_fix::QuickFixPopupState;
 pub use editor::shared::SharedBuffer;
 pub use editor::{EditorDiagnostic, EditorEvent, EditorView, is_go_to_def_modifiers};
 pub use git::{
-    AiCommitMessageRequest, AiCommitMessageSink, CheckState, CommitPanel, CommitPanelEvent,
-    CommitPanelModel, DiffSource, EditorGitState, GitLogEvent, GitLogModel, GitLogPanel, StageOp,
-    merge_tab_key, merge_tab_key_for_worktree,
+    AiCommitMessageRequest, AiCommitMessageSink, BatchReviewDiffSnapshot, BatchReviewDraft,
+    BatchReviewError, BatchReviewFile, BatchReviewHandoffOutcome, BatchReviewHandoffPayload,
+    BatchReviewHostCommand, BatchReviewHostSink, BatchReviewStepperSnapshot, BatchReviewStore,
+    BatchReviewWorktreeState, CheckState, CommitPanel, CommitPanelEvent, CommitPanelModel,
+    DEFAULT_EXCERPT_CONTEXT_LINES, DiffRowAnchor, DiffSide, DiffSource, EditorGitState,
+    GitLogEvent, GitLogModel, GitLogPanel, NewReviewComment, RemappedRange, ReviewComment,
+    ReviewCommentId, ReviewLineRange, StageOp, extract_diff_excerpt, format_handoff_payload,
+    merge_tab_key, merge_tab_key_for_worktree, remap_range_after_diff, row_to_review_anchor,
+    sanitize_handoff_text,
 };
 pub use markdown_preview::{MarkdownPreviewEvent, MarkdownPreviewView};
 pub use mini_herdr::{
