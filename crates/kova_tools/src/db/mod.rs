@@ -1,18 +1,21 @@
-//! Headless database connection engine, pooling, secret storage, SSH tunneling,
-//! schema introspection, and DDL generation (`KOVA-066`).
+//! Headless database connection engine, isolated driver worker lifecycle (`KOVA-111`),
+//! pooling, secret storage, SSH tunneling, schema introspection, and DDL generation.
 //!
 //! Serves as the backend engine for Epic E12 (`KOVA-067` Database Explorer,
-//! `KOVA-068` Query Console, and `KOVA-069` Data Grid & Export).
+//! `KOVA-068` Query Console, and `KOVA-069` Data Grid & Export) and Epic E19
+//! (`KOVA-107`, `KOVA-110`, `KOVA-111`).
 
 pub mod ddl;
 pub mod discovery;
 pub mod error;
+#[cfg(feature = "db-drivers")]
 pub mod introspect;
 pub mod memory_probe;
 pub mod model;
 pub mod pool;
 pub mod secrets;
 pub mod ssh;
+pub mod worker;
 
 mod driver;
 
@@ -41,7 +44,7 @@ pub use model::{
     QueryCancelHandle, QueryResultSet, ResultColumn, SchemaCatalog, SchemaInfo, SequenceInfo,
     TableInfo, TransactionMode, ViewInfo,
 };
-pub use pool::{DatabaseSession, PoolManager, PooledConnection, test_connection};
+pub use pool::{DatabaseSession, PoolManager, test_connection};
 #[cfg(target_os = "linux")]
 pub use secrets::LinuxSecretServiceStore;
 #[cfg(target_os = "macos")]
@@ -53,15 +56,22 @@ pub use secrets::{
 };
 pub use ssh::SshTunnelGuard;
 use tokio::sync::RwLock;
+pub use worker::{
+    DbWorkerState, DbWorkerSupervisor, HibernateOutcome, MemoryBudgetCheck, WORKER_BIN_ENV_VAR,
+    WORKER_PROTOCOL_VERSION, WorkerStatusSnapshot, resolve_worker_binary,
+};
+
+use crate::db::worker::{WireSecrets, WorkerRequest, WorkerResponse};
 
 /// High-level facade coordinating persistent `databases.toml` profiles, OS/session
-/// secret storage, connection pools, pinned query console sessions, introspection,
-/// and DDL generation.
+/// secret storage, isolated `kova-db-worker` lifecycle, connection pools, pinned
+/// query console sessions, introspection, and DDL generation.
 pub struct DatabaseEngine {
     databases_path: Option<PathBuf>,
     document: RwLock<DatabasesDocument>,
     keychain_store: Arc<dyn SecretStore>,
     session_store: Arc<InMemorySecretStore>,
+    supervisor: Arc<DbWorkerSupervisor>,
     pool: Arc<PoolManager>,
 }
 
@@ -69,6 +79,7 @@ impl fmt::Debug for DatabaseEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DatabaseEngine")
             .field("databases_path", &self.databases_path)
+            .field("supervisor", &self.supervisor)
             .field("pool", &self.pool)
             .finish_non_exhaustive()
     }
@@ -77,6 +88,8 @@ impl fmt::Debug for DatabaseEngine {
 impl DatabaseEngine {
     /// Initializes [`DatabaseEngine`] from [`KovaPaths::databases_file`] and the
     /// platform-default OS keychain store.
+    ///
+    /// Starts in [`DbWorkerState::Dormant`] with `0 B` driver RAM.
     ///
     /// # Errors
     ///
@@ -106,17 +119,21 @@ impl DatabaseEngine {
         keychain_store: Arc<dyn SecretStore>,
     ) -> Result<Self, DbError> {
         let doc = DatabasesDocument::load_or_default(&databases_path)?;
+        let policy = doc.driver_lifecycle_policy().clone();
+        let supervisor = Arc::new(DbWorkerSupervisor::new(policy));
+        let pool = Arc::new(PoolManager::with_supervisor(Arc::clone(&supervisor)));
         Ok(Self {
             databases_path: Some(databases_path),
             document: RwLock::new(doc),
             keychain_store,
             session_store: Arc::new(InMemorySecretStore::new()),
-            pool: Arc::new(PoolManager::new()),
+            supervisor,
+            pool,
         })
     }
 
     /// Creates an ephemeral in-memory [`DatabaseEngine`] with no disk persistence
-    /// and an [`InMemorySecretStore`].
+    /// and an [`InMemorySecretStore`]. Starts dormant (`0 B` driver RAM).
     ///
     /// # Panics
     ///
@@ -125,16 +142,127 @@ impl DatabaseEngine {
     pub fn in_memory() -> Self {
         let doc = DatabasesDocument::default_template()
             .unwrap_or_else(|_| unreachable_template_fallback());
+        let policy = doc.driver_lifecycle_policy().clone();
+        let supervisor = Arc::new(DbWorkerSupervisor::new(policy));
+        let pool = Arc::new(PoolManager::with_supervisor(Arc::clone(&supervisor)));
         Self {
             databases_path: None,
             document: RwLock::new(doc),
             keychain_store: Arc::new(InMemorySecretStore::new()),
             session_store: Arc::new(InMemorySecretStore::new()),
-            pool: Arc::new(PoolManager::new()),
+            supervisor,
+            pool,
         }
     }
 
-    /// Returns a snapshot of all configured connection profiles.
+    /// Creates an ephemeral in-memory [`DatabaseEngine`] configured with a custom
+    /// [`DbDriverLifecyclePolicy`] and optional explicit `kova-db-worker` binary path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Validation`] if `policy` violates range bounds.
+    pub fn in_memory_with_worker(
+        policy: DbDriverLifecyclePolicy,
+        worker_binary: Option<PathBuf>,
+    ) -> Result<Self, DbError> {
+        policy.validate()?;
+        let doc = DatabasesDocument::default_template()
+            .unwrap_or_else(|_| unreachable_template_fallback());
+        let supervisor = match worker_binary {
+            Some(path) => Arc::new(DbWorkerSupervisor::with_binary(policy, path)),
+            None => Arc::new(DbWorkerSupervisor::new(policy)),
+        };
+        let pool = Arc::new(PoolManager::with_supervisor(Arc::clone(&supervisor)));
+        Ok(Self {
+            databases_path: None,
+            document: RwLock::new(doc),
+            keychain_store: Arc::new(InMemorySecretStore::new()),
+            session_store: Arc::new(InMemorySecretStore::new()),
+            supervisor,
+            pool,
+        })
+    }
+
+    /// Overrides the `kova-db-worker` binary path used by this engine's supervisor.
+    pub async fn set_worker_binary(&self, path: Option<PathBuf>) {
+        self.supervisor.set_binary_override(path).await;
+    }
+
+    /// Returns the active [`DbDriverLifecyclePolicy`].
+    pub async fn lifecycle_policy(&self) -> DbDriverLifecyclePolicy {
+        self.supervisor.policy().await
+    }
+
+    /// Updates and persists (when file-backed) the [`DbDriverLifecyclePolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`DbError`] on validation or disk persistence failures.
+    pub async fn set_lifecycle_policy(
+        &self,
+        policy: &DbDriverLifecyclePolicy,
+    ) -> Result<(), DbError> {
+        policy.validate()?;
+        {
+            let mut doc = self.document.write().await;
+            doc.set_driver_lifecycle_policy(policy)?;
+            if let Some(path) = self.databases_path.as_deref() {
+                doc.save_to_file(path)?;
+            }
+        }
+        self.supervisor.set_policy(policy.clone()).await
+    }
+
+    /// Returns the current lifecycle state of the isolated `kova-db-worker` helper.
+    pub async fn worker_state(&self) -> DbWorkerState {
+        self.supervisor.state().await
+    }
+
+    /// Returns the OS PID of the active `kova-db-worker` process, or `None` when dormant.
+    pub async fn worker_pid(&self) -> Option<u32> {
+        self.supervisor.worker_pid().await
+    }
+
+    /// Queries the live `kova-db-worker` pool/session/dialect status without spawning a worker.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`DbError`] if the active worker fails to respond or crashes.
+    pub async fn worker_status(&self) -> Result<Option<WorkerStatusSnapshot>, DbError> {
+        self.supervisor.status_if_running().await
+    }
+
+    /// Notifies the engine that the Database panel was closed, triggering hibernation
+    /// when `hibernate_on_panel_close` is enabled and no uncommitted transactions are open.
+    pub async fn on_panel_closed(&self) -> HibernateOutcome {
+        self.supervisor.on_panel_closed().await
+    }
+
+    /// Hibernates the worker if idle for at least `idle_hibernate_secs` with no open transactions.
+    pub async fn hibernate_if_idle(&self) -> HibernateOutcome {
+        self.supervisor.hibernate_if_idle().await
+    }
+
+    /// Gracefully hibernates the worker unless pinned sessions hold uncommitted transactions.
+    pub async fn hibernate(&self) -> HibernateOutcome {
+        self.supervisor.hibernate(false).await
+    }
+
+    /// Unconditionally hibernates and reaps the worker (rolling back any uncommitted transactions).
+    pub async fn force_hibernate(&self) -> HibernateOutcome {
+        self.supervisor.hibernate(true).await
+    }
+
+    /// Checks live worker RSS against `DbDriverLifecyclePolicy::max_helper_rss_mib`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::ConnectionFailed`] if probing the active worker PID fails.
+    pub async fn check_worker_memory_budget(&self) -> Result<MemoryBudgetCheck, DbError> {
+        self.supervisor.check_memory_budget().await
+    }
+
+    /// Returns a snapshot of all configured connection profiles (never spawns `kova-db-worker`).
     pub async fn profiles(&self) -> Vec<ConnectionProfile> {
         self.document.read().await.profiles().to_vec()
     }
@@ -178,14 +306,14 @@ impl DatabaseEngine {
         Ok(())
     }
 
-    /// Looks up a configured profile by `profile_id`.
+    /// Looks up a configured profile by `profile_id` (never spawns `kova-db-worker`).
     pub async fn profile(&self, profile_id: &str) -> Option<ConnectionProfile> {
         self.document.read().await.profile(profile_id).cloned()
     }
 
     /// Inserts or updates `profile`, persists `databases.toml` (when file-backed),
     /// routes optional `secrets` according to `profile.password_storage`, and
-    /// invalidates any cached pool for `profile.id`.
+    /// invalidates any cached pool for `profile.id` (without spawning `kova-db-worker`).
     ///
     /// # Errors
     ///
@@ -248,12 +376,12 @@ impl DatabaseEngine {
         Ok(removed)
     }
 
-    /// Tests connectivity to `profile` using an ephemeral connection without
-    /// modifying the connection pool.
+    /// Tests connectivity to `profile` using an ephemeral connection inside `kova-db-worker`
+    /// without modifying connection pools.
     ///
     /// # Errors
     ///
-    /// Propagates [`DbError`] on validation, secret resolution, tunnel, or connection errors.
+    /// Propagates [`DbError`] on validation, secret resolution, worker startup, tunnel, or connection errors.
     pub async fn test_connection_for_profile(
         &self,
         profile: &ConnectionProfile,
@@ -267,10 +395,11 @@ impl DatabaseEngine {
             self.keychain_store.as_ref(),
         )
         .await?;
-        test_connection(profile, &secrets, cancel).await
+        pool::test_connection_via_supervisor(&self.supervisor, profile, &secrets, cancel).await
     }
 
-    /// Executes a SQL statement or script against `profile_id` using a pooled connection.
+    /// Executes a SQL statement or script against `profile_id` using a pooled connection
+    /// inside `kova-db-worker`.
     ///
     /// # Errors
     ///
@@ -288,11 +417,29 @@ impl DatabaseEngine {
             .load_profile_and_secrets(profile_id, secrets_override)
             .await?;
         driver::ensure_read_only_sql(profile.effective_read_only(), sql)?;
-        let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
-        lease.conn()?.execute(sql, max_rows, schema, cancel).await
+        let reply = self
+            .supervisor
+            .request(
+                WorkerRequest::Execute {
+                    profile,
+                    secrets: WireSecrets::from(&secrets),
+                    sql: sql.to_owned(),
+                    max_rows,
+                    schema: schema.map(str::to_owned),
+                },
+                cancel,
+            )
+            .await?;
+        match reply {
+            WorkerResponse::QueryResult(result) => Ok(result),
+            other => Err(DbError::ConnectionFailed(format!(
+                "unexpected worker reply to Execute: {other:?}"
+            ))),
+        }
     }
 
-    /// Executes a parameterized SQL statement against `profile_id` using a pooled connection.
+    /// Executes a parameterized SQL statement against `profile_id` using a pooled connection
+    /// inside `kova-db-worker`.
     ///
     /// # Errors
     ///
@@ -310,11 +457,25 @@ impl DatabaseEngine {
             .load_profile_and_secrets(profile_id, secrets_override)
             .await?;
         driver::ensure_read_only_sql(profile.effective_read_only(), &stmt.sql)?;
-        let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
-        lease
-            .conn()?
-            .execute_params(&stmt.sql, &stmt.params, max_rows, schema, cancel)
-            .await
+        let reply = self
+            .supervisor
+            .request(
+                WorkerRequest::ExecuteParams {
+                    profile,
+                    secrets: WireSecrets::from(&secrets),
+                    stmt: stmt.clone(),
+                    max_rows,
+                    schema: schema.map(str::to_owned),
+                },
+                cancel,
+            )
+            .await?;
+        match reply {
+            WorkerResponse::QueryResult(result) => Ok(result),
+            other => Err(DbError::ConnectionFailed(format!(
+                "unexpected worker reply to ExecuteParams: {other:?}"
+            ))),
+        }
     }
 
     /// Opens a pinned [`DatabaseSession`] for an interactive query console tab (`KOVA-068`).
@@ -333,13 +494,35 @@ impl DatabaseEngine {
         let (profile, secrets) = self
             .load_profile_and_secrets(profile_id, secrets_override)
             .await?;
-        let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
-        Ok(DatabaseSession::new(
-            lease,
-            profile.effective_read_only(),
-            tx_mode,
-            active_schema,
-        ))
+        let read_only = profile.effective_read_only();
+        let reply = self
+            .supervisor
+            .request(
+                WorkerRequest::OpenSession {
+                    profile,
+                    secrets: WireSecrets::from(&secrets),
+                    tx_mode,
+                    active_schema: active_schema.clone(),
+                },
+                cancel,
+            )
+            .await?;
+        match reply {
+            WorkerResponse::SessionOpened {
+                session_id,
+                dialect,
+            } => Ok(DatabaseSession::new(
+                Arc::clone(&self.supervisor),
+                session_id,
+                dialect,
+                read_only,
+                tx_mode,
+                active_schema,
+            )),
+            other => Err(DbError::ConnectionFailed(format!(
+                "unexpected worker reply to OpenSession: {other:?}"
+            ))),
+        }
     }
 
     /// Lists visible schemas / databases for `profile_id`.
@@ -356,8 +539,22 @@ impl DatabaseEngine {
         let (profile, secrets) = self
             .load_profile_and_secrets(profile_id, secrets_override)
             .await?;
-        let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
-        introspect::list_schemas(lease.conn()?, cancel).await
+        let reply = self
+            .supervisor
+            .request(
+                WorkerRequest::ListSchemas {
+                    profile,
+                    secrets: WireSecrets::from(&secrets),
+                },
+                cancel,
+            )
+            .await?;
+        match reply {
+            WorkerResponse::Schemas { schemas } => Ok(schemas),
+            other => Err(DbError::ConnectionFailed(format!(
+                "unexpected worker reply to ListSchemas: {other:?}"
+            ))),
+        }
     }
 
     /// Introspects a single schema of `profile_id`.
@@ -375,8 +572,23 @@ impl DatabaseEngine {
         let (profile, secrets) = self
             .load_profile_and_secrets(profile_id, secrets_override)
             .await?;
-        let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
-        introspect::introspect_schema(lease.conn()?, schema, cancel).await
+        let reply = self
+            .supervisor
+            .request(
+                WorkerRequest::IntrospectSchema {
+                    profile,
+                    secrets: WireSecrets::from(&secrets),
+                    schema: schema.to_owned(),
+                },
+                cancel,
+            )
+            .await?;
+        match reply {
+            WorkerResponse::SchemaInfo(info) => Ok(info),
+            other => Err(DbError::ConnectionFailed(format!(
+                "unexpected worker reply to IntrospectSchema: {other:?}"
+            ))),
+        }
     }
 
     /// Introspects columns, primary key, and foreign keys of a single table.
@@ -395,8 +607,28 @@ impl DatabaseEngine {
         let (profile, secrets) = self
             .load_profile_and_secrets(profile_id, secrets_override)
             .await?;
-        let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
-        introspect::introspect_table_columns(lease.conn()?, schema, table, cancel).await
+        let reply = self
+            .supervisor
+            .request(
+                WorkerRequest::IntrospectTableColumns {
+                    profile,
+                    secrets: WireSecrets::from(&secrets),
+                    schema: schema.to_owned(),
+                    table: table.to_owned(),
+                },
+                cancel,
+            )
+            .await?;
+        match reply {
+            WorkerResponse::TableColumns {
+                columns,
+                primary_key,
+                foreign_keys,
+            } => Ok((columns, primary_key, foreign_keys)),
+            other => Err(DbError::ConnectionFailed(format!(
+                "unexpected worker reply to IntrospectTableColumns: {other:?}"
+            ))),
+        }
     }
 
     /// Introspects the entire schema catalog of `profile_id`.
@@ -413,8 +645,22 @@ impl DatabaseEngine {
         let (profile, secrets) = self
             .load_profile_and_secrets(profile_id, secrets_override)
             .await?;
-        let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
-        introspect::introspect_catalog(lease.conn()?, cancel).await
+        let reply = self
+            .supervisor
+            .request(
+                WorkerRequest::IntrospectCatalog {
+                    profile,
+                    secrets: WireSecrets::from(&secrets),
+                },
+                cancel,
+            )
+            .await?;
+        match reply {
+            WorkerResponse::SchemaCatalog(catalog) => Ok(catalog),
+            other => Err(DbError::ConnectionFailed(format!(
+                "unexpected worker reply to IntrospectCatalog: {other:?}"
+            ))),
+        }
     }
 
     /// Introspects `schema` and generates dialect-appropriate DDL for `object_name`.
@@ -434,22 +680,40 @@ impl DatabaseEngine {
         let (profile, secrets) = self
             .load_profile_and_secrets(profile_id, secrets_override)
             .await?;
-        let lease = self.pool.acquire(&profile, &secrets, cancel).await?;
-        let schema_info = introspect::introspect_schema(lease.conn()?, schema, cancel).await?;
-        generate_ddl(profile.dialect, &schema_info, kind, object_name)
+        let dialect = profile.dialect;
+        let reply = self
+            .supervisor
+            .request(
+                WorkerRequest::IntrospectSchema {
+                    profile,
+                    secrets: WireSecrets::from(&secrets),
+                    schema: schema.to_owned(),
+                },
+                cancel,
+            )
+            .await?;
+        let schema_info = match reply {
+            WorkerResponse::SchemaInfo(info) => info,
+            other => {
+                return Err(DbError::ConnectionFailed(format!(
+                    "unexpected worker reply to IntrospectSchema: {other:?}"
+                )));
+            }
+        };
+        generate_ddl(dialect, &schema_info, kind, object_name)
     }
 
-    /// Evicts idle or unhealthy connections across all pools.
+    /// Evicts idle or unhealthy connections across all pools (no-op when dormant).
     pub async fn evict_idle(&self) {
         self.pool.evict_idle().await;
     }
 
-    /// Invalidates any active pool and SSH tunnel for `profile_id`.
+    /// Invalidates any active pool and SSH tunnel for `profile_id` (no-op when dormant).
     pub async fn invalidate_profile(&self, profile_id: &str) {
         self.pool.invalidate_profile(profile_id).await;
     }
 
-    /// Shuts down all connection pools and SSH tunnels.
+    /// Shuts down and reaps `kova-db-worker`, closing all pools and SSH tunnels.
     pub async fn shutdown(&self) {
         self.pool.shutdown().await;
     }
@@ -458,6 +722,12 @@ impl DatabaseEngine {
     #[must_use]
     pub fn pool_manager(&self) -> &PoolManager {
         &self.pool
+    }
+
+    /// Returns a reference to the underlying [`DbWorkerSupervisor`].
+    #[must_use]
+    pub fn worker_supervisor(&self) -> &DbWorkerSupervisor {
+        &self.supervisor
     }
 
     async fn load_profile_and_secrets(

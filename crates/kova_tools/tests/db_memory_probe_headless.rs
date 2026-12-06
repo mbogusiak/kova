@@ -1,4 +1,4 @@
-//! Headless integration tests for the `KOVA-110` DB driver memory probe.
+//! Headless integration tests for the `KOVA-110` / `KOVA-111` DB driver memory probe.
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -18,11 +18,11 @@ use kova_tools::db::{
     run_probe,
 };
 
+#[cfg(feature = "db-drivers")]
 #[test]
-fn probe_detects_statically_linked_drivers_in_current_test_binary() {
-    // This integration test binary links `kova_tools`, which currently links
-    // `rusqlite` (`bundled` libsqlite3) statically. The probe MUST detect it
-    // and fail the literal 0 MB gate.
+fn probe_detects_statically_linked_drivers_when_db_drivers_feature_enabled() {
+    // When compiled with `--features db-drivers` (like `kova-db-worker`), driver symbols
+    // are statically linked and the probe MUST detect them and fail the literal 0 MB gate.
     let current_exe = std::env::current_exe().expect("current_exe path");
     let mut config = ProbeConfig::new(ProbePhase::PreDatabasePanelOpen);
     config.binary_path = Some(current_exe);
@@ -34,19 +34,48 @@ fn probe_detects_statically_linked_drivers_in_current_test_binary() {
     assert!(report.binary_size_bytes.unwrap_or(0) > 0);
     assert!(
         !report.passes_zero_ram_gate(),
-        "statically linked test binary must fail the literal 0 MB gate"
+        "db-drivers-enabled binary must fail the literal 0 MB gate"
     );
     assert!(
         report
             .static_driver_symbols
             .iter()
             .any(|hit| hit.symbol_count > 0),
-        "expected statically linked DB driver symbols in test binary, got: {:?}",
+        "expected statically linked DB driver symbols in db-drivers binary, got: {:?}",
         report.static_driver_symbols
     );
     assert_ne!(report.failure_reasons(), Vec::<String>::new());
 
     // Verify JSON roundtrip.
+    let json = report.to_json_pretty().expect("serialize report");
+    let decoded: DbMemoryProbeReport =
+        serde_json::from_str(&json).expect("deserialize report roundtrip");
+    assert_eq!(decoded, report);
+}
+
+#[cfg(not(feature = "db-drivers"))]
+#[test]
+fn default_kova_tools_build_passes_literal_zero_ram_gate() {
+    // Default `kova_tools` (used by `kova_app` / `kova`) MUST contain literally 0
+    // static DB driver symbols and 0 loaded DB driver images before DB panel open.
+    let current_exe = std::env::current_exe().expect("current_exe path");
+    let mut config = ProbeConfig::new(ProbePhase::PreDatabasePanelOpen);
+    config.binary_path = Some(current_exe);
+    config.pid = Some(std::process::id());
+    config.inspect_process_maps = false;
+    config.helper_process_name = "kova-db-worker-nonexistent-test-marker".to_owned();
+
+    let report = run_probe(&config).expect("live probe should succeed");
+    assert_eq!(report.schema_version, PROBE_SCHEMA_VERSION);
+    assert!(
+        report.passes_zero_ram_gate(),
+        "default kova_tools build must pass literal 0 MB gate, failures: {:?}",
+        report.failure_reasons()
+    );
+    assert_eq!(report.total_static_driver_symbols(), 0);
+    assert_eq!(report.loaded_driver_images.len(), 0);
+    assert_eq!(report.driver_specific_rss_bytes(), 0);
+
     let json = report.to_json_pretty().expect("serialize report");
     let decoded: DbMemoryProbeReport =
         serde_json::from_str(&json).expect("deserialize report roundtrip");

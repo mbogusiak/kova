@@ -631,6 +631,7 @@ impl ConnectionProfile {
 struct RawDatabasesFile {
     connections: Vec<ConnectionProfile>,
     project_selection: BTreeMap<String, String>,
+    db_driver_lifecycle: DbDriverLifecyclePolicy,
 }
 
 /// Lossless `toml_edit::DocumentMut` wrapper for `~/.config/kova/databases.toml`.
@@ -639,6 +640,7 @@ pub struct DatabasesDocument {
     doc: DocumentMut,
     profiles: Vec<ConnectionProfile>,
     project_selection: BTreeMap<String, String>,
+    db_driver_lifecycle: DbDriverLifecyclePolicy,
 }
 
 impl DatabasesDocument {
@@ -655,11 +657,12 @@ impl DatabasesDocument {
             .map_err(|err| ConfigError::ParseToml {
                 message: err.to_string(),
             })?;
-        let (profiles, project_selection) = deserialize_and_validate_document(&doc)?;
+        let validated = deserialize_and_validate_document(&doc)?;
         Ok(Self {
             doc,
-            profiles,
-            project_selection,
+            profiles: validated.connections,
+            project_selection: validated.project_selection,
+            db_driver_lifecycle: validated.db_driver_lifecycle,
         })
     }
 
@@ -759,9 +762,10 @@ impl DatabasesDocument {
         }
 
         match deserialize_and_validate_document(&self.doc) {
-            Ok((next_profiles, next_selection)) => {
-                self.profiles = next_profiles;
-                self.project_selection = next_selection;
+            Ok(validated) => {
+                self.profiles = validated.connections;
+                self.project_selection = validated.project_selection;
+                self.db_driver_lifecycle = validated.db_driver_lifecycle;
                 Ok(())
             }
             Err(err) => {
@@ -777,6 +781,54 @@ impl DatabasesDocument {
     #[must_use]
     pub fn profile(&self, id: &str) -> Option<&ConnectionProfile> {
         self.profiles.iter().find(|p| p.id == id)
+    }
+
+    /// Returns the configured isolated DB driver lifecycle policy (`KOVA-110` / `KOVA-111`).
+    #[must_use]
+    pub const fn driver_lifecycle_policy(&self) -> &DbDriverLifecyclePolicy {
+        &self.db_driver_lifecycle
+    }
+
+    /// Updates `[db_driver_lifecycle]` in `databases.toml`, preserving surrounding comments
+    /// and formatting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Validation`] if `policy` violates range bounds, or
+    /// [`ConfigError::InvalidPath`] if `db_driver_lifecycle` is not a TOML table.
+    pub fn set_driver_lifecycle_policy(
+        &mut self,
+        policy: &DbDriverLifecyclePolicy,
+    ) -> Result<(), ConfigError> {
+        policy.validate()?;
+        let prev_doc = self.doc.clone();
+        let prev_profiles = self.profiles.clone();
+        let prev_selection = self.project_selection.clone();
+        let prev_lifecycle = self.db_driver_lifecycle.clone();
+
+        if let Err(err) = apply_driver_lifecycle_to_doc(&mut self.doc, policy) {
+            self.doc = prev_doc;
+            self.profiles = prev_profiles;
+            self.project_selection = prev_selection;
+            self.db_driver_lifecycle = prev_lifecycle;
+            return Err(err);
+        }
+
+        match deserialize_and_validate_document(&self.doc) {
+            Ok(validated) => {
+                self.profiles = validated.connections;
+                self.project_selection = validated.project_selection;
+                self.db_driver_lifecycle = validated.db_driver_lifecycle;
+                Ok(())
+            }
+            Err(err) => {
+                self.doc = prev_doc;
+                self.profiles = prev_profiles;
+                self.project_selection = prev_selection;
+                self.db_driver_lifecycle = prev_lifecycle;
+                Err(err)
+            }
+        }
     }
 
     /// Inserts a new connection profile or updates an existing profile with the
@@ -801,9 +853,10 @@ impl DatabasesDocument {
         }
 
         match deserialize_and_validate_document(&self.doc) {
-            Ok((next_profiles, next_selection)) => {
-                self.profiles = next_profiles;
-                self.project_selection = next_selection;
+            Ok(validated) => {
+                self.profiles = validated.connections;
+                self.project_selection = validated.project_selection;
+                self.db_driver_lifecycle = validated.db_driver_lifecycle;
                 Ok(())
             }
             Err(err) => {
@@ -841,9 +894,10 @@ impl DatabasesDocument {
         }
 
         match deserialize_and_validate_document(&self.doc) {
-            Ok((next_profiles, next_selection)) => {
-                self.profiles = next_profiles;
-                self.project_selection = next_selection;
+            Ok(validated) => {
+                self.profiles = validated.connections;
+                self.project_selection = validated.project_selection;
+                self.db_driver_lifecycle = validated.db_driver_lifecycle;
                 Ok(true)
             }
             Err(err) => {
@@ -929,15 +983,15 @@ fn validate_non_empty_path(field: &'static str, path: &Path) -> Result<(), Confi
     Ok(())
 }
 
-fn deserialize_and_validate_document(
-    doc: &DocumentMut,
-) -> Result<(Vec<ConnectionProfile>, BTreeMap<String, String>), ConfigError> {
+fn deserialize_and_validate_document(doc: &DocumentMut) -> Result<RawDatabasesFile, ConfigError> {
     reject_forbidden_secret_keys_in_table(doc.as_table())?;
 
     let raw: RawDatabasesFile =
         toml_edit::de::from_document(doc.clone()).map_err(|err| ConfigError::Deserialize {
             message: err.to_string(),
         })?;
+
+    raw.db_driver_lifecycle.validate()?;
 
     let mut seen_ids = HashSet::with_capacity(raw.connections.len());
     for profile in &raw.connections {
@@ -955,7 +1009,60 @@ fn deserialize_and_validate_document(
         validate_profile_id(selected_id)?;
     }
 
-    Ok((raw.connections, raw.project_selection))
+    Ok(raw)
+}
+
+fn apply_driver_lifecycle_to_doc(
+    doc: &mut DocumentMut,
+    policy: &DbDriverLifecyclePolicy,
+) -> Result<(), ConfigError> {
+    match doc.get_mut("db_driver_lifecycle") {
+        Some(Item::Table(tbl)) => {
+            write_driver_lifecycle_policy(tbl, policy);
+            Ok(())
+        }
+        Some(_) => Err(ConfigError::InvalidPath {
+            path: "db_driver_lifecycle".to_owned(),
+            reason: "`db_driver_lifecycle` must be a TOML table (`[db_driver_lifecycle]`)"
+                .to_owned(),
+        }),
+        None => {
+            let mut tbl = Table::new();
+            tbl.set_implicit(false);
+            write_driver_lifecycle_policy(&mut tbl, policy);
+            doc.insert("db_driver_lifecycle", Item::Table(tbl));
+            Ok(())
+        }
+    }
+}
+
+fn write_driver_lifecycle_policy(tbl: &mut Table, policy: &DbDriverLifecyclePolicy) {
+    set_str(tbl, "isolation_mode", Some(policy.isolation_mode.as_str()));
+    set_i64(
+        tbl,
+        "idle_hibernate_secs",
+        Some(i64::try_from(policy.idle_hibernate_secs).unwrap_or(i64::MAX)),
+    );
+    set_i64(
+        tbl,
+        "shutdown_grace_ms",
+        Some(i64::try_from(policy.shutdown_grace_ms).unwrap_or(i64::MAX)),
+    );
+    set_i64(
+        tbl,
+        "startup_timeout_ms",
+        Some(i64::try_from(policy.startup_timeout_ms).unwrap_or(i64::MAX)),
+    );
+    set_bool(
+        tbl,
+        "hibernate_on_panel_close",
+        policy.hibernate_on_panel_close,
+    );
+    set_i64(
+        tbl,
+        "max_helper_rss_mib",
+        policy.max_helper_rss_mib.map(i64::from),
+    );
 }
 
 fn apply_project_selection_to_doc(
@@ -1744,5 +1851,53 @@ max_helper_rss_mib = 512
 
         let unknown_field = "unknown_knob = true\n";
         assert!(toml_edit::de::from_str::<DbDriverLifecyclePolicy>(unknown_field).is_err());
+    }
+
+    #[test]
+    fn databases_document_roundtrips_driver_lifecycle_policy_preserving_comments() {
+        let initial = "\
+# Custom user comment above lifecycle
+[db_driver_lifecycle]
+# Keep this comment
+idle_hibernate_secs = 240
+hibernate_on_panel_close = false
+";
+        let mut doc = DatabasesDocument::from_toml_str(initial).expect("parse lifecycle doc");
+        assert_eq!(doc.driver_lifecycle_policy().idle_hibernate_secs, 240);
+        assert!(!doc.driver_lifecycle_policy().hibernate_on_panel_close);
+        assert_eq!(
+            doc.driver_lifecycle_policy().shutdown_grace_ms,
+            DbDriverLifecyclePolicy::default().shutdown_grace_ms
+        );
+
+        let updated = DbDriverLifecyclePolicy {
+            isolation_mode: DbDriverIsolationMode::IsolatedHelperProcess,
+            idle_hibernate_secs: 120,
+            shutdown_grace_ms: 1_500,
+            startup_timeout_ms: 3_000,
+            hibernate_on_panel_close: true,
+            max_helper_rss_mib: Some(512),
+        };
+        doc.set_driver_lifecycle_policy(&updated)
+            .expect("update lifecycle policy");
+        let rendered = doc.to_toml_string();
+        assert!(rendered.contains("# Custom user comment above lifecycle"));
+        assert!(rendered.contains("# Keep this comment"));
+        assert!(rendered.contains("max_helper_rss_mib = 512"));
+
+        let reparsed = DatabasesDocument::from_toml_str(&rendered).expect("reparse updated doc");
+        assert_eq!(reparsed.driver_lifecycle_policy(), &updated);
+
+        let invalid = "\
+[db_driver_lifecycle]
+idle_hibernate_secs = 5
+";
+        assert!(matches!(
+            DatabasesDocument::from_toml_str(invalid),
+            Err(ConfigError::Validation {
+                field: "db_driver_lifecycle.idle_hibernate_secs",
+                ..
+            })
+        ));
     }
 }

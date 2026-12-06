@@ -516,6 +516,7 @@ impl QueryCancelHandle {
     /// Registers a one-shot native driver interrupt hook.
     ///
     /// If the handle was already cancelled before registration, the hook is invoked immediately.
+    #[cfg(feature = "db-drivers")]
     pub(crate) fn set_cancel_hook(&self, hook: CancelHookFn) {
         if self.is_cancelled() {
             let fut = hook();
@@ -532,6 +533,7 @@ impl QueryCancelHandle {
     }
 
     /// Clears any registered native interrupt hook (for example after query completion).
+    #[cfg(feature = "db-drivers")]
     pub(crate) fn clear_cancel_hook(&self) {
         if let Ok(mut guard) = self.hook.lock() {
             *guard = None;
