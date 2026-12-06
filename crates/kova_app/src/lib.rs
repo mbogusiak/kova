@@ -13,6 +13,7 @@ pub mod completion;
 pub mod debug_sessions;
 pub mod definition;
 pub mod diagnostics;
+pub mod herdr;
 pub mod hover_doc;
 pub mod io;
 pub mod menus;

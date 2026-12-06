@@ -16,6 +16,8 @@ pub mod http_runner;
 
 pub mod git;
 
+pub mod herdr;
+
 /// Name of this crate as declared in its `Cargo.toml`.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 
