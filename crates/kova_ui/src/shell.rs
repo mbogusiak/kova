@@ -49,12 +49,14 @@ use kova_syntax::{
 };
 use kova_theme::{RgbaColor, StatusState, SyntaxLanguage, WorktreeSlot};
 
+mod blocked_queue;
 mod build_tools;
 mod completion;
 mod context_menu;
 mod database;
 mod debug;
 mod diagnostics;
+mod finish_menu;
 mod git;
 mod git_views;
 mod hover_doc;
@@ -66,14 +68,21 @@ mod project_panel;
 mod quick_fix;
 mod refactor;
 mod update_modal;
+mod worktree_bar;
 mod worktree_tabs;
 
 use context_menu::ContextMenuState;
 use worktree_tabs::WorktreeLiveSnapshot;
 
+pub use blocked_queue::{
+    BlockedQueueItem, BlockedQueueKeyOutcome, BlockedQueueModel, BlockedQueueSnapshot,
+};
 pub use build_tools::{
     BUILD_TOOLS_ACTION_TITLE, BUILD_TOOLS_TAB_KEY, BUILD_TOOLS_TAB_TITLE, BuildToolRow,
     BuildToolsEntryPoint, BuildToolsState, open_build_tools_in_center_tabs,
+};
+pub use finish_menu::{
+    FinishActionKind, FinishActionState, FinishConfirmation, FinishMenuModel, FinishOutcome,
 };
 pub use open_project_modal::{
     MAX_DIRTY_PREVIEW_ITEMS, OpenProjectButton, OpenProjectDirtyEntry, OpenProjectKeyOutcome,
@@ -96,6 +105,12 @@ pub use project_panel::{
 pub use update_modal::{
     UpdateBannerAction, UpdateFailureKind, UpdateHostCommand, UpdateHostSink, UpdateKeyOutcome,
     UpdateModalButton, UpdateModalModel, UpdateUiState, format_bytes,
+};
+pub use worktree_bar::{
+    FinishOperationResult, NewTaskField, NewTaskKeyOutcome, NewTaskWorktreeModal,
+    WorktreeAccentSlot, WorktreeAgentStatus, WorktreeBarItem, WorktreeBarLayoutMetrics,
+    WorktreeBarSnapshot, WorktreeHostCommand, WorktreeHostSink, WorktreeItemMenuAction,
+    WorktreeTopBarModel,
 };
 
 use crate::app_menu::{OpenSettings, SearchEverywhere};
@@ -715,6 +730,16 @@ pub struct WorkspaceShell {
     recent_projects: Vec<kova_core::RecentProject>,
     /// Open titlebar project dropdown (`KOVA-065`).
     project_dropdown: Option<ProjectDropdownState>,
+    /// Single-row 44px project worktree top bar model (`KOVA-097`).
+    worktree_bar: WorktreeTopBarModel,
+    /// Global cross-project `Blocked` agent queue (`⌘J`, `KOVA-097`).
+    blocked_queue: BlockedQueueModel,
+    /// `Finish` popover and `KOVA-093` confirmation state (`KOVA-097`).
+    finish_menu: FinishMenuModel,
+    /// `+ Task` (`⌘N`) new worktree modal (`KOVA-097`).
+    new_task_modal: Option<NewTaskWorktreeModal>,
+    /// Host callback routing worktree top-bar, blocked queue, and finish actions (`KOVA-097`).
+    worktree_host_sink: Option<WorktreeHostSink>,
     /// Bounds of the titlebar project pill captured at paint (dropdown anchor).
     project_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Settings overlay state, created lazily on the first `Cmd+,` (`KOVA-029`).
@@ -1011,6 +1036,11 @@ impl WorkspaceShell {
             project_host_sink: None,
             recent_projects: Vec::new(),
             project_dropdown: None,
+            worktree_bar: WorktreeTopBarModel::new(),
+            blocked_queue: BlockedQueueModel::new(),
+            finish_menu: FinishMenuModel::new(),
+            new_task_modal: None,
+            worktree_host_sink: None,
             project_pill_bounds: Rc::new(Cell::new(None)),
             settings_view: None,
             settings_open: false,
@@ -3499,6 +3529,15 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) -> bool {
         if self.handle_project_dropdown_key(keystroke, window, cx) {
+            return true;
+        }
+        if self.handle_new_task_modal_key(keystroke, window, cx) {
+            return true;
+        }
+        if self.handle_blocked_queue_key(keystroke, window, cx) {
+            return true;
+        }
+        if self.handle_finish_menu_key(keystroke, window, cx) {
             return true;
         }
         if self.handle_git_prompt_key(keystroke, window, cx) {
@@ -8709,6 +8748,8 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::run_context_menu_action))
             .on_action(cx.listener(Self::run_all_tests_menu_action))
             .on_action(cx.listener(Self::stop_run_menu_action))
+            .on_action(cx.listener(Self::new_task_worktree_action))
+            .on_action(cx.listener(Self::open_blocked_queue_action))
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::handle_key_capture))
             .on_key_down(cx.listener(Self::handle_key_down))
@@ -8727,6 +8768,7 @@ impl Render for WorkspaceShell {
                 this.handle_hover_doc_outside_click(event, cx);
                 this.handle_parameter_info_outside_click(event, cx);
                 this.handle_project_overlay_outside_click(event, window, cx);
+                this.handle_worktree_bar_outside_click(event, cx);
                 this.close_tab_bar_run_dropdown();
                 if this.build_menu_open {
                     this.build_menu_open = false;
@@ -8734,6 +8776,7 @@ impl Render for WorkspaceShell {
                 }
             }))
             .child(self.render_titlebar(p, cx))
+            .child(self.render_worktree_bar(p, cx))
             .child(workspace);
         self.attach_overlays(root, p, settings_overlay, cx)
     }
@@ -8783,6 +8826,7 @@ impl WorkspaceShell {
             Some(overlay) => root.child(overlay),
             None => root,
         };
+        let root = self.attach_worktree_overlays(root, p, cx);
         let root = match self.render_tab_bar_run_dropdown_overlay(p, cx) {
             Some(overlay) => root.child(overlay),
             None => root,

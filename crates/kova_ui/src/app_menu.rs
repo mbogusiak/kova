@@ -63,6 +63,10 @@ gpui::actions!(
         RunAllTests,
         /// Stops the active build, test run, or debug session.
         StopRun,
+        /// Opens the `+ Task` new worktree modal (`⌘N` / `Ctrl+N`, `KOVA-097`).
+        NewTaskWorktree,
+        /// Opens the global cross-project `Blocked` agent queue (`⌘J` / `Ctrl+J`, `KOVA-097`).
+        OpenBlockedQueue,
         /// Placeholder item of an empty `Recent Projects` submenu (never handled → disabled).
         NoRecentProjects,
     ]
@@ -98,6 +102,8 @@ pub fn app_menus(recent: &[RecentProject]) -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Save", Save),
                 MenuItem::action("Close Tab", CloseTab),
+                MenuItem::separator(),
+                MenuItem::action("New Task Worktree…", NewTaskWorktree),
             ],
         },
         Menu {
@@ -119,6 +125,7 @@ pub fn app_menus(recent: &[RecentProject]) -> Vec<Menu> {
                 MenuItem::action("Toggle Project Tree", ToggleProjectTree),
                 MenuItem::action("Toggle Terminal", ToggleTerminal),
                 MenuItem::action("Toggle Git", ToggleGit),
+                MenuItem::action("Blocked Queue", OpenBlockedQueue),
                 MenuItem::separator(),
                 MenuItem::action("Focus Mode", ToggleFocusMode),
             ],
@@ -261,6 +268,8 @@ pub fn menu_key_bindings(platform: Platform) -> Vec<KeyBinding> {
             BuildProject,
             workspace,
         ),
+        KeyBinding::new(&format!("{primary}-n"), NewTaskWorktree, workspace),
+        KeyBinding::new(&format!("{primary}-j"), OpenBlockedQueue, workspace),
     ]);
     bindings
 }
@@ -327,7 +336,9 @@ mod tests {
                 "Recent Projects ▸",
                 "-",
                 "Save",
-                "Close Tab"
+                "Close Tab",
+                "-",
+                "New Task Worktree…"
             ]
         );
         assert_eq!(
@@ -342,6 +353,7 @@ mod tests {
                 "Toggle Project Tree",
                 "Toggle Terminal",
                 "Toggle Git",
+                "Blocked Queue",
                 "-",
                 "Focus Mode"
             ]
@@ -438,10 +450,14 @@ mod tests {
         assert_eq!(find(&mac, "kova_menu::ToggleGit"), "cmd-9");
         assert_eq!(find(&mac, "kova_menu::ToggleFocusMode"), "ctrl-alt-z");
         assert_eq!(find(&mac, "kova_menu::BuildProject"), "cmd-f9");
+        assert_eq!(find(&mac, "kova_menu::NewTaskWorktree"), "cmd-n");
+        assert_eq!(find(&mac, "kova_menu::OpenBlockedQueue"), "cmd-j");
 
         let linux = keys(Platform::Linux);
         assert_eq!(find(&linux, "kova_menu::CloseTab"), "ctrl-f4");
         assert_eq!(find(&linux, "kova_menu::BuildProject"), "ctrl-f9");
+        assert_eq!(find(&linux, "kova_menu::NewTaskWorktree"), "ctrl-n");
+        assert_eq!(find(&linux, "kova_menu::OpenBlockedQueue"), "ctrl-j");
         assert!(linux.iter().all(|(action, _)| {
             !matches!(
                 action.as_str(),

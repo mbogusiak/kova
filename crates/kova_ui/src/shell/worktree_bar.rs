@@ -1,0 +1,1425 @@
+//! Single-row 44px project worktree top bar, item menu, and `+ Task` modal (`KOVA-097`).
+//!
+//! Layout invariants:
+//! - Always renders as a single horizontal row of fixed height [`WORKTREE_BAR_HEIGHT_PX`] (`44.0px`)
+//!   with `flex_nowrap` — never wraps onto a second row.
+//! - `main BASE` is always at index `0`, always visible, default active, and non-removable.
+//! - Snapshots from a different `ProjectId` than the active window project are rejected to prevent
+//!   cross-project data mixing during rapid switches.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    ClickEvent, Context, Div, FontWeight, InteractiveElement as _, Keystroke, MouseButton,
+    MouseDownEvent, ParentElement as _, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px,
+};
+use kova_config::redact_sensitive_text;
+use kova_core::{ProjectId, WorktreeId};
+use kova_theme::{RgbaColor, StatusState, StatusTokens, WorktreeSlot, WorktreeTokens};
+
+use super::finish_menu::FinishActionKind;
+use super::{Palette, WorkspaceShell};
+use crate::dock::focus::{TITLEBAR_HEIGHT_PX, WORKTREE_BAR_HEIGHT_PX};
+use crate::theme::{KovaTheme, hsla_from_rgba};
+
+/// Estimated minimum width of one worktree pill used for single-row overflow calculation.
+const ESTIMATED_ITEM_WIDTH_PX: f32 = 168.0;
+/// Reserved width on the right side of the top bar (`+ Task`, `Blocked`, `Finish`).
+const RIGHT_CONTROLS_RESERVED_WIDTH_PX: f32 = 280.0;
+
+/// Stable non-alarming color slot for a worktree identity line (`KOVA-095`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorktreeAccentSlot {
+    /// Primary `main BASE` checkout (`#64748B`).
+    Main,
+    /// First linked worktree slot (`#6366F1`).
+    Wt1,
+    /// Second linked worktree slot (`#14B8A6`).
+    Wt2,
+    /// Third linked worktree slot (`#8B5CF6`).
+    Wt3,
+    /// Fourth linked worktree slot (`#0EA5E9`).
+    Wt4,
+}
+
+impl WorktreeAccentSlot {
+    /// Converts this UI accent slot to the `kova_theme` [`WorktreeSlot`].
+    #[must_use]
+    pub const fn to_theme_slot(self) -> WorktreeSlot {
+        match self {
+            Self::Main => WorktreeSlot::Main,
+            Self::Wt1 => WorktreeSlot::Wt1,
+            Self::Wt2 => WorktreeSlot::Wt2,
+            Self::Wt3 => WorktreeSlot::Wt3,
+            Self::Wt4 => WorktreeSlot::Wt4,
+        }
+    }
+
+    /// Resolves this slot to its stable cool [`RgbaColor`] from [`WorktreeTokens`].
+    #[must_use]
+    pub const fn color(self, tokens: &WorktreeTokens) -> RgbaColor {
+        tokens.indicator(self.to_theme_slot()).color
+    }
+
+    /// Deterministically assigns a linked worktree slot (`Wt1..=Wt4`) for 0-based linked index.
+    #[must_use]
+    pub const fn for_linked_index(linked_index: usize) -> Self {
+        match linked_index % 4 {
+            0 => Self::Wt1,
+            1 => Self::Wt2,
+            2 => Self::Wt3,
+            _ => Self::Wt4,
+        }
+    }
+}
+
+/// Agent / session status displayed on a worktree top-bar item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WorktreeAgentStatus {
+    /// No active agent work; idle.
+    #[default]
+    Idle,
+    /// Agent is actively working (`#3B82F6`).
+    Working,
+    /// Agent is blocked waiting for human review (`#E5A00D`).
+    Blocked,
+    /// Agent finished and is ready (`#3FB950`).
+    Ready,
+    /// Agent or worktree reported an error (`#E05252`).
+    Error,
+    /// Herdr core or provider is unavailable.
+    Unavailable,
+}
+
+impl WorktreeAgentStatus {
+    /// Compact single-character status glyph shown in the worktree pill.
+    #[must_use]
+    pub const fn glyph(self) -> &'static str {
+        match self {
+            Self::Idle => "○",
+            Self::Working => "●",
+            Self::Blocked => "▲",
+            Self::Ready => "✓",
+            Self::Error => "✕",
+            Self::Unavailable => "◌",
+        }
+    }
+
+    /// Human-readable status label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Working => "Working",
+            Self::Blocked => "Blocked",
+            Self::Ready => "Ready",
+            Self::Error => "Error",
+            Self::Unavailable => "Unavailable",
+        }
+    }
+
+    /// Resolves this status to its semantic [`RgbaColor`] using `KOVA-095` [`StatusTokens`].
+    #[must_use]
+    pub const fn color(self, status: &StatusTokens, muted: RgbaColor) -> RgbaColor {
+        match self {
+            Self::Blocked => status.color_for(StatusState::Blocked),
+            Self::Error => status.color_for(StatusState::Error),
+            Self::Ready => status.color_for(StatusState::Ready),
+            Self::Working => status.color_for(StatusState::Working),
+            Self::Idle | Self::Unavailable => muted,
+        }
+    }
+}
+
+/// One worktree entry displayed in the single-row top bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "flat snapshot DTO mirroring independent Git and agent flags"
+)]
+pub struct WorktreeBarItem {
+    /// Owning project identity.
+    pub project_id: ProjectId,
+    /// Stable worktree identity.
+    pub worktree_id: WorktreeId,
+    /// Whether this item is the primary `main BASE` checkout (always index `0`, non-removable).
+    pub is_main_base: bool,
+    /// Stable 2px accent line slot.
+    pub accent: WorktreeAccentSlot,
+    /// Checked-out branch or detached head label.
+    pub branch: String,
+    /// Compact agent/provider glyph shown before the status glyph.
+    pub agent_glyph: &'static str,
+    /// Current agent lifecycle status.
+    pub status: WorktreeAgentStatus,
+    /// Number of modified/untracked files in this worktree.
+    pub changed_count: usize,
+    /// Whether the worktree has uncommitted or untracked changes.
+    pub is_dirty: bool,
+    /// Whether the Git worktree is locked.
+    pub is_locked: bool,
+    /// Whether an agent session is currently running/working in this worktree.
+    pub has_running_agent: bool,
+    /// Optional physical root path (used by `Copy Path` in the item menu).
+    pub root_path: Option<PathBuf>,
+    /// Redacted preview of dirty file paths for `KOVA-093` confirmation dialogs.
+    pub dirty_preview: Vec<String>,
+}
+
+/// Per-project snapshot delivered from `kova_app` to [`WorktreeTopBarModel`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeBarSnapshot {
+    /// Owning project identity (must match the shell's active project).
+    pub project_id: ProjectId,
+    /// Currently active worktree identity for this project.
+    pub active_worktree_id: WorktreeId,
+    /// Worktree entries (`main BASE` is normalized to index `0`).
+    pub items: Vec<WorktreeBarItem>,
+}
+
+/// Single-row geometry metrics computed by [`WorktreeTopBarModel::layout_metrics`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorktreeBarLayoutMetrics {
+    /// Fixed height of the worktree top bar (`44.0px`).
+    pub height_px: f32,
+    /// Number of rendered rows (always `1`).
+    pub row_count: usize,
+    /// Total number of worktree items in the row.
+    pub item_count: usize,
+    /// Whether horizontal scrolling/clipping is active to preserve the single-row invariant.
+    pub horizontal_overflow: bool,
+}
+
+/// Context-menu action for a single worktree item in the top bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeItemMenuAction {
+    /// Switch active worktree to this item.
+    Switch,
+    /// Open or focus the worktree's terminal/agent session.
+    OpenTerminalAgent,
+    /// Copy the worktree root path to the clipboard.
+    CopyPath,
+    /// Open the `Finish` menu for this worktree.
+    Finish,
+    /// Remove this linked worktree (disabled on `main BASE` and locked worktrees).
+    Remove,
+}
+
+impl WorktreeItemMenuAction {
+    /// Human-readable label shown in the item context menu.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Switch => "Switch to Worktree",
+            Self::OpenTerminalAgent => "Open Terminal / Agent",
+            Self::CopyPath => "Copy Path",
+            Self::Finish => "Finish…",
+            Self::Remove => "Remove Worktree…",
+        }
+    }
+}
+
+/// Commands emitted by the worktree top bar, blocked queue, and finish menu to `kova_app`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeHostCommand {
+    /// Switch the active worktree for `project_id`.
+    SelectWorktree {
+        /// Owning project identity.
+        project_id: ProjectId,
+        /// Target worktree identity.
+        worktree_id: WorktreeId,
+    },
+    /// Create a new linked task worktree (`+ Task` / `⌘N`).
+    CreateTaskWorktree {
+        /// Owning project identity.
+        project_id: ProjectId,
+        /// New branch short name.
+        branch: String,
+        /// Optional base ref (defaults to `HEAD` / `main`).
+        base: Option<String>,
+        /// Optional agent provider label.
+        agent_provider: Option<String>,
+    },
+    /// Focus or open the terminal/agent pane for a worktree.
+    OpenWorktreeTerminal {
+        /// Owning project identity.
+        project_id: ProjectId,
+        /// Target worktree identity.
+        worktree_id: WorktreeId,
+    },
+    /// Activate a blocked agent cross-project (`⌘J` queue). Never sends automatic `Y/N`.
+    ActivateBlockedTarget {
+        /// Target project identity.
+        project_id: ProjectId,
+        /// Target worktree identity.
+        worktree_id: WorktreeId,
+        /// Target Herdr session identifier.
+        session_id: String,
+    },
+    /// Execute a `Finish` action (PR, Local Merge, or Cleanup) under `KOVA-093` confirmation rules.
+    ExecuteFinish {
+        /// Owning project identity.
+        project_id: ProjectId,
+        /// Target worktree identity.
+        worktree_id: WorktreeId,
+        /// Selected finish operation.
+        kind: FinishActionKind,
+        /// `true` only after explicit user confirmation of dirty/destructive state.
+        confirm_dirty: bool,
+    },
+}
+
+/// Host callback receiving [`WorktreeHostCommand`] actions from [`WorkspaceShell`].
+pub type WorktreeHostSink = Arc<dyn Fn(WorktreeHostCommand) + Send + Sync>;
+
+/// Result of a finish operation reported back from `kova_app`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishOperationResult {
+    /// Owning project identity.
+    pub project_id: ProjectId,
+    /// Target worktree identity.
+    pub worktree_id: WorktreeId,
+    /// Executed finish action kind.
+    pub kind: FinishActionKind,
+    /// Whether the operation succeeded.
+    pub succeeded: bool,
+    /// Redacted status or error message for UI display.
+    pub message: String,
+}
+
+/// Headless model for the single-row 44px project worktree top bar.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreeTopBarModel {
+    current_project_id: Option<ProjectId>,
+    active_worktree_id: Option<WorktreeId>,
+    items: Vec<WorktreeBarItem>,
+    open_item_menu: Option<WorktreeId>,
+    last_finish_banner: Option<(bool, String)>,
+}
+
+impl WorktreeTopBarModel {
+    /// Creates an empty worktree top-bar model.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            current_project_id: None,
+            active_worktree_id: None,
+            items: Vec::new(),
+            open_item_menu: None,
+            last_finish_banner: None,
+        }
+    }
+
+    /// Returns the currently bound project identity, if any.
+    #[must_use]
+    pub const fn current_project_id(&self) -> Option<&ProjectId> {
+        self.current_project_id.as_ref()
+    }
+
+    /// Returns the currently active worktree identity, if any.
+    #[must_use]
+    pub const fn active_worktree_id(&self) -> Option<&WorktreeId> {
+        self.active_worktree_id.as_ref()
+    }
+
+    /// Returns all worktree items in display order (`main BASE` is always at index `0`).
+    #[must_use]
+    pub fn items(&self) -> &[WorktreeBarItem] {
+        &self.items
+    }
+
+    /// Returns the currently active [`WorktreeBarItem`], if any.
+    #[must_use]
+    pub fn active_item(&self) -> Option<&WorktreeBarItem> {
+        let active = self.active_worktree_id.as_ref()?;
+        self.items
+            .iter()
+            .find(|item| &item.worktree_id == active)
+            .or_else(|| self.items.first())
+    }
+
+    /// Returns the worktree whose item menu (`⋯`) is currently open, if any.
+    #[must_use]
+    pub const fn open_item_menu(&self) -> Option<&WorktreeId> {
+        self.open_item_menu.as_ref()
+    }
+
+    /// Returns the latest redacted finish status message `(succeeded, message)`, if any.
+    #[must_use]
+    pub fn last_finish_banner(&self) -> Option<(bool, &str)> {
+        self.last_finish_banner
+            .as_ref()
+            .map(|(ok, msg)| (*ok, msg.as_str()))
+    }
+
+    /// Switches the bound project, clearing stale items and closing any open item menu.
+    ///
+    /// Returns `true` when the active project actually changed.
+    pub fn set_project(&mut self, project_id: ProjectId) -> bool {
+        if self.current_project_id.as_ref() == Some(&project_id) {
+            return false;
+        }
+        self.current_project_id = Some(project_id);
+        self.active_worktree_id = None;
+        self.items.clear();
+        self.open_item_menu = None;
+        self.last_finish_banner = None;
+        true
+    }
+
+    /// Applies a [`WorktreeBarSnapshot`] for the current project.
+    ///
+    /// Returns `false` and ignores the snapshot if it belongs to a different project than
+    /// `self.current_project_id` (prevents stale cross-project overwrites).
+    ///
+    /// Always guarantees:
+    /// - `main BASE` is placed at index `0` with [`WorktreeAccentSlot::Main`],
+    /// - linked worktrees keep deterministic cool slots (`Wt1..=Wt4`),
+    /// - `dirty_preview` entries are redacted via [`redact_sensitive_text`],
+    /// - `active_worktree_id` falls back to `items[0]` (`main BASE`) if missing.
+    pub fn apply_snapshot(&mut self, snapshot: WorktreeBarSnapshot) -> bool {
+        if let Some(current) = &self.current_project_id
+            && current != &snapshot.project_id
+        {
+            return false;
+        }
+        self.current_project_id = Some(snapshot.project_id.clone());
+
+        let mut main_items = Vec::new();
+        let mut linked_items = Vec::new();
+        for mut item in snapshot.items {
+            item.dirty_preview = item
+                .dirty_preview
+                .into_iter()
+                .map(|line| redact_sensitive_text(&line))
+                .collect();
+            if item.is_main_base {
+                item.accent = WorktreeAccentSlot::Main;
+                main_items.push(item);
+            } else {
+                linked_items.push(item);
+            }
+        }
+
+        for (idx, item) in linked_items.iter_mut().enumerate() {
+            if item.accent == WorktreeAccentSlot::Main {
+                item.accent = WorktreeAccentSlot::for_linked_index(idx);
+            }
+        }
+
+        main_items.extend(linked_items);
+        self.items = main_items;
+
+        let active_exists = self
+            .items
+            .iter()
+            .any(|item| item.worktree_id == snapshot.active_worktree_id);
+        self.active_worktree_id = if active_exists {
+            Some(snapshot.active_worktree_id)
+        } else {
+            self.items.first().map(|item| item.worktree_id.clone())
+        };
+
+        if let Some(menu_id) = &self.open_item_menu
+            && !self.items.iter().any(|item| &item.worktree_id == menu_id)
+        {
+            self.open_item_menu = None;
+        }
+        true
+    }
+
+    /// Records a [`FinishOperationResult`] if it belongs to the current project.
+    pub fn apply_finish_result(&mut self, result: &FinishOperationResult) -> bool {
+        if let Some(current) = &self.current_project_id
+            && current != &result.project_id
+        {
+            return false;
+        }
+        let redacted = redact_sensitive_text(&result.message);
+        self.last_finish_banner = Some((result.succeeded, redacted));
+        true
+    }
+
+    /// Toggles the per-item context menu (`⋯`) for `worktree_id`.
+    pub fn toggle_item_menu(&mut self, worktree_id: WorktreeId) {
+        if self.open_item_menu.as_ref() == Some(&worktree_id) {
+            self.open_item_menu = None;
+        } else if self
+            .items
+            .iter()
+            .any(|item| item.worktree_id == worktree_id)
+        {
+            self.open_item_menu = Some(worktree_id);
+        }
+    }
+
+    /// Closes any open per-item context menu.
+    pub fn close_item_menu(&mut self) {
+        self.open_item_menu = None;
+    }
+
+    /// Returns the enabled/disabled actions for the item menu of `worktree_id`.
+    #[must_use]
+    pub fn item_menu_actions(
+        &self,
+        worktree_id: &WorktreeId,
+    ) -> Vec<(WorktreeItemMenuAction, bool)> {
+        let Some(item) = self.items.iter().find(|i| &i.worktree_id == worktree_id) else {
+            return Vec::new();
+        };
+        let can_copy = item.root_path.is_some();
+        let can_finish = !item.is_main_base;
+        let can_remove = !item.is_main_base && !item.is_locked;
+        vec![
+            (WorktreeItemMenuAction::Switch, true),
+            (WorktreeItemMenuAction::OpenTerminalAgent, true),
+            (WorktreeItemMenuAction::CopyPath, can_copy),
+            (WorktreeItemMenuAction::Finish, can_finish),
+            (WorktreeItemMenuAction::Remove, can_remove),
+        ]
+    }
+
+    /// Computes single-row layout metrics for `viewport_width_px`.
+    ///
+    /// Always reports `height_px == WORKTREE_BAR_HEIGHT_PX` (`44.0`) and `row_count == 1`
+    /// regardless of item count or viewport width.
+    #[must_use]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "worktree item count is small (< 100), exact in f32"
+    )]
+    pub fn layout_metrics(&self, viewport_width_px: f32) -> WorktreeBarLayoutMetrics {
+        let available = (viewport_width_px - RIGHT_CONTROLS_RESERVED_WIDTH_PX).max(0.0);
+        let needed = (self.items.len() as f32) * ESTIMATED_ITEM_WIDTH_PX;
+        WorktreeBarLayoutMetrics {
+            height_px: WORKTREE_BAR_HEIGHT_PX,
+            row_count: 1,
+            item_count: self.items.len(),
+            horizontal_overflow: needed > available,
+        }
+    }
+}
+
+/// Active input field inside [`NewTaskWorktreeModal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NewTaskField {
+    /// Branch short name (e.g. `feat/KOVA-097-task`).
+    #[default]
+    Branch,
+    /// Optional base revision (e.g. `main`).
+    BaseRef,
+}
+
+/// Result of feeding one key to [`NewTaskWorktreeModal::handle_key`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewTaskKeyOutcome {
+    /// `Esc`: close the modal without creating a worktree.
+    Close,
+    /// `Enter` with a valid branch name: emit [`WorktreeHostCommand::CreateTaskWorktree`].
+    Submit(WorktreeHostCommand),
+    /// Key was consumed (text input, backspace, field switch, or validation error shown).
+    Consumed,
+    /// Key ignored.
+    Ignored,
+}
+
+/// Headless state for the `+ Task` (`⌘N`) modal dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTaskWorktreeModal {
+    /// Target project for the new linked worktree.
+    pub project_id: ProjectId,
+    /// Proposed branch name.
+    pub branch: String,
+    /// Optional base revision (empty means repository `HEAD` / default base).
+    pub base_ref: String,
+    /// Optional agent provider label (e.g. `"claude"`, `"codex"`, `"gemini"`).
+    pub agent_provider: Option<String>,
+    /// Currently focused input field.
+    pub active_field: NewTaskField,
+    /// Inline validation error, if any.
+    pub error: Option<String>,
+}
+
+impl NewTaskWorktreeModal {
+    /// Opens a fresh `+ Task` modal for `project_id`.
+    #[must_use]
+    pub fn new(project_id: ProjectId, default_base: Option<String>) -> Self {
+        Self {
+            project_id,
+            branch: String::new(),
+            base_ref: default_base.unwrap_or_else(|| "main".to_owned()),
+            agent_provider: None,
+            active_field: NewTaskField::Branch,
+            error: None,
+        }
+    }
+
+    /// Validates the form and builds [`WorktreeHostCommand::CreateTaskWorktree`].
+    ///
+    /// # Errors
+    /// Returns a validation error message when the branch name is empty or invalid for Git.
+    pub fn try_submit(&mut self) -> Result<WorktreeHostCommand, String> {
+        let branch = self.branch.trim();
+        if branch.is_empty() {
+            let msg = "Branch name is required".to_owned();
+            self.error = Some(msg.clone());
+            return Err(msg);
+        }
+        if branch.contains(char::is_whitespace)
+            || branch.contains("..")
+            || branch.starts_with('-')
+            || branch.ends_with('/')
+            || branch.starts_with('/')
+        {
+            let msg = "Invalid Git branch name".to_owned();
+            self.error = Some(msg.clone());
+            return Err(msg);
+        }
+        let base_trimmed = self.base_ref.trim();
+        let base = if base_trimmed.is_empty() {
+            None
+        } else {
+            Some(base_trimmed.to_owned())
+        };
+        self.error = None;
+        Ok(WorktreeHostCommand::CreateTaskWorktree {
+            project_id: self.project_id.clone(),
+            branch: branch.to_owned(),
+            base,
+            agent_provider: self.agent_provider.clone(),
+        })
+    }
+
+    /// Handles a keyboard event inside the `+ Task` modal.
+    pub fn handle_key(&mut self, key: &str, key_char: Option<&str>) -> NewTaskKeyOutcome {
+        match key {
+            "escape" => NewTaskKeyOutcome::Close,
+            "enter" => match self.try_submit() {
+                Ok(cmd) => NewTaskKeyOutcome::Submit(cmd),
+                Err(_) => NewTaskKeyOutcome::Consumed,
+            },
+            "tab" => {
+                self.active_field = match self.active_field {
+                    NewTaskField::Branch => NewTaskField::BaseRef,
+                    NewTaskField::BaseRef => NewTaskField::Branch,
+                };
+                NewTaskKeyOutcome::Consumed
+            }
+            "backspace" => {
+                let target = match self.active_field {
+                    NewTaskField::Branch => &mut self.branch,
+                    NewTaskField::BaseRef => &mut self.base_ref,
+                };
+                target.pop();
+                self.error = None;
+                NewTaskKeyOutcome::Consumed
+            }
+            _ => {
+                if let Some(ch) = key_char
+                    && !ch.is_empty()
+                    && !ch.chars().any(char::is_control)
+                {
+                    let target = match self.active_field {
+                        NewTaskField::Branch => &mut self.branch,
+                        NewTaskField::BaseRef => &mut self.base_ref,
+                    };
+                    target.push_str(ch);
+                    self.error = None;
+                    NewTaskKeyOutcome::Consumed
+                } else {
+                    NewTaskKeyOutcome::Ignored
+                }
+            }
+        }
+    }
+}
+
+impl WorkspaceShell {
+    /// Installs the host callback handling worktree top bar, blocked queue, and finish actions.
+    pub fn set_worktree_host_sink(&mut self, sink: WorktreeHostSink) {
+        self.worktree_host_sink = Some(sink);
+    }
+
+    /// Returns a read-only reference to the worktree top-bar model.
+    #[must_use]
+    pub const fn worktree_top_bar(&self) -> &WorktreeTopBarModel {
+        &self.worktree_bar
+    }
+
+    /// Emits a [`WorktreeHostCommand`] if a host sink is attached.
+    pub(crate) fn emit_worktree_command(&self, command: WorktreeHostCommand) {
+        if let Some(sink) = &self.worktree_host_sink {
+            sink(command);
+        }
+    }
+
+    /// Switches the top-bar/popover context to `project_id`, closing open worktree popovers and
+    /// clearing any pending `FinishConfirmation` so state never leaks across projects.
+    pub fn switch_worktree_bar_project(
+        &mut self,
+        project_id: ProjectId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.worktree_bar.set_project(project_id) {
+            self.finish_menu.reset();
+            self.new_task_modal = None;
+            cx.notify();
+        }
+    }
+
+    /// Applies a per-project [`WorktreeBarSnapshot`] to the top bar, rejecting stale snapshots
+    /// from another project.
+    pub fn apply_worktree_bar_snapshot(
+        &mut self,
+        snapshot: WorktreeBarSnapshot,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let applied = self.worktree_bar.apply_snapshot(snapshot);
+        if applied {
+            cx.notify();
+        }
+        applied
+    }
+
+    /// Applies a [`FinishOperationResult`] from `kova_app`.
+    pub fn apply_finish_result(
+        &mut self,
+        result: &FinishOperationResult,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.worktree_bar.apply_finish_result(result) {
+            cx.notify();
+        }
+    }
+
+    /// Attaches the worktree top-bar popovers, blocked queue, finish menu, and `+ Task` modal.
+    pub(crate) fn attach_worktree_overlays(
+        &self,
+        root: Div,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> Div {
+        let root = match self.render_worktree_item_menu_overlay(p, cx) {
+            Some(overlay) => root.child(overlay),
+            None => root,
+        };
+        let root = match self.render_finish_menu_overlay(p, cx) {
+            Some(overlay) => root.child(overlay),
+            None => root,
+        };
+        let root = match self.render_blocked_queue_overlay(p, cx) {
+            Some(overlay) => root.child(overlay),
+            None => root,
+        };
+        match self.render_new_task_modal_overlay(p, cx) {
+            Some(overlay) => root.child(overlay),
+            None => root,
+        }
+    }
+
+    /// Opens the `+ Task` (`⌘N`) modal for the active project.
+    pub(crate) fn open_new_task_modal(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(project_id) = self
+            .worktree_bar
+            .current_project_id()
+            .cloned()
+            .or_else(|| self.active_worktree.as_ref().map(|k| k.project_id.clone()))
+        else {
+            return;
+        };
+        let default_base = self
+            .worktree_bar
+            .items()
+            .first()
+            .map(|item| item.branch.clone());
+        self.worktree_bar.close_item_menu();
+        self.finish_menu.close();
+        self.blocked_queue.close();
+        self.new_task_modal = Some(NewTaskWorktreeModal::new(project_id, default_base));
+        cx.notify();
+    }
+
+    /// GPUI action handler for `⌘N` / `Ctrl+N` (`+ Task`).
+    pub(super) fn new_task_worktree_action(
+        &mut self,
+        _: &crate::app_menu::NewTaskWorktree,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.open_new_task_modal(cx);
+    }
+
+    /// GPUI action handler for `⌘J` / `Ctrl+J` (`Blocked Queue`).
+    pub(super) fn open_blocked_queue_action(
+        &mut self,
+        _: &crate::app_menu::OpenBlockedQueue,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.toggle_blocked_queue(cx);
+    }
+
+    /// Handles keyboard input while the `+ Task` modal is open.
+    pub(crate) fn handle_new_task_modal_key(
+        &mut self,
+        keystroke: &Keystroke,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let Some(modal) = &mut self.new_task_modal else {
+            return false;
+        };
+        if keystroke.modifiers.platform || keystroke.modifiers.control || keystroke.modifiers.alt {
+            if keystroke.key.as_str() == "escape" {
+                self.new_task_modal = None;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return true;
+        }
+        match modal.handle_key(keystroke.key.as_str(), keystroke.key_char.as_deref()) {
+            NewTaskKeyOutcome::Close => {
+                self.new_task_modal = None;
+                cx.stop_propagation();
+                cx.notify();
+                true
+            }
+            NewTaskKeyOutcome::Submit(cmd) => {
+                self.new_task_modal = None;
+                self.emit_worktree_command(cmd);
+                cx.stop_propagation();
+                cx.notify();
+                true
+            }
+            NewTaskKeyOutcome::Consumed => {
+                cx.stop_propagation();
+                cx.notify();
+                true
+            }
+            NewTaskKeyOutcome::Ignored => {
+                cx.stop_propagation();
+                true
+            }
+        }
+    }
+
+    /// Closes worktree top-bar popovers on outside click.
+    pub(crate) fn handle_worktree_bar_outside_click(
+        &mut self,
+        _event: &MouseDownEvent,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let mut changed = false;
+        if self.worktree_bar.open_item_menu().is_some() {
+            self.worktree_bar.close_item_menu();
+            changed = true;
+        }
+        if self.finish_menu.is_open() && self.finish_menu.confirmation().is_none() {
+            self.finish_menu.close();
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Renders the single-row 44px worktree top bar directly below the title bar.
+    pub(crate) fn render_worktree_bar(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
+        let theme = cx.global::<KovaTheme>();
+        let mut items_row = div()
+            .id("worktree-bar-items")
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .flex()
+            .flex_row()
+            .flex_nowrap()
+            .items_center()
+            .gap(px(6.0))
+            .overflow_x_scroll();
+
+        if self.worktree_bar.items().is_empty() {
+            items_row = items_row.child(
+                div()
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .bg(p.island)
+                    .flex()
+                    .flex_row()
+                    .flex_nowrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .w(px(2.0))
+                            .h(px(16.0))
+                            .rounded(px(1.0))
+                            .bg(hsla_from_rgba(theme.worktree().main)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child("main BASE"),
+                    ),
+            );
+        } else {
+            for (idx, item) in self.worktree_bar.items().iter().enumerate() {
+                items_row = items_row.child(self.render_worktree_pill(idx, item, p, cx));
+            }
+        }
+
+        div()
+            .w_full()
+            .h(px(WORKTREE_BAR_HEIGHT_PX))
+            .px(px(12.0))
+            .flex()
+            .flex_row()
+            .flex_nowrap()
+            .items_center()
+            .gap(px(10.0))
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .child(items_row)
+            .child(self.render_worktree_right_controls(p, cx))
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "declarative GPUI worktree pill builder"
+    )]
+    fn render_worktree_pill(
+        &self,
+        idx: usize,
+        item: &WorktreeBarItem,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> Stateful<Div> {
+        let theme = cx.global::<KovaTheme>();
+        let is_active = self.worktree_bar.active_worktree_id() == Some(&item.worktree_id);
+        let accent_color = hsla_from_rgba(item.accent.color(theme.worktree()));
+        let status_color = hsla_from_rgba(item.status.color(theme.status(), theme.text().muted));
+        let project_id = item.project_id.clone();
+        let worktree_id = item.worktree_id.clone();
+        let menu_wt_id = item.worktree_id.clone();
+        let label = if item.is_main_base {
+            format!("{} BASE", item.branch)
+        } else {
+            item.branch.clone()
+        };
+
+        let mut pill = div()
+            .id(("worktree-pill", idx))
+            .flex_shrink_0()
+            .h(px(30.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if is_active {
+                accent_color
+            } else {
+                p.border_subtle
+            })
+            .bg(if is_active { p.active } else { p.island })
+            .hover(move |style| style.bg(p.hover))
+            .flex()
+            .flex_row()
+            .flex_nowrap()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                this.worktree_bar.close_item_menu();
+                this.emit_worktree_command(WorktreeHostCommand::SelectWorktree {
+                    project_id: project_id.clone(),
+                    worktree_id: worktree_id.clone(),
+                });
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(2.0))
+                    .h(px(16.0))
+                    .rounded(px(1.0))
+                    .bg(accent_color),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(p.text_secondary)
+                    .child(item.agent_glyph),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(status_color)
+                    .child(item.status.glyph()),
+            )
+            .child(
+                div()
+                    .max_w(px(160.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(12.0))
+                    .font_weight(if is_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(p.text_primary)
+                    .child(label),
+            );
+
+        if item.changed_count > 0 {
+            pill = pill.child(
+                div()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(p.input)
+                    .text_size(px(10.0))
+                    .text_color(hsla_from_rgba(theme.status().working_modified_active_tool))
+                    .child(item.changed_count.to_string()),
+            );
+        }
+
+        pill.child(
+            div()
+                .id(("worktree-pill-menu", idx))
+                .px(px(4.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .text_size(px(11.0))
+                .text_color(p.text_muted)
+                .hover(move |style| style.bg(p.hover).text_color(p.text_primary))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    this.finish_menu.close();
+                    this.worktree_bar.toggle_item_menu(menu_wt_id.clone());
+                    cx.notify();
+                }))
+                .child("⋯"),
+        )
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "declarative GPUI worktree bar controls builder"
+    )]
+    fn render_worktree_right_controls(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
+        let theme = cx.global::<KovaTheme>();
+        let status = *theme.status();
+        let blocked_count = self.blocked_queue.count();
+        let blocked_is_alert = self.blocked_queue.badge_is_alert();
+        let blocked_surface = if blocked_is_alert {
+            hsla_from_rgba(status.blocked_staging)
+        } else {
+            p.island
+        };
+        let blocked_text = if blocked_is_alert {
+            hsla_from_rgba(theme.text().inverse)
+        } else {
+            p.text_secondary
+        };
+        let can_finish = self
+            .worktree_bar
+            .active_item()
+            .is_some_and(|item| !item.is_main_base);
+
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .flex_nowrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id("worktree-new-task-btn")
+                    .h(px(28.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .bg(p.island)
+                    .hover(move |style| style.bg(p.hover))
+                    .flex()
+                    .flex_row()
+                    .flex_nowrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.open_new_task_modal(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(hsla_from_rgba(status.ready_running_connected_add))
+                            .child("+ Task"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(p.text_muted)
+                            .child("⌘N"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("worktree-blocked-queue-btn")
+                    .h(px(28.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if blocked_is_alert {
+                        hsla_from_rgba(status.blocked_staging)
+                    } else {
+                        p.border_subtle
+                    })
+                    .bg(blocked_surface)
+                    .hover(move |style| style.opacity(0.92))
+                    .flex()
+                    .flex_row()
+                    .flex_nowrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.toggle_blocked_queue(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(blocked_text)
+                            .child(format!("Blocked {blocked_count}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(blocked_text)
+                            .child("⌘J"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("worktree-finish-btn")
+                    .h(px(28.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .bg(p.island)
+                    .when(can_finish, |el| el.hover(move |style| style.bg(p.hover)))
+                    .flex()
+                    .flex_row()
+                    .flex_nowrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.toggle_finish_menu(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if can_finish {
+                                p.text_primary
+                            } else {
+                                p.text_muted
+                            })
+                            .child("Finish ▾"),
+                    ),
+            )
+    }
+
+    /// Renders the per-worktree item context menu overlay when open.
+    pub(crate) fn render_worktree_item_menu_overlay(
+        &self,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> Option<Stateful<Div>> {
+        let menu_wt_id = self.worktree_bar.open_item_menu()?.clone();
+        let item = self
+            .worktree_bar
+            .items()
+            .iter()
+            .find(|i| i.worktree_id == menu_wt_id)?
+            .clone();
+        let actions = self.worktree_bar.item_menu_actions(&menu_wt_id);
+        let theme = cx.global::<KovaTheme>();
+
+        let mut card = div()
+            .id("worktree-item-menu-card")
+            .absolute()
+            .top(px(TITLEBAR_HEIGHT_PX + WORKTREE_BAR_HEIGHT_PX + 4.0))
+            .left(px(16.0))
+            .w(px(220.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(hsla_from_rgba(theme.borders().strong))
+            .bg(hsla_from_rgba(theme.surfaces().elevated))
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            });
+
+        for (idx, (action, enabled)) in actions.into_iter().enumerate() {
+            let item_clone = item.clone();
+            let text_color = if !enabled {
+                p.text_muted
+            } else if action == WorktreeItemMenuAction::Remove {
+                hsla_from_rgba(theme.status().error_breakpoint_destruction_prod)
+            } else {
+                p.text_primary
+            };
+            card = card.child(
+                div()
+                    .id(("worktree-item-menu-row", idx))
+                    .h(px(28.0))
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.0))
+                    .text_color(text_color)
+                    .when(enabled, |el| {
+                        el.cursor_pointer()
+                            .hover(move |style| style.bg(p.hover))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                this.worktree_bar.close_item_menu();
+                                match action {
+                                    WorktreeItemMenuAction::Switch => {
+                                        this.emit_worktree_command(
+                                            WorktreeHostCommand::SelectWorktree {
+                                                project_id: item_clone.project_id.clone(),
+                                                worktree_id: item_clone.worktree_id.clone(),
+                                            },
+                                        );
+                                    }
+                                    WorktreeItemMenuAction::OpenTerminalAgent => {
+                                        this.emit_worktree_command(
+                                            WorktreeHostCommand::OpenWorktreeTerminal {
+                                                project_id: item_clone.project_id.clone(),
+                                                worktree_id: item_clone.worktree_id.clone(),
+                                            },
+                                        );
+                                    }
+                                    WorktreeItemMenuAction::CopyPath => {
+                                        if let Some(root) = &item_clone.root_path {
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                root.display().to_string(),
+                                            ));
+                                        }
+                                    }
+                                    WorktreeItemMenuAction::Finish => {
+                                        this.finish_menu.open_for(item_clone.clone());
+                                    }
+                                    WorktreeItemMenuAction::Remove => {
+                                        this.finish_menu.open_for(item_clone.clone());
+                                        drop(
+                                            this.finish_menu
+                                                .select_action(FinishActionKind::CleanupWorktree),
+                                        );
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                    })
+                    .child(action.label()),
+            );
+        }
+
+        Some(card)
+    }
+
+    /// Renders the `+ Task` (`⌘N`) modal overlay when open.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "declarative GPUI modal dialog builder"
+    )]
+    pub(crate) fn render_new_task_modal_overlay(
+        &self,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> Option<Stateful<Div>> {
+        let modal = self.new_task_modal.as_ref()?;
+        let theme = cx.global::<KovaTheme>();
+        let status = *theme.status();
+        let mut card = div()
+            .id("new-task-worktree-card")
+            .w(px(420.0))
+            .p(px(16.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(hsla_from_rgba(theme.borders().strong))
+            .bg(hsla_from_rgba(theme.surfaces().elevated))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child("New Task Worktree"),
+            )
+            .child(render_new_task_field(
+                "Branch name",
+                &modal.branch,
+                "feat/task-name",
+                modal.active_field == NewTaskField::Branch,
+                p,
+            ))
+            .child(render_new_task_field(
+                "Base ref",
+                &modal.base_ref,
+                "main",
+                modal.active_field == NewTaskField::BaseRef,
+                p,
+            ));
+
+        if let Some(err) = &modal.error {
+            card = card.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla_from_rgba(status.error_breakpoint_destruction_prod))
+                    .child(err.clone()),
+            );
+        }
+
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("new-task-cancel-btn")
+                        .h(px(28.0))
+                        .px(px(12.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .bg(p.island)
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_color(p.text_secondary)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                            this.new_task_modal = None;
+                            cx.notify();
+                        }))
+                        .child("Cancel"),
+                )
+                .child(
+                    div()
+                        .id("new-task-create-btn")
+                        .h(px(28.0))
+                        .px(px(12.0))
+                        .rounded(px(6.0))
+                        .bg(hsla_from_rgba(status.ready_running_connected_add))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_color(hsla_from_rgba(theme.text().inverse))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                            if let Some(modal) = &mut this.new_task_modal
+                                && let Ok(cmd) = modal.try_submit()
+                            {
+                                this.new_task_modal = None;
+                                this.emit_worktree_command(cmd);
+                            }
+                            cx.notify();
+                        }))
+                        .child("Create"),
+                ),
+        );
+
+        Some(
+            div()
+                .id("new-task-worktree-scrim")
+                .absolute()
+                .inset_0()
+                .bg(hsla_from_rgba(theme.surfaces().overlay))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                        this.new_task_modal = None;
+                        cx.notify();
+                    }),
+                )
+                .child(card),
+        )
+    }
+}
+
+fn render_new_task_field(
+    label: &'static str,
+    value: &str,
+    placeholder: &'static str,
+    focused: bool,
+    p: Palette,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(p.text_secondary)
+                .child(label),
+        )
+        .child(
+            div()
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if focused {
+                    p.border_focus
+                } else {
+                    p.border_subtle
+                })
+                .bg(p.input)
+                .flex()
+                .items_center()
+                .text_size(px(12.0))
+                .text_color(if value.is_empty() {
+                    p.text_muted
+                } else {
+                    p.text_primary
+                })
+                .child(if value.is_empty() {
+                    placeholder.to_owned()
+                } else {
+                    value.to_owned()
+                }),
+        )
+}

@@ -1,0 +1,682 @@
+//! Host coordinator connecting `kova_ui`'s worktree top bar, global `Blocked` queue, and
+//! `Finish` menu (`KOVA-097`) to `kova_core::WorkspaceContexts` (`KOVA-092`),
+//! `kova_app::worktree` (`KOVA-094`), `KOVA-093` confirmation/redaction policies, and
+//! `HerdrHostService` (`KOVA-102`).
+//!
+//! All state transitions and boundary validations in [`WorktreeUiCoordinator`] are headless so
+//! they can be verified deterministically without a GPUI window.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use kova_config::{ChildProcessEnvironment, KovaPaths, redact_sensitive_text};
+use kova_core::{
+    ActiveWorkspaceContext, ProjectError, ProjectId, WorkspaceContexts, WorktreeId,
+    project_display_name,
+};
+use kova_tools::git::{
+    GitError, GitRepository, WorktreeAddRequest, WorktreeBranchSpec, WorktreeRemoveOptions,
+    WorktreeRole,
+};
+use kova_tools::herdr::{
+    AgentProviderKind, BlockedKind, SessionAvailability, SessionKind, SessionLifecycle,
+    SessionSnapshot,
+};
+use kova_ui::{
+    BlockedQueueItem, BlockedQueueSnapshot, FinishActionKind, FinishOperationResult,
+    WorktreeAccentSlot, WorktreeAgentStatus, WorktreeBarItem, WorktreeBarSnapshot,
+    WorktreeHostCommand,
+};
+
+use crate::herdr::{HerdrCommand, HerdrEvent, HerdrHostService};
+use crate::worktree::{
+    WorktreeLifecycleError, create_task_worktree, list_managed_worktrees, remove_task_worktree,
+};
+
+/// Errors returned by [`WorktreeUiCoordinator`] when handling a [`WorktreeHostCommand`].
+#[derive(Debug, thiserror::Error)]
+pub enum WorktreeUiError {
+    /// Underlying worktree lifecycle or Git error (`KOVA-094`).
+    #[error(transparent)]
+    Lifecycle(#[from] WorktreeLifecycleError),
+    /// Git repository discovery or command error.
+    #[error(transparent)]
+    Git(#[from] GitError),
+    /// Workspace context registry error (`KOVA-092`).
+    #[error(transparent)]
+    Project(#[from] ProjectError),
+    /// `KOVA-093` boundary: dirty worktree requires explicit `confirm_dirty: true`.
+    #[error(
+        "worktree `{branch}` has {dirty_count} uncommitted change(s); explicit confirmation is required"
+    )]
+    DirtyConfirmationRequired {
+        /// Branch checked out in the dirty worktree.
+        branch: String,
+        /// Number of uncommitted/untracked files.
+        dirty_count: usize,
+    },
+    /// Operation is forbidden on `main BASE`.
+    #[error("cannot execute `{kind:?}` on main BASE worktree")]
+    MainBaseProtected {
+        /// Rejected finish action kind.
+        kind: FinishActionKind,
+    },
+    /// Local merge or PR verification failed.
+    #[error("{message}")]
+    FinishFailed {
+        /// Redacted error description.
+        message: String,
+    },
+}
+
+/// Outcome returned by [`WorktreeUiCoordinator::handle_command`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeUiDispatchOutcome {
+    /// Active `(ProjectId, WorktreeId)` switched.
+    Activated {
+        /// Newly active workspace context.
+        active: ActiveWorkspaceContext,
+        /// Updated worktree top-bar snapshot for `active.project_id`.
+        bar_snapshot: WorktreeBarSnapshot,
+    },
+    /// New linked task worktree created and activated.
+    WorktreeCreated {
+        /// Newly active linked worktree context.
+        active: ActiveWorkspaceContext,
+        /// Updated worktree top-bar snapshot for `active.project_id`.
+        bar_snapshot: WorktreeBarSnapshot,
+    },
+    /// Requested focusing/opening the worktree's terminal or agent pane.
+    FocusTerminal {
+        /// Active workspace context.
+        active: ActiveWorkspaceContext,
+    },
+    /// Cross-project blocked target activated without sending automatic `Y/N`.
+    BlockedTargetActivated {
+        /// Activated target context.
+        active: ActiveWorkspaceContext,
+        /// Target Herdr session to focus in the terminal/agent dock.
+        session_id: String,
+        /// Updated worktree top-bar snapshot for the target project.
+        bar_snapshot: WorktreeBarSnapshot,
+    },
+    /// A `Finish` action (`CreatePr`, `LocalMerge`, or `CleanupWorktree`) completed.
+    FinishCompleted {
+        /// Redacted result payload for UI display.
+        result: FinishOperationResult,
+        /// Active context after the finish operation (falls back to `main BASE` after cleanup).
+        active: Option<ActiveWorkspaceContext>,
+        /// Updated worktree top-bar snapshot for the project.
+        bar_snapshot: WorktreeBarSnapshot,
+    },
+}
+
+/// Headless coordinator synchronizing `WorkspaceContexts`, Git worktrees, and Herdr sessions with
+/// `kova_ui`'s top bar, blocked queue, and finish menu.
+#[derive(Debug)]
+pub struct WorktreeUiCoordinator {
+    contexts: WorkspaceContexts,
+    paths: KovaPaths,
+    sessions: BTreeMap<(ProjectId, WorktreeId), Vec<SessionSnapshot>>,
+    project_names: BTreeMap<ProjectId, String>,
+    worktree_branches: BTreeMap<(ProjectId, WorktreeId), String>,
+    herdr: Option<HerdrHostService>,
+}
+
+impl WorktreeUiCoordinator {
+    /// Creates a new coordinator backed by `contexts` and `paths`.
+    #[must_use]
+    pub fn new(contexts: WorkspaceContexts, paths: KovaPaths) -> Self {
+        let mut project_names = BTreeMap::new();
+        for (id, project) in &contexts.projects {
+            project_names.insert(id.clone(), project_display_name(&project.root));
+        }
+        Self {
+            contexts,
+            paths,
+            sessions: BTreeMap::new(),
+            project_names,
+            worktree_branches: BTreeMap::new(),
+            herdr: None,
+        }
+    }
+
+    /// Attaches a [`HerdrHostService`] handle so worktree switches notify Herdr Core.
+    pub fn set_herdr_service(&mut self, herdr: HerdrHostService) {
+        self.herdr = Some(herdr);
+    }
+
+    /// Returns a read-only reference to the managed [`WorkspaceContexts`].
+    #[must_use]
+    pub const fn contexts(&self) -> &WorkspaceContexts {
+        &self.contexts
+    }
+
+    /// Returns a mutable reference to the managed [`WorkspaceContexts`].
+    pub const fn contexts_mut(&mut self) -> &mut WorkspaceContexts {
+        &mut self.contexts
+    }
+
+    /// Registers a project root into [`WorkspaceContexts`] and records its display name.
+    ///
+    /// # Errors
+    /// Returns [`ProjectError`] if opening or validating the project fails.
+    pub fn open_project(&mut self, root: &Path) -> Result<ProjectId, ProjectError> {
+        let project_id = self.contexts.open_project(root, &self.paths)?;
+        if let Some(project) = self.contexts.projects.get(&project_id) {
+            self.project_names
+                .insert(project_id.clone(), project_display_name(&project.root));
+        }
+        Ok(project_id)
+    }
+
+    /// Records the latest Herdr session snapshots for `(project_id, worktree_id)`.
+    pub fn update_sessions(
+        &mut self,
+        project_id: ProjectId,
+        worktree_id: WorktreeId,
+        sessions: Vec<SessionSnapshot>,
+    ) {
+        self.sessions.insert((project_id, worktree_id), sessions);
+    }
+
+    /// Applies an incoming [`HerdrEvent`] to the coordinator's cached session state.
+    pub fn apply_herdr_event(&mut self, event: &HerdrEvent) {
+        match event {
+            HerdrEvent::SessionsUpdated {
+                project_id,
+                worktree_id,
+                sessions,
+            } => {
+                self.sessions
+                    .insert((project_id.clone(), worktree_id.clone()), sessions.clone());
+            }
+            HerdrEvent::BlockedPromptObserved {
+                session_id,
+                kind,
+                summary,
+            } => {
+                for list in self.sessions.values_mut() {
+                    if let Some(snap) = list
+                        .iter_mut()
+                        .find(|s| &s.binding.session_id == session_id)
+                    {
+                        snap.lifecycle = SessionLifecycle::Blocked {
+                            kind: kind.clone(),
+                            summary: summary.clone(),
+                        };
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Builds a per-project [`WorktreeBarSnapshot`] combining Git worktrees (`KOVA-094`) with
+    /// Herdr session states (`KOVA-102`).
+    ///
+    /// # Errors
+    /// Returns [`WorktreeUiError`] when the project is unknown or Git discovery/listing fails.
+    pub fn build_worktree_bar_snapshot(
+        &mut self,
+        project_id: &ProjectId,
+    ) -> Result<WorktreeBarSnapshot, WorktreeUiError> {
+        let project = self.contexts.projects.get(project_id).ok_or_else(|| {
+            ProjectError::InvalidWorkspaceContext {
+                message: format!("project `{project_id}` is not registered"),
+            }
+        })?;
+        let project_root = project.root.clone();
+        let main_wt_id = project.main_worktree_id()?;
+        let repo = GitRepository::discover(&project_root)?;
+        let managed = list_managed_worktrees(&repo, &self.contexts, project_id, &self.paths)?;
+
+        let mut items = Vec::with_capacity(managed.len());
+        let mut linked_idx = 0usize;
+
+        for entry in managed {
+            let Some(worktree_id) = entry.worktree_id else {
+                continue;
+            };
+            let is_main_base = entry.entry.role == WorktreeRole::MainBase;
+            let accent = if is_main_base {
+                WorktreeAccentSlot::Main
+            } else {
+                let slot = WorktreeAccentSlot::for_linked_index(linked_idx);
+                linked_idx += 1;
+                slot
+            };
+            let branch = entry.entry.branch().map_or_else(
+                || {
+                    entry
+                        .entry
+                        .head_oid
+                        .as_deref()
+                        .map_or_else(|| "HEAD".to_owned(), |oid| oid.chars().take(7).collect())
+                },
+                str::to_owned,
+            );
+            self.worktree_branches
+                .insert((project_id.clone(), worktree_id.clone()), branch.clone());
+
+            let sessions = self
+                .sessions
+                .get(&(project_id.clone(), worktree_id.clone()))
+                .map_or(&[][..], Vec::as_slice);
+            let (agent_glyph, status, has_running_agent) = summarize_sessions(sessions);
+
+            let (changed_count, is_dirty, dirty_preview) = match &entry.entry.status {
+                Some(st) => (
+                    st.dirty_paths.len(),
+                    !st.is_clean,
+                    st.dirty_paths
+                        .iter()
+                        .take(8)
+                        .map(|path| redact_sensitive_text(path))
+                        .collect(),
+                ),
+                None => (0, false, Vec::new()),
+            };
+
+            items.push(WorktreeBarItem {
+                project_id: project_id.clone(),
+                worktree_id,
+                is_main_base,
+                accent,
+                branch,
+                agent_glyph,
+                status,
+                changed_count,
+                is_dirty,
+                is_locked: entry.entry.is_locked,
+                has_running_agent,
+                root_path: Some(entry.entry.root),
+                dirty_preview,
+            });
+        }
+
+        let active_worktree_id = self
+            .contexts
+            .active
+            .as_ref()
+            .filter(|active| &active.project_id == project_id)
+            .map_or(main_wt_id, |active| active.worktree_id.clone());
+
+        Ok(WorktreeBarSnapshot {
+            project_id: project_id.clone(),
+            active_worktree_id,
+            items,
+        })
+    }
+
+    /// Builds the global cross-project [`BlockedQueueSnapshot`] from all cached Herdr sessions.
+    #[must_use]
+    pub fn build_blocked_queue_snapshot(&self) -> BlockedQueueSnapshot {
+        let mut items = Vec::new();
+        for ((project_id, worktree_id), sessions) in &self.sessions {
+            let project_name = self
+                .project_names
+                .get(project_id)
+                .cloned()
+                .unwrap_or_else(|| project_id.as_str().to_owned());
+            let worktree_branch = self
+                .worktree_branches
+                .get(&(project_id.clone(), worktree_id.clone()))
+                .cloned()
+                .unwrap_or_else(|| worktree_id.as_str().to_owned());
+
+            for snap in sessions {
+                let SessionLifecycle::Blocked { kind, summary } = &snap.lifecycle else {
+                    continue;
+                };
+                let agent_name = match &snap.binding.kind {
+                    SessionKind::Agent(spec) => spec.provider.as_str().to_owned(),
+                    SessionKind::Shell => snap
+                        .binding
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| "shell".to_owned()),
+                };
+                let reason_badge = match kind {
+                    Some(BlockedKind::Permission) => "PERMISSION".to_owned(),
+                    Some(BlockedKind::Question) => "QUESTION".to_owned(),
+                    Some(BlockedKind::Auth) => "AUTH".to_owned(),
+                    Some(BlockedKind::Other(other)) => {
+                        redact_sensitive_text(&other.to_ascii_uppercase())
+                    }
+                    None => "BLOCKED".to_owned(),
+                };
+                let summary_text = summary.as_deref().map_or_else(
+                    || "Waiting for human review".to_owned(),
+                    redact_sensitive_text,
+                );
+                items.push(BlockedQueueItem {
+                    project_id: project_id.clone(),
+                    project_name: project_name.clone(),
+                    worktree_id: worktree_id.clone(),
+                    worktree_branch: worktree_branch.clone(),
+                    session_id: snap.binding.session_id.as_str().to_owned(),
+                    agent_name,
+                    reason_badge,
+                    summary: summary_text,
+                    since: None,
+                });
+            }
+        }
+        BlockedQueueSnapshot { items }
+    }
+
+    /// Executes a [`WorktreeHostCommand`] coming from `kova_ui`.
+    ///
+    /// # Errors
+    /// Returns [`WorktreeUiError`] if context activation, Git lifecycle, or `KOVA-093` policy
+    /// validation fails.
+    pub fn handle_command(
+        &mut self,
+        command: WorktreeHostCommand,
+    ) -> Result<WorktreeUiDispatchOutcome, WorktreeUiError> {
+        match command {
+            WorktreeHostCommand::SelectWorktree {
+                project_id,
+                worktree_id,
+            } => {
+                let active = self
+                    .contexts
+                    .activate(&self.paths, &project_id, &worktree_id)?
+                    .clone();
+                self.notify_herdr_switch(&active);
+                let bar_snapshot = self.build_worktree_bar_snapshot(&project_id)?;
+                Ok(WorktreeUiDispatchOutcome::Activated {
+                    active,
+                    bar_snapshot,
+                })
+            }
+            WorktreeHostCommand::CreateTaskWorktree {
+                project_id,
+                branch,
+                base,
+                ..
+            } => {
+                let project_root = self
+                    .contexts
+                    .projects
+                    .get(&project_id)
+                    .ok_or_else(|| ProjectError::InvalidWorkspaceContext {
+                        message: format!("project `{project_id}` is not registered"),
+                    })?
+                    .root
+                    .clone();
+                let target_path = default_task_worktree_path(&project_root, &branch);
+                let repo = GitRepository::discover(&project_root)?;
+                let request = WorktreeAddRequest {
+                    target_path,
+                    branch_spec: WorktreeBranchSpec::NewBranch { branch, base },
+                };
+                let created = create_task_worktree(
+                    &repo,
+                    &mut self.contexts,
+                    &project_id,
+                    &request,
+                    &self.paths,
+                )?;
+                let wt_id =
+                    created
+                        .worktree_id
+                        .ok_or_else(|| ProjectError::InvalidWorkspaceContext {
+                            message: "created worktree missing WorktreeId".to_owned(),
+                        })?;
+                let active = self
+                    .contexts
+                    .activate(&self.paths, &project_id, &wt_id)?
+                    .clone();
+                self.notify_herdr_switch(&active);
+                let bar_snapshot = self.build_worktree_bar_snapshot(&project_id)?;
+                Ok(WorktreeUiDispatchOutcome::WorktreeCreated {
+                    active,
+                    bar_snapshot,
+                })
+            }
+            WorktreeHostCommand::OpenWorktreeTerminal {
+                project_id,
+                worktree_id,
+            } => {
+                let active = self
+                    .contexts
+                    .activate(&self.paths, &project_id, &worktree_id)?
+                    .clone();
+                self.notify_herdr_switch(&active);
+                Ok(WorktreeUiDispatchOutcome::FocusTerminal { active })
+            }
+            WorktreeHostCommand::ActivateBlockedTarget {
+                project_id,
+                worktree_id,
+                session_id,
+            } => {
+                let active = self
+                    .contexts
+                    .activate(&self.paths, &project_id, &worktree_id)?
+                    .clone();
+                // Contract KOVA-102: only switch focus to the blocked session; never send Y/N.
+                self.notify_herdr_switch(&active);
+                let bar_snapshot = self.build_worktree_bar_snapshot(&project_id)?;
+                Ok(WorktreeUiDispatchOutcome::BlockedTargetActivated {
+                    active,
+                    session_id,
+                    bar_snapshot,
+                })
+            }
+            WorktreeHostCommand::ExecuteFinish {
+                project_id,
+                worktree_id,
+                kind,
+                confirm_dirty,
+            } => self.execute_finish(&project_id, &worktree_id, kind, confirm_dirty),
+        }
+    }
+
+    fn execute_finish(
+        &mut self,
+        project_id: &ProjectId,
+        worktree_id: &WorktreeId,
+        kind: FinishActionKind,
+        confirm_dirty: bool,
+    ) -> Result<WorktreeUiDispatchOutcome, WorktreeUiError> {
+        let (project_root, target_root, is_main) = {
+            let project = self.contexts.projects.get(project_id).ok_or_else(|| {
+                ProjectError::InvalidWorkspaceContext {
+                    message: format!("project `{project_id}` is not registered"),
+                }
+            })?;
+            let worktree = project.worktrees.get(worktree_id).ok_or_else(|| {
+                ProjectError::InvalidWorkspaceContext {
+                    message: format!(
+                        "worktree `{worktree_id}` is not registered in project `{project_id}`"
+                    ),
+                }
+            })?;
+            (
+                project.root.clone(),
+                worktree.root.clone(),
+                project.is_main_worktree(worktree_id),
+            )
+        };
+
+        if is_main {
+            return Err(WorktreeUiError::MainBaseProtected { kind });
+        }
+
+        let repo = GitRepository::discover(&project_root)?;
+        let entries = repo.list_worktrees()?;
+        let entry = entries
+            .into_iter()
+            .find(|e| e.root == target_root)
+            .ok_or_else(|| WorktreeUiError::FinishFailed {
+                message: "target worktree no longer exists in Git".to_owned(),
+            })?;
+        let branch = entry
+            .branch()
+            .map_or_else(|| "HEAD".to_owned(), str::to_owned);
+        let dirty_count = entry.status.as_ref().map_or(0, |st| st.dirty_paths.len());
+        let is_dirty = entry.status.as_ref().is_some_and(|st| !st.is_clean);
+
+        if is_dirty && !confirm_dirty {
+            return Err(WorktreeUiError::DirtyConfirmationRequired {
+                branch,
+                dirty_count,
+            });
+        }
+
+        let message = match kind {
+            FinishActionKind::CleanupWorktree => {
+                let outcome = remove_task_worktree(
+                    &repo,
+                    &mut self.contexts,
+                    project_id,
+                    worktree_id,
+                    WorktreeRemoveOptions { confirm_dirty },
+                    &self.paths,
+                )?;
+                self.sessions
+                    .remove(&(project_id.clone(), worktree_id.clone()));
+                if let Some(active) = self.contexts.active.clone() {
+                    self.notify_herdr_switch(&active);
+                }
+                format!(
+                    "Removed worktree `{}` and returned to main BASE",
+                    outcome.branch.as_deref().unwrap_or(&branch)
+                )
+            }
+            FinishActionKind::LocalMerge => {
+                run_git_local_merge(&project_root, &branch)?;
+                format!("Merged branch `{branch}` into main BASE")
+            }
+            FinishActionKind::CreatePr => {
+                format!("Branch `{branch}` is ready for pull request creation")
+            }
+        };
+
+        let result = FinishOperationResult {
+            project_id: project_id.clone(),
+            worktree_id: worktree_id.clone(),
+            kind,
+            succeeded: true,
+            message: redact_sensitive_text(&message),
+        };
+        let active = self.contexts.active.clone();
+        let bar_snapshot = self.build_worktree_bar_snapshot(project_id)?;
+        Ok(WorktreeUiDispatchOutcome::FinishCompleted {
+            result,
+            active,
+            bar_snapshot,
+        })
+    }
+
+    fn notify_herdr_switch(&self, active: &ActiveWorkspaceContext) {
+        if let Some(herdr) = &self.herdr {
+            drop(herdr.send(HerdrCommand::SwitchWorktree(active.clone())));
+        }
+    }
+}
+
+fn summarize_sessions(sessions: &[SessionSnapshot]) -> (&'static str, WorktreeAgentStatus, bool) {
+    let mut glyph = "⌘";
+    let mut status = WorktreeAgentStatus::Idle;
+    let mut has_running = false;
+
+    for snap in sessions {
+        if let SessionKind::Agent(spec) = &snap.binding.kind {
+            glyph = match spec.provider {
+                AgentProviderKind::Claude => "◈",
+                AgentProviderKind::Codex => "◇",
+                AgentProviderKind::Gemini => "✦",
+                AgentProviderKind::Custom(_) => "◆",
+            };
+        }
+
+        let candidate = if snap.availability == SessionAvailability::Live {
+            match &snap.lifecycle {
+                SessionLifecycle::Blocked { .. } => WorktreeAgentStatus::Blocked,
+                SessionLifecycle::Error { .. } => WorktreeAgentStatus::Error,
+                SessionLifecycle::Working => {
+                    has_running = true;
+                    WorktreeAgentStatus::Working
+                }
+                SessionLifecycle::Done => WorktreeAgentStatus::Ready,
+                SessionLifecycle::Idle | SessionLifecycle::Unknown | SessionLifecycle::Finished => {
+                    WorktreeAgentStatus::Idle
+                }
+            }
+        } else {
+            WorktreeAgentStatus::Unavailable
+        };
+
+        if status_priority(candidate) > status_priority(status) {
+            status = candidate;
+        }
+    }
+
+    (glyph, status, has_running)
+}
+
+const fn status_priority(status: WorktreeAgentStatus) -> u8 {
+    match status {
+        WorktreeAgentStatus::Idle => 0,
+        WorktreeAgentStatus::Unavailable => 1,
+        WorktreeAgentStatus::Ready => 2,
+        WorktreeAgentStatus::Working => 3,
+        WorktreeAgentStatus::Error => 4,
+        WorktreeAgentStatus::Blocked => 5,
+    }
+}
+
+/// Computes a sanitized sibling directory for a newly created task worktree outside the main
+/// checkout's working tree.
+#[must_use]
+pub fn default_task_worktree_path(project_root: &Path, branch: &str) -> PathBuf {
+    let project_name = project_display_name(project_root);
+    let safe_branch: String = branch
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let parent = project_root.parent().unwrap_or(project_root);
+    parent
+        .join(".kova-worktrees")
+        .join(project_name)
+        .join(safe_branch)
+}
+
+fn run_git_local_merge(main_root: &Path, branch: &str) -> Result<(), WorktreeUiError> {
+    let env = ChildProcessEnvironment::from_process(&BTreeMap::new()).map_err(|err| {
+        WorktreeUiError::FinishFailed {
+            message: redact_sensitive_text(&format!("failed to sanitize process env: {err}")),
+        }
+    })?;
+    let mut cmd = Command::new("git");
+    cmd.current_dir(main_root)
+        .arg("merge")
+        .arg("--no-edit")
+        .arg(branch)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd.env_clear().envs(env.variables());
+
+    let output = cmd.output().map_err(|err| WorktreeUiError::FinishFailed {
+        message: redact_sensitive_text(&format!("failed to launch git merge: {err}")),
+    })?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(WorktreeUiError::FinishFailed {
+            message: redact_sensitive_text(&format!("git merge failed: {}", stderr.trim())),
+        })
+    }
+}
