@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "captured_at_utc": "2026-12-06T18:56:30Z",
+  "host": {
+    "os": "macos",
+    "arch": "aarch64",
+    "kernel": "27.0.0"
+  },
+  "phase": "pre_database_panel_open",
+  "binary_path": "/Users/marcin.bogusiak/.cache/kova-pm/cargo-target/debug/kova",
+  "binary_size_bytes": 143240176,
+  "process": null,
+  "static_driver_symbols": [
+    {
+      "family": "mysql",
+      "symbol_count": 414,
+      "sample_symbols": [
+        "__RINvMNtCsjSAAZcmtVt9_4core6optionINtB3_6OptionNtNtNtB5_2io5error5ErrorE14unwrap_or_elseNCNCINvMNtNtNtCsj15G7dOuX2I_5tokio3net3tcp6streamNtB1v_9TcpStream7connectTRetEE00ECsbjkQg4YFB62_11mysql_async",
+        "__RINvMNtCsjSAAZcmtVt9_4core6resultINtB3_6ResultNtNtCshSbCpVbgznj_6base646engine14DecodeMetadataNtNtBM_6decode16DecodeSliceErrorE7map_errNtB1w_11DecodeErrorNCINvNvNtBK_6Engine6decode5innerNtNtBK_15general_purpose14GeneralPurposeE0ECscSsR2dZ1uh2_12mysql_common",
+        "__RINvMNtNtCsj15G7dOuX2I_5tokio7runtime6handleNtB3_6Handle14spawn_blockingNCNCNvNtNtB7_2fs4read19read_spawn_blocking00INtNtCsjSAAZcmtVt9_4core6result6ResultINtNtCs6eGy9mWPo3p_5alloc3vec3VechENtNtNtB1V_2io5error5ErrorEECsbjkQg4YFB62_11mysql_async",
+        "__RINvMNtNtNtCsj15G7dOuX2I_5tokio3net3tcp6streamNtB3_9TcpStream7connectTRetEECsbjkQg4YFB62_11mysql_async",
+        "__RINvMs0_NtCsgiNeYm7OoOs_10serde_json5errorNtB6_5Error12fix_positionNCNvMs3_NtB8_2deINtB1b_12DeserializerNtNtB8_4read9SliceReadE12fix_position0ECscSsR2dZ1uh2_12mysql_common",
+        "__RINvMs1_NtNtCsjSAAZcmtVt9_4core3ptr8non_nullINtB6_7NonNullINtNtNtNtCsj15G7dOuX2I_5tokio7runtime4task4core4CellINtNtNtB11_8blocking4task12BlockingTaskNCNCNvNtNtB13_2fs4read19read_spawn_blocking00ENtNtB1P_8schedule16BlockingScheduleEE4castNtBX_6HeaderECsbjkQg4YFB62_11mysql_async",
+        "__RINvMs1_NtNtCsjSAAZcmtVt9_4core3ptr8non_nullINtB6_7NonNullNtNtNtNtCsj15G7dOuX2I_5tokio7runtime4task4core6HeaderE4castINtBW_4CellINtNtNtB10_8blocking4task12BlockingTaskNCNCNvNtNtB12_2fs4read19read_spawn_blocking00ENtNtB27_8schedule16BlockingScheduleEECsbjkQg4YFB62_11mysql_async",
+        "__RINvMs1_NtNtNtCsj15G7dOuX2I_5tokio7runtime4task4coreINtB6_9CoreStageINtNtNtBa_8blocking4task12BlockingTaskNCNCNvNtNtBc_2fs4read19read_spawn_blocking00EE8with_mutuNCNvMs0_NtB8_7harnessINtB2I_7HarnessB14_NtNtB19_8schedule16BlockingScheduleE7deallocs_0ECsbjkQg4YFB62_11mysql_async"
+      ]
+    },
+    {
+      "family": "postgres",
+      "symbol_count": 26,
+      "sample_symbols": [
+        "__RINvMNtCsjSAAZcmtVt9_4core6optionINtB3_6OptionIBw_TjcEEE18get_or_insert_withNCNvMs3_NtNtNtB5_4iter8adapters8peekableINtB1k_8PeekableNtNtNtB5_3str4iter11CharIndicesE4peek0ECsbJhxuMf7idN_17postgres_protocol",
+        "__RINvMNtNtCsjSAAZcmtVt9_4core3fmt2rtNtB3_8Argument11new_displayRjECsbphP9fZzW1f_14tokio_postgres",
+        "__RINvMs2_NtCsjSAAZcmtVt9_4core3fmtNtB6_9Arguments3newKja_Kj2_ECsbJhxuMf7idN_17postgres_protocol",
+        "__RINvNtCshSbCpVbgznj_6base646encode19encode_with_paddingNtNtNtB4_6engine15general_purpose14GeneralPurposeECsbJhxuMf7idN_17postgres_protocol",
+        "__RINvNtCsjSAAZcmtVt9_4core3ptr9drop_glueNtNtCs6eGy9mWPo3p_5alloc6string13FromUtf8ErrorECsbJhxuMf7idN_17postgres_protocol",
+        "__RINvNvNtNtCshSbCpVbgznj_6base646engine6Engine6encode5innerNtNtB6_15general_purpose14GeneralPurposeECsbJhxuMf7idN_17postgres_protocol",
+        "__RNCNvMs3_NtNtNtCsjSAAZcmtVt9_4core4iter8adapters8peekableINtB7_8PeekableNtNtNtBd_3str4iter11CharIndicesE4peek0CsbJhxuMf7idN_17postgres_protocol",
+        "__RNvMNtCs6eGy9mWPo3p_5alloc6stringNtB2_6String9from_utf8CsbJhxuMf7idN_17postgres_protocol"
+      ]
+    },
+    {
+      "family": "sqlite",
+      "symbol_count": 41,
+      "sample_symbols": [
+        "__RINvNtCsjSAAZcmtVt9_4core3ptr9drop_glueINtNtB4_6option6OptionINtNtCs6eGy9mWPo3p_5alloc4sync3ArceEEECs94fIgOkRGiB_8rusqlite",
+        "__RINvNtCsjSAAZcmtVt9_4core3ptr9drop_glueINtNtCs6eGy9mWPo3p_5alloc4sync3ArceEECs94fIgOkRGiB_8rusqlite",
+        "__RINvNtCsjSAAZcmtVt9_4core3ptr9drop_glueINtNtCs6eGy9mWPo3p_5alloc4sync4WeakeRNtNtBG_5alloc6GlobalEECs94fIgOkRGiB_8rusqlite",
+        "__RNvMNtCs6eGy9mWPo3p_5alloc6stringNtB2_6String4pushCs94fIgOkRGiB_8rusqlite",
+        "__RNvMNtCs6eGy9mWPo3p_5alloc6stringNtB2_6String8push_strCs94fIgOkRGiB_8rusqlite",
+        "__RNvMNtCsjSAAZcmtVt9_4core6resultINtB2_6ResultlNtNtNtB4_3num5error15TryFromIntErrorE2okCs94fIgOkRGiB_8rusqlite",
+        "__RNvMNtCsjSAAZcmtVt9_4core6resultINtB2_6ResultuNtNtB4_3fmt5ErrorE6expectCs94fIgOkRGiB_8rusqlite",
+        "__RNvMs4_NtCsjSAAZcmtVt9_4core3fmtNtB5_9Arguments23as_statically_known_strCs94fIgOkRGiB_8rusqlite"
+      ]
+    }
+  ],
+  "loaded_driver_images": [],
+  "helper_processes": [],
+  "summary": {
+    "total_static_driver_symbols": 481,
+    "total_loaded_driver_images": 0,
+    "total_helper_processes": 0,
+    "driver_specific_rss_bytes": 0,
+    "passes_zero_ram_gate": false,
+    "failure_reasons": [
+      "statically linked mysql driver symbols present in main binary (414 symbols)",
+      "statically linked postgres driver symbols present in main binary (26 symbols)",
+      "statically linked sqlite driver symbols present in main binary (41 symbols)"
+    ]
+  },
+  "notes": []
+}

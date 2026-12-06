@@ -299,6 +299,102 @@ impl PoolConfig {
     }
 }
 
+/// Architectural isolation mode for database drivers (`KOVA-110`).
+///
+/// Only [`Self::IsolatedHelperProcess`] meets Kova's literal 0 MB pre-open and
+/// post-hibernate driver RAM requirement while preserving `unsafe_code = "deny"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbDriverIsolationMode {
+    /// Out-of-process driver helper spawned lazily on first Database panel open
+    /// and terminated on close/hibernate so the OS reclaims 100% of driver RAM.
+    #[default]
+    IsolatedHelperProcess,
+}
+
+impl DbDriverIsolationMode {
+    /// Returns the canonical snake-case identifier for this isolation mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IsolatedHelperProcess => "isolated_helper_process",
+        }
+    }
+}
+
+/// Lifecycle, timeout, and hibernation policy for isolated database driver helper
+/// processes (`KOVA-110`, consumed by `KOVA-111`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DbDriverLifecyclePolicy {
+    /// Selected isolation architecture.
+    pub isolation_mode: DbDriverIsolationMode,
+    /// Seconds of inactivity before an idle driver helper process is hibernated
+    /// (`30..=86400`, default `300`).
+    pub idle_hibernate_secs: u64,
+    /// Graceful shutdown timeout in milliseconds before escalating from RPC shutdown
+    /// to process termination (`100..=30000`, default `2000`).
+    pub shutdown_grace_ms: u64,
+    /// Startup and protocol handshake timeout in milliseconds (`500..=60000`, default `5000`).
+    pub startup_timeout_ms: u64,
+    /// Whether closing the Database panel triggers hibernation when no active
+    /// transaction or pinned query console remains (`true` by default).
+    pub hibernate_on_panel_close: bool,
+    /// Optional soft resident-memory budget in MiB for an active helper process
+    /// (`16..=4096`, default `Some(256)`).
+    pub max_helper_rss_mib: Option<u32>,
+}
+
+impl Default for DbDriverLifecyclePolicy {
+    fn default() -> Self {
+        Self {
+            isolation_mode: DbDriverIsolationMode::IsolatedHelperProcess,
+            idle_hibernate_secs: 300,
+            shutdown_grace_ms: 2_000,
+            startup_timeout_ms: 5_000,
+            hibernate_on_panel_close: true,
+            max_helper_rss_mib: Some(256),
+        }
+    }
+}
+
+impl DbDriverLifecyclePolicy {
+    /// Validates timeout and memory-budget bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Validation`] if any field is outside its allowed range.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !(30..=86_400).contains(&self.idle_hibernate_secs) {
+            return Err(ConfigError::Validation {
+                field: "db_driver_lifecycle.idle_hibernate_secs",
+                reason: format!("must be in 30..=86400, got {}", self.idle_hibernate_secs),
+            });
+        }
+        if !(100..=30_000).contains(&self.shutdown_grace_ms) {
+            return Err(ConfigError::Validation {
+                field: "db_driver_lifecycle.shutdown_grace_ms",
+                reason: format!("must be in 100..=30000, got {}", self.shutdown_grace_ms),
+            });
+        }
+        if !(500..=60_000).contains(&self.startup_timeout_ms) {
+            return Err(ConfigError::Validation {
+                field: "db_driver_lifecycle.startup_timeout_ms",
+                reason: format!("must be in 500..=60000, got {}", self.startup_timeout_ms),
+            });
+        }
+        if let Some(budget) = self.max_helper_rss_mib
+            && !(16..=4_096).contains(&budget)
+        {
+            return Err(ConfigError::Validation {
+                field: "db_driver_lifecycle.max_helper_rss_mib",
+                reason: format!("must be in 16..=4096, got {budget}"),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Visibility scope of a database connection profile (`KOVA-107`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1195,8 +1291,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        ConnectionProfile, ConnectionScope, DatabaseDialect, DatabasesDocument, EnvironmentTag,
-        PasswordStorage, PoolConfig, SshAuthMethod, SshTunnelConfig, SslConfig, SslMode,
+        ConnectionProfile, ConnectionScope, DatabaseDialect, DatabasesDocument,
+        DbDriverIsolationMode, DbDriverLifecyclePolicy, EnvironmentTag, PasswordStorage,
+        PoolConfig, SshAuthMethod, SshTunnelConfig, SslConfig, SslMode,
     };
     use crate::model::ConfigError;
 
@@ -1570,5 +1667,82 @@ username = "dev"
 
         dev_rw.read_only = true;
         assert!(dev_rw.effective_read_only());
+    }
+
+    #[test]
+    fn driver_lifecycle_policy_defaults_and_validation() {
+        let policy = DbDriverLifecyclePolicy::default();
+        assert_eq!(
+            policy.isolation_mode,
+            DbDriverIsolationMode::IsolatedHelperProcess
+        );
+        assert_eq!(policy.isolation_mode.as_str(), "isolated_helper_process");
+        assert!(policy.hibernate_on_panel_close);
+        assert_eq!(policy.max_helper_rss_mib, Some(256));
+        assert!(policy.validate().is_ok());
+
+        let mut bad_idle = policy.clone();
+        bad_idle.idle_hibernate_secs = 10;
+        assert!(matches!(
+            bad_idle.validate(),
+            Err(ConfigError::Validation {
+                field: "db_driver_lifecycle.idle_hibernate_secs",
+                ..
+            })
+        ));
+
+        let mut bad_grace = policy.clone();
+        bad_grace.shutdown_grace_ms = 50;
+        assert!(matches!(
+            bad_grace.validate(),
+            Err(ConfigError::Validation {
+                field: "db_driver_lifecycle.shutdown_grace_ms",
+                ..
+            })
+        ));
+
+        let mut bad_startup = policy.clone();
+        bad_startup.startup_timeout_ms = 100;
+        assert!(matches!(
+            bad_startup.validate(),
+            Err(ConfigError::Validation {
+                field: "db_driver_lifecycle.startup_timeout_ms",
+                ..
+            })
+        ));
+
+        let mut bad_rss = policy.clone();
+        bad_rss.max_helper_rss_mib = Some(8);
+        assert!(matches!(
+            bad_rss.validate(),
+            Err(ConfigError::Validation {
+                field: "db_driver_lifecycle.max_helper_rss_mib",
+                ..
+            })
+        ));
+
+        let mut unlimited_rss = policy;
+        unlimited_rss.max_helper_rss_mib = None;
+        assert!(unlimited_rss.validate().is_ok());
+
+        let toml_text = r#"
+isolation_mode = "isolated_helper_process"
+idle_hibernate_secs = 180
+shutdown_grace_ms = 1500
+startup_timeout_ms = 4000
+hibernate_on_panel_close = false
+max_helper_rss_mib = 512
+"#;
+        let parsed: DbDriverLifecyclePolicy =
+            toml_edit::de::from_str(toml_text).expect("valid policy TOML must deserialize");
+        assert_eq!(parsed.idle_hibernate_secs, 180);
+        assert_eq!(parsed.shutdown_grace_ms, 1_500);
+        assert_eq!(parsed.startup_timeout_ms, 4_000);
+        assert!(!parsed.hibernate_on_panel_close);
+        assert_eq!(parsed.max_helper_rss_mib, Some(512));
+        assert!(parsed.validate().is_ok());
+
+        let unknown_field = "unknown_knob = true\n";
+        assert!(toml_edit::de::from_str::<DbDriverLifecyclePolicy>(unknown_field).is_err());
     }
 }

@@ -8,6 +8,7 @@ pub mod ddl;
 pub mod discovery;
 pub mod error;
 pub mod introspect;
+pub mod memory_probe;
 pub mod model;
 pub mod pool;
 pub mod secrets;
@@ -25,8 +26,14 @@ pub use discovery::{
 };
 pub use error::DbError;
 pub use kova_config::{
-    ConnectionProfile, ConnectionScope, DatabaseDialect, DatabasesDocument, EnvironmentTag,
-    KovaPaths, PasswordStorage, PoolConfig, SshAuthMethod, SshTunnelConfig, SslConfig, SslMode,
+    ConnectionProfile, ConnectionScope, DatabaseDialect, DatabasesDocument, DbDriverIsolationMode,
+    DbDriverLifecyclePolicy, EnvironmentTag, KovaPaths, PasswordStorage, PoolConfig, SshAuthMethod,
+    SshTunnelConfig, SslConfig, SslMode,
+};
+pub use memory_probe::{
+    DEFAULT_HELPER_PROCESS_NAME, DEFAULT_MAX_SYMBOL_SAMPLES, DbMemoryProbeReport, DriverFamily,
+    HelperProcessSample, LoadedDriverImage, PROBE_SCHEMA_VERSION, ProbeConfig, ProbeError,
+    ProbePhase, ProcessMemorySnapshot, StaticDriverSymbolHit, run_probe,
 };
 pub use model::{
     CellValue, ColumnInfo, ConnectionTestSuccess, DbObjectKind, ForeignKeyInfo, ForeignKeyRef,
