@@ -15,6 +15,7 @@ pub mod git;
 pub mod http_runner;
 pub mod keymap;
 pub mod markdown_preview;
+pub mod mini_herdr;
 pub mod plugin_ui;
 pub mod search;
 pub mod settings;
@@ -79,6 +80,17 @@ pub use git::{
     merge_tab_key, merge_tab_key_for_worktree,
 };
 pub use markdown_preview::{MarkdownPreviewEvent, MarkdownPreviewView};
+pub use mini_herdr::{
+    AnsiColor, AnsiLine, AnsiSpan, AnsiStyle, BlockedDecision, BlockedPromptState,
+    DetectedFileLink, FileLinkError, MentionCandidate, MentionContext, MentionDbSource,
+    MentionKind, MentionPopupState, MentionResolutionError, MentionTrigger, MiniHerdrHostCommand,
+    MiniHerdrHostSink, MiniHerdrLaunchItem, MiniHerdrPaneId, MiniHerdrPaneState,
+    MiniHerdrPanelModel, MiniHerdrSessionView, MiniHerdrSplitMode, MiniHerdrTabKind,
+    MiniHerdrWorktreeState, ResolvedFileLink, ResolvedMention, apply_mention_completion,
+    build_db_mention_sources, complete_mentions, detect_file_links, extract_mentions_from_text,
+    find_active_mention_trigger, parse_ansi_output, resolve_file_line_in_worktree,
+    resolve_mention_in_context, resolve_path_and_line_in_worktree, strip_ansi_codes,
+};
 pub use plugin_ui::{PluginToolWindow, PluginUiEventSink};
 pub use settings::{
     ConfigModalError, ConfigModalErrorKind, ConfigSaveOutcome, ConfigTomlModal,

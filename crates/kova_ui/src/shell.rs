@@ -60,6 +60,7 @@ mod finish_menu;
 mod git;
 mod git_views;
 mod hover_doc;
+mod mini_herdr;
 mod open_project_modal;
 mod parameter_info;
 mod project;
@@ -750,6 +751,10 @@ pub struct WorkspaceShell {
     new_task_modal: Option<NewTaskWorktreeModal>,
     /// Host callback routing worktree top-bar, blocked queue, and finish actions (`KOVA-097`).
     worktree_host_sink: Option<WorktreeHostSink>,
+    /// Per-worktree Mini-Herdr right-panel model (`KOVA-103`).
+    mini_herdr: crate::mini_herdr::MiniHerdrPanelModel,
+    /// Host callback routing Mini-Herdr Agent/Shell actions, blocked Y/N, and `File:line` (`KOVA-103`).
+    mini_herdr_host_sink: Option<crate::mini_herdr::MiniHerdrHostSink>,
     /// Bounds of the titlebar project pill captured at paint (dropdown anchor).
     project_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Settings overlay state, created lazily on the first `Cmd+,` (`KOVA-029`).
@@ -1058,6 +1063,8 @@ impl WorkspaceShell {
             finish_menu: FinishMenuModel::new(),
             new_task_modal: None,
             worktree_host_sink: None,
+            mini_herdr: crate::mini_herdr::MiniHerdrPanelModel::new(),
+            mini_herdr_host_sink: None,
             project_pill_bounds: Rc::new(Cell::new(None)),
             settings_view: None,
             settings_open: false,
@@ -8926,7 +8933,10 @@ impl WorkspaceShell {
             ));
         }
         row = row.child(center);
-        if let Some(right) = self.render_right_dock(p, cx) {
+        let right_panel = self
+            .render_mini_herdr_panel(p, cx)
+            .or_else(|| self.render_right_dock(p, cx));
+        if let Some(right) = right_panel {
             row = row
                 .child(Self::splitter(
                     "right-splitter",

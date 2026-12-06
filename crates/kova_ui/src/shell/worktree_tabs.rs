@@ -133,6 +133,8 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) {
         let next_key = WorktreeContextKey::from_active(active);
+        // Switch Mini-Herdr active worktree without clearing outgoing tabs, scroll, or output.
+        self.mini_herdr.set_active_worktree(next_key.clone());
         // Sync active project in Database Explorer: switching worktrees of the same project
         // preserves source selection; switching projects filters and restores remembered source.
         self.db_explorer
