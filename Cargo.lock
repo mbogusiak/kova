@@ -4688,6 +4688,7 @@ dependencies = [
  "gix",
  "kova_buffer",
  "kova_config",
+ "kova_core",
  "kova_syntax",
  "kova_theme",
  "kova_toolchain",
