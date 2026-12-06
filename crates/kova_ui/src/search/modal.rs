@@ -593,7 +593,7 @@ impl SearchEverywhereModal {
             .child(
                 div()
                     .text_size(px(11.0))
-                    .text_color(p.text_muted)
+                    .text_color(p.text_informational)
                     .child(summary),
             )
     }
@@ -673,7 +673,7 @@ impl SearchEverywhereModal {
                 .items_center()
                 .justify_center()
                 .text_size(px(12.5))
-                .text_color(p.text_muted)
+                .text_color(p.text_informational)
                 .child("No matching results");
         }
 
@@ -811,7 +811,7 @@ pub(crate) fn render_search_row(
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_size(px(11.5))
-                    .text_color(p.text_muted)
+                    .text_color(p.text_informational)
                     .child(SharedString::from(hit.entry.subtitle.clone())),
             ),
     )
@@ -824,7 +824,7 @@ pub(crate) fn render_search_row(
                 .rounded(px(4.0))
                 .bg(p.input)
                 .text_size(px(10.5))
-                .text_color(p.text_muted)
+                .text_color(p.text_informational)
                 .child(right_meta),
         )
     })

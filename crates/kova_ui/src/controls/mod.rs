@@ -1,7 +1,7 @@
 //! Aether-styled control primitives (`KOVA-029` FR-4): [`ToggleSwitch`], [`NumericInput`],
 //! [`TextInput`], [`SelectInput`], [`Button`] and [`Badge`].
 //!
-//! Every colour comes from [`KovaTheme`] tokens (`surfaces.input`, `borders.input`,
+//! Every colour comes from [`KovaTheme`] tokens (`surfaces.input`, `borders.accessible_control`,
 //! `borders.focus`, `editor.diagnostic_error` and the `plugins.*` variants), so the controls
 //! look right in both `Kova Islands Dark` and `Kova Light`. The primitives only build
 //! elements: the caller attaches click handlers to the returned [`Stateful<Div>`] and owns
@@ -50,7 +50,7 @@ pub struct ControlPalette {
     pub elevated: Hsla,
     /// `surfaces.hover`.
     pub hover: Hsla,
-    /// `borders.input`.
+    /// `borders.accessible_control`, meeting control-boundary contrast on `input`.
     pub border: Hsla,
     /// `borders.focus`.
     pub focus: Hsla,
@@ -58,6 +58,8 @@ pub struct ControlPalette {
     pub text: Hsla,
     /// `text.secondary`.
     pub text_secondary: Hsla,
+    /// `text.informational`, for secondary labels that convey useful content.
+    pub text_informational: Hsla,
     /// `text.muted`.
     pub text_muted: Hsla,
     /// `editor.diagnostic_error`.
@@ -95,10 +97,11 @@ impl ControlPalette {
             input: hsla_from_rgba(theme.surfaces().input),
             elevated: hsla_from_rgba(theme.surfaces().elevated),
             hover: hsla_from_rgba(theme.surfaces().hover),
-            border: hsla_from_rgba(theme.borders().input),
+            border: hsla_from_rgba(theme.borders().accessible_control),
             focus: hsla_from_rgba(theme.borders().focus),
             text: hsla_from_rgba(theme.text().primary),
             text_secondary: hsla_from_rgba(theme.text().secondary),
+            text_informational: hsla_from_rgba(theme.text().informational),
             text_muted: hsla_from_rgba(theme.text().muted),
             error: hsla_from_rgba(theme.editor().diagnostic_error),
             caret: hsla_from_rgba(theme.editor().cursor),
@@ -767,6 +770,11 @@ mod tests {
             let p = ControlPalette::from_theme(&theme);
             assert_ne!(p.border_for(false, false), p.border_for(true, false));
             assert_eq!(p.border_for(true, true), p.error);
+            assert_eq!(p.border, hsla_from_rgba(theme.borders().accessible_control));
+            assert_eq!(
+                p.text_informational,
+                hsla_from_rgba(theme.text().informational)
+            );
             assert_ne!(p.primary.background, p.input);
         }
     }

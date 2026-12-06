@@ -1,9 +1,9 @@
 //! Completeness, TOML round-trip, Tree-sitter capture resolution, and registry tests.
 
 use kova_theme::{
-    AetherTheme, BuiltinTheme, PluginVariant, StatusTokens, SyntaxLanguage, SyntaxTokenKind,
-    ThemeLoadError, ThemePolarity, ThemeRegistry, ThemeRegistryError, WORKTREE_ID_LINE_WIDTH_PX,
-    WorktreeTokens, resolve_capture,
+    AetherTheme, BuiltinTheme, PluginVariant, StatusState, StatusTokens, SyntaxLanguage,
+    SyntaxTokenKind, ThemeLoadError, ThemePolarity, ThemeRegistry, ThemeRegistryError,
+    WORKTREE_ID_LINE_WIDTH_PX, WorktreeSlot, WorktreeTokens, resolve_capture,
 };
 
 #[test]
@@ -20,6 +20,7 @@ fn builtin_presets_load_and_roundtrip_losslessly() {
     assert_eq!(light.metadata.id, "kova-light");
     assert_eq!(light.metadata.polarity, ThemePolarity::Light);
     assert_eq!(light.metadata.schema_version, 1);
+    assert_eq!(light.tokens.gutter.run_icon.to_hex_string(), "#25813A");
 
     for theme in [&dark, &light] {
         let serialized = theme.to_toml_string().expect("theme must serialize");
@@ -68,7 +69,7 @@ fn rejects_incomplete_unknown_and_invalid_toml_themes() {
 fn darcula_islands_tokens_match_the_product_contract() {
     let theme = AetherTheme::builtin(BuiltinTheme::KovaIslandsDark);
     let t = &theme.tokens;
-    assert!((WORKTREE_ID_LINE_WIDTH_PX - 2.0).abs() < f32::EPSILON);
+    assert_eq!(WORKTREE_ID_LINE_WIDTH_PX, 2);
     let hex = |color: kova_theme::RgbaColor| color.to_hex_string();
 
     assert_eq!(hex(t.surfaces.canvas), "#111215");
@@ -81,6 +82,9 @@ fn darcula_islands_tokens_match_the_product_contract() {
     assert_eq!(hex(t.text.primary), "#DFE1E5");
     assert_eq!(hex(t.text.secondary), "#9DA0A8");
     assert_eq!(hex(t.text.muted), "#6F737A");
+    assert_eq!(hex(t.text.informational), "#9DA0A8");
+    assert_eq!(hex(t.borders.input), "#393B40");
+    assert_eq!(hex(t.borders.accessible_control), "#6F737A");
 
     assert_eq!(hex(t.worktree.main), "#64748B");
     assert_eq!(hex(t.worktree.wt1), "#6366F1");
@@ -93,16 +97,50 @@ fn darcula_islands_tokens_match_the_product_contract() {
     assert_eq!(hex(t.status.ready_running_connected_add), "#3FB950");
     assert_eq!(hex(t.status.working_modified_active_tool), "#3B82F6");
     let worktree = [
-        t.worktree.main,
-        t.worktree.wt1,
-        t.worktree.wt2,
-        t.worktree.wt3,
-        t.worktree.wt4,
+        (WorktreeSlot::Main, "#64748B"),
+        (WorktreeSlot::Wt1, "#6366F1"),
+        (WorktreeSlot::Wt2, "#14B8A6"),
+        (WorktreeSlot::Wt3, "#8B5CF6"),
+        (WorktreeSlot::Wt4, "#0EA5E9"),
     ];
-    for line in worktree {
-        assert_ne!(line, t.status.blocked_staging);
-        assert_ne!(line, t.status.error_breakpoint_destruction_prod);
-        assert_ne!(line, t.status.ready_running_connected_add);
+    for (slot, expected_color) in worktree {
+        let line = t.worktree.indicator(slot);
+        assert_eq!(hex(line.color), expected_color);
+        assert_eq!(line.width_px, 2);
+        assert_ne!(line.color, t.status.blocked_staging);
+        assert_ne!(line.color, t.status.error_breakpoint_destruction_prod);
+        assert_ne!(line.color, t.status.ready_running_connected_add);
+        assert_ne!(line.color, t.status.working_modified_active_tool);
+    }
+}
+
+#[test]
+fn every_named_status_resolves_to_its_exact_product_color() {
+    let states = [
+        (StatusState::Blocked, "#E5A00D"),
+        (StatusState::Staging, "#E5A00D"),
+        (StatusState::Error, "#E05252"),
+        (StatusState::Breakpoint, "#E05252"),
+        (StatusState::Destructive, "#E05252"),
+        (StatusState::Production, "#E05252"),
+        (StatusState::Ready, "#3FB950"),
+        (StatusState::Running, "#3FB950"),
+        (StatusState::Connected, "#3FB950"),
+        (StatusState::Add, "#3FB950"),
+        (StatusState::Working, "#3B82F6"),
+        (StatusState::Modified, "#3B82F6"),
+        (StatusState::ActiveTool, "#3B82F6"),
+    ];
+    for preset in BuiltinTheme::ALL {
+        let theme = AetherTheme::builtin(preset);
+        for (state, expected_color) in states {
+            assert_eq!(
+                theme.tokens.status.color_for(state).to_hex_string(),
+                expected_color,
+                "incorrect semantic color for {state:?} in {}",
+                theme.metadata.id
+            );
+        }
     }
 }
 
@@ -123,7 +161,6 @@ fn status_tokens_drive_error_breakpoint_and_change_markers_in_every_preset() {
             t.gutter.git_deleted,
             t.status.error_breakpoint_destruction_prod
         );
-        assert_eq!(t.gutter.run_icon, t.status.ready_running_connected_add);
         assert_eq!(t.gutter.git_added, t.status.ready_running_connected_add);
         assert_eq!(t.gutter.debug_icon, t.status.working_modified_active_tool);
         assert_eq!(t.gutter.git_modified, t.status.working_modified_active_tool);
@@ -132,14 +169,22 @@ fn status_tokens_drive_error_breakpoint_and_change_markers_in_every_preset() {
 
 #[test]
 fn themes_without_new_optional_semantic_tables_remain_loadable() {
-    let legacy = BuiltinTheme::KovaIslandsDark
+    let legacy_source = BuiltinTheme::KovaIslandsDark
         .toml_source()
+        .replace("informational = \"#9DA0A8\"\n", "")
+        .replace("accessible_control = \"#6F737A\"\n", "");
+    let legacy = legacy_source
         .split("\n[status]")
         .next()
         .expect("theme source contains the status table");
     let parsed = AetherTheme::from_toml_str(legacy).expect("legacy theme stays compatible");
     assert_eq!(parsed.tokens.status, StatusTokens::default());
     assert_eq!(parsed.tokens.worktree, WorktreeTokens::default());
+    assert_eq!(parsed.tokens.text.informational.to_hex_string(), "#9DA0A8");
+    assert_eq!(
+        parsed.tokens.borders.accessible_control.to_hex_string(),
+        "#6F737A"
+    );
 }
 
 #[test]

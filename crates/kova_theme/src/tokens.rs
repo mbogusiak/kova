@@ -5,17 +5,17 @@ use serde::{Deserialize, Serialize};
 use crate::{color::RgbaColor, plugin::PluginVariants, syntax::SyntaxTokens};
 
 /// Required thickness of the stable worktree identity line in logical pixels.
-pub const WORKTREE_ID_LINE_WIDTH_PX: f32 = 2.0;
+pub const WORKTREE_ID_LINE_WIDTH_PX: u8 = 2;
 
-/// Complete set of 8 semantic token sections defining an Aether theme.
+/// Complete set of semantic token sections defining an Aether theme.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SemanticTokens {
     /// Islands UI elevated surfaces and interaction states (`[surfaces]`).
     pub surfaces: SurfaceTokens,
-    /// UI text hierarchy (`[text]`).
+    /// UI text hierarchy, including accessible informational labels (`[text]`).
     pub text: UiTextTokens,
-    /// Structural borders, dividers, and focus rings (`[borders]`).
+    /// Structural borders, dividers, focus rings, and accessible control outlines (`[borders]`).
     pub borders: BorderTokens,
     /// Text editor canvas, selections, inlay hints, and diagnostics (`[editor]`).
     pub editor: EditorTokens,
@@ -49,6 +49,37 @@ pub struct StatusTokens {
     pub working_modified_active_tool: RgbaColor,
 }
 
+/// Named UI states governed by the fixed status color semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusState {
+    /// A blocked task.
+    Blocked,
+    /// A staging environment.
+    Staging,
+    /// An error.
+    Error,
+    /// A breakpoint.
+    Breakpoint,
+    /// A destructive action.
+    Destructive,
+    /// A production environment.
+    Production,
+    /// A ready task.
+    Ready,
+    /// A running process.
+    Running,
+    /// A connected service.
+    Connected,
+    /// An add action.
+    Add,
+    /// Work in progress.
+    Working,
+    /// Modified content.
+    Modified,
+    /// The active tool.
+    ActiveTool,
+}
+
 impl Default for StatusTokens {
     fn default() -> Self {
         Self {
@@ -56,6 +87,27 @@ impl Default for StatusTokens {
             error_breakpoint_destruction_prod: RgbaColor::rgb(0xE0, 0x52, 0x52),
             ready_running_connected_add: RgbaColor::rgb(0x3F, 0xB9, 0x50),
             working_modified_active_tool: RgbaColor::rgb(0x3B, 0x82, 0xF6),
+        }
+    }
+}
+
+impl StatusTokens {
+    /// Resolves every named state to its product-defined semantic color.
+    #[must_use]
+    pub const fn color_for(self, state: StatusState) -> RgbaColor {
+        match state {
+            StatusState::Blocked | StatusState::Staging => self.blocked_staging,
+            StatusState::Error
+            | StatusState::Breakpoint
+            | StatusState::Destructive
+            | StatusState::Production => self.error_breakpoint_destruction_prod,
+            StatusState::Ready
+            | StatusState::Running
+            | StatusState::Connected
+            | StatusState::Add => self.ready_running_connected_add,
+            StatusState::Working | StatusState::Modified | StatusState::ActiveTool => {
+                self.working_modified_active_tool
+            }
         }
     }
 }
@@ -84,6 +136,48 @@ impl Default for WorktreeTokens {
             wt2: RgbaColor::rgb(0x14, 0xB8, 0xA6),
             wt3: RgbaColor::rgb(0x8B, 0x5C, 0xF6),
             wt4: RgbaColor::rgb(0x0E, 0xA5, 0xE9),
+        }
+    }
+}
+
+/// A named worktree identity slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeSlot {
+    /// The main worktree.
+    Main,
+    /// The first auxiliary worktree.
+    Wt1,
+    /// The second auxiliary worktree.
+    Wt2,
+    /// The third auxiliary worktree.
+    Wt3,
+    /// The fourth auxiliary worktree.
+    Wt4,
+}
+
+/// Rendering data for a worktree identity indicator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorktreeIndicator {
+    /// Stable cool color for the selected slot.
+    pub color: RgbaColor,
+    /// Indicator thickness in logical pixels.
+    pub width_px: u8,
+}
+
+impl WorktreeTokens {
+    /// Resolves a worktree slot to its stable cool color and 2px indicator width.
+    #[must_use]
+    pub const fn indicator(self, slot: WorktreeSlot) -> WorktreeIndicator {
+        let color = match slot {
+            WorktreeSlot::Main => self.main,
+            WorktreeSlot::Wt1 => self.wt1,
+            WorktreeSlot::Wt2 => self.wt2,
+            WorktreeSlot::Wt3 => self.wt3,
+            WorktreeSlot::Wt4 => self.wt4,
+        };
+        WorktreeIndicator {
+            color,
+            width_px: WORKTREE_ID_LINE_WIDTH_PX,
         }
     }
 }
@@ -130,11 +224,18 @@ pub struct UiTextTokens {
     pub secondary: RgbaColor,
     /// Placeholders, disabled labels, and shortcut hints.
     pub muted: RgbaColor,
+    /// Accessible informational text for essential secondary labels.
+    #[serde(default = "default_informational_text")]
+    pub informational: RgbaColor,
     /// Foreground text placed on primary/focus accent fills.
     pub inverse: RgbaColor,
 }
 
-/// Structural border, divider, and keyboard focus ring tokens (`[borders]`).
+fn default_informational_text() -> RgbaColor {
+    RgbaColor::rgb(0x9D, 0xA0, 0xA8)
+}
+
+/// Structural borders, dividers, focus rings, and accessible control outlines (`[borders]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BorderTokens {
@@ -150,6 +251,13 @@ pub struct BorderTokens {
     pub tab_indicator: RgbaColor,
     /// Resting border for text inputs and select boxes.
     pub input: RgbaColor,
+    /// Accessible outline for controls on their recessed input surface.
+    #[serde(default = "default_accessible_control_border")]
+    pub accessible_control: RgbaColor,
+}
+
+fn default_accessible_control_border() -> RgbaColor {
+    RgbaColor::rgb(0x6F, 0x73, 0x7A)
 }
 
 /// Code editor viewport, selection, inlay hint, and diagnostic tokens (`[editor]`).

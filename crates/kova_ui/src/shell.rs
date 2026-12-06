@@ -47,7 +47,7 @@ use kova_core::sql_console::{
 use kova_syntax::{
     Highlighter, LanguageRegistry, SyntaxEngine, SyntaxEngineConfig, detect_language,
 };
-use kova_theme::{RgbaColor, SyntaxLanguage};
+use kova_theme::{RgbaColor, StatusState, SyntaxLanguage, WorktreeSlot};
 
 mod build_tools;
 mod completion;
@@ -7174,6 +7174,10 @@ impl WorkspaceShell {
         reason = "declarative GPUI layout for build status, run configs, and streaming log view"
     )]
     fn render_run_body(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
+        let theme = cx.global::<KovaTheme>();
+        let status_working = theme.status_color(StatusState::Working);
+        let status_error = theme.status_color(StatusState::Error);
+        let text_informational = hsla_from_rgba(theme.text().informational);
         let project_status = self
             .project_run_status
             .as_ref()
@@ -7181,7 +7185,7 @@ impl WorkspaceShell {
         let (status_label, status_color) = match (project_status, self.bottom_panel.build_status())
         {
             (Some(ProjectRunStatus::Running { label }), _) => {
-                (format!("{label}: running…"), p.border_focus)
+                (format!("{label}: running…"), status_working)
             }
             (Some(ProjectRunStatus::Finished { exit_code: Some(0) }), _) => {
                 ("Finished (exit code 0)".to_owned(), p.run_icon)
@@ -7191,13 +7195,13 @@ impl WorkspaceShell {
                     exit_code: Some(code),
                 }),
                 _,
-            ) => (format!("Finished (exit code {code})"), p.error),
+            ) => (format!("Finished (exit code {code})"), status_error),
             (Some(ProjectRunStatus::Finished { exit_code: None }), _) => {
-                ("Stopped".to_owned(), p.text_muted)
+                ("Stopped".to_owned(), text_informational)
             }
             (None, status) => match status {
-                BuildRunStatus::Idle => ("Idle".to_owned(), p.text_muted),
-                BuildRunStatus::Running { label } => (format!("{label}…"), p.border_focus),
+                BuildRunStatus::Idle => ("Idle".to_owned(), text_informational),
+                BuildRunStatus::Running { label } => (format!("{label}…"), status_working),
                 BuildRunStatus::Finished {
                     success: true,
                     duration_ms,
@@ -7205,7 +7209,7 @@ impl WorkspaceShell {
                 BuildRunStatus::Finished {
                     success: false,
                     duration_ms,
-                } => (format!("Build failed ({duration_ms} ms)"), p.error),
+                } => (format!("Build failed ({duration_ms} ms)"), status_error),
             },
         };
         let is_building = matches!(
@@ -7401,8 +7405,8 @@ impl WorkspaceShell {
                         let row = div()
                             .id(("run-log-line", idx))
                             .w_full()
-                            .text_size(px(12.0))
-                            .font_family("monospace")
+                            .text_size(px(12.5))
+                            .font_family("JetBrains Mono")
                             .text_color(color);
                         if let Some((file, line_num, col_num)) = line.target.clone() {
                             row.cursor_pointer()
@@ -7431,8 +7435,8 @@ impl WorkspaceShell {
                         div()
                             .id(("run-legacy-line", idx))
                             .w_full()
-                            .text_size(px(12.0))
-                            .font_family("monospace")
+                            .text_size(px(12.5))
+                            .font_family("JetBrains Mono")
                             .text_color(p.text_secondary)
                             .child(line.clone())
                             .into_any_element()
@@ -8141,12 +8145,18 @@ impl WorkspaceShell {
             .config_notice
             .clone()
             .map(|(kind, text)| div().text_color(kind_color(kind)).child(text));
+        let theme = cx.global::<KovaTheme>();
+        let worktree_main = theme.worktree_indicator(WorktreeSlot::Main);
+        let text_informational = hsla_from_rgba(theme.text().informational);
         left.child(
             div()
                 .id("statusbar-git-branch")
-                .px(px(4.0))
+                .pl(px(6.0))
+                .pr(px(4.0))
                 .py(px(1.0))
-                .rounded(px(4.0))
+                .border_l(px(f32::from(worktree_main.width_px)))
+                .border_color(hsla_from_rgba(worktree_main.color))
+                .rounded(px(2.0))
                 .text_color(p.text_secondary)
                 .cursor_pointer()
                 .hover(|style| style.bg(p.hover).text_color(p.text_primary))
@@ -8162,7 +8172,7 @@ impl WorkspaceShell {
         )
         .child(
             div()
-                .text_color(p.text_muted)
+                .text_color(text_informational)
                 .child(self.status_focus_label(status.focused_region)),
         )
         .child(
