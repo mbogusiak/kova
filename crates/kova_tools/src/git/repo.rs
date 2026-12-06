@@ -121,6 +121,29 @@ impl GitRepository {
         Self::from_repo(repo)
     }
 
+    /// Opens the Git repository rooted at the exact physical checkout `worktree_root`.
+    ///
+    /// Unlike [`Self::discover`], this never walks up to an enclosing parent repository: the
+    /// opened repository's canonical working-tree root must match the canonical `worktree_root`.
+    /// Works for both the main checkout and linked `git worktree` directories.
+    ///
+    /// # Errors
+    /// [`GitError::NotARepository`] when `worktree_root` is not itself a Git working-tree root
+    /// or cannot be canonicalized, or [`GitError::NoWorkingTree`] for a bare repository.
+    pub fn open_worktree(worktree_root: impl AsRef<Path>) -> GitResult<Self> {
+        let worktree_root = worktree_root.as_ref();
+        let canonical_root = worktree_root
+            .canonicalize()
+            .map_err(|_| GitError::NotARepository(worktree_root.to_owned()))?;
+        let repo = gix::open(&canonical_root)
+            .map_err(|_| GitError::NotARepository(worktree_root.to_owned()))?;
+        let opened = Self::from_repo(repo)?;
+        if opened.workdir != canonical_root {
+            return Err(GitError::NotARepository(worktree_root.to_owned()));
+        }
+        Ok(opened)
+    }
+
     /// Creates a new empty repository with a working tree at `path`.
     ///
     /// # Errors

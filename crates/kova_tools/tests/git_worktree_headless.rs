@@ -405,3 +405,192 @@ fn existing_stage_commit_branch_and_merge_operations_work_in_linked_worktree() {
         "hello from worktree\n"
     );
 }
+
+#[test]
+fn open_worktree_binds_exact_checkout_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let main_root = dir.path().join("repo-main");
+    let main_repo = init_main_repo(&main_root);
+
+    let wt_a = main_repo
+        .add_worktree(&WorktreeAddRequest {
+            target_path: dir.path().join("wt-a"),
+            branch_spec: WorktreeBranchSpec::NewBranch {
+                branch: "feat/a".to_owned(),
+                base: Some("main".to_owned()),
+            },
+        })
+        .unwrap();
+    let wt_b = main_repo
+        .add_worktree(&WorktreeAddRequest {
+            target_path: dir.path().join("wt-b"),
+            branch_spec: WorktreeBranchSpec::NewBranch {
+                branch: "feat/b".to_owned(),
+                base: Some("main".to_owned()),
+            },
+        })
+        .unwrap();
+    let other_root = dir.path().join("other-repo");
+    let other_repo = init_main_repo(&other_root);
+
+    let opened_main = GitRepository::open_worktree(&main_root).unwrap();
+    let opened_a = GitRepository::open_worktree(&wt_a.root).unwrap();
+    let opened_b = GitRepository::open_worktree(&wt_b.root).unwrap();
+    let opened_other = GitRepository::open_worktree(&other_root).unwrap();
+
+    assert_eq!(opened_main.workdir(), main_repo.workdir());
+    assert_eq!(opened_a.workdir(), wt_a.root);
+    assert_eq!(opened_b.workdir(), wt_b.root);
+    assert_eq!(opened_other.workdir(), other_repo.workdir());
+    assert_eq!(opened_a.head().unwrap().label(), "feat/a");
+    assert_eq!(opened_b.head().unwrap().label(), "feat/b");
+
+    // A nested subdirectory inside a checkout must NOT accidentally bind to its parent repo.
+    let nested = wt_a.root.join("subdir");
+    fs::create_dir_all(&nested).unwrap();
+    assert!(matches!(
+        GitRepository::open_worktree(&nested),
+        Err(GitError::NotARepository(_))
+    ));
+}
+
+#[test]
+fn stage_unstage_commit_isolated_between_worktrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let main_root = dir.path().join("repo-main");
+    let main_repo = init_main_repo(&main_root);
+
+    let wt_a = main_repo
+        .add_worktree(&WorktreeAddRequest {
+            target_path: dir.path().join("wt-a"),
+            branch_spec: WorktreeBranchSpec::NewBranch {
+                branch: "feat/iso-a".to_owned(),
+                base: Some("main".to_owned()),
+            },
+        })
+        .unwrap();
+    let wt_b = main_repo
+        .add_worktree(&WorktreeAddRequest {
+            target_path: dir.path().join("wt-b"),
+            branch_spec: WorktreeBranchSpec::NewBranch {
+                branch: "feat/iso-b".to_owned(),
+                base: Some("main".to_owned()),
+            },
+        })
+        .unwrap();
+
+    let repo_a = GitRepository::open_worktree(&wt_a.root).unwrap();
+    let repo_b = GitRepository::open_worktree(&wt_b.root).unwrap();
+
+    fs::write(wt_a.root.join("only_a.txt"), "alpha\n").unwrap();
+    fs::write(wt_b.root.join("only_b.txt"), "beta\n").unwrap();
+
+    // Staging in A does not leak into B's index or status.
+    repo_a.stage("only_a.txt").unwrap();
+    assert!(
+        repo_a
+            .status()
+            .unwrap()
+            .iter()
+            .any(|s| s.path == "only_a.txt" && s.staged.is_some())
+    );
+    let status_b = repo_b.status().unwrap();
+    assert!(status_b.iter().all(|s| s.staged.is_none()));
+    assert!(status_b.iter().any(|s| s.path == "only_b.txt"));
+    assert!(!status_b.iter().any(|s| s.path == "only_a.txt"));
+
+    // Cross-worktree absolute path is rejected as OutsideWorkingTree.
+    assert!(matches!(
+        repo_a.relative_path(wt_b.root.join("only_b.txt")),
+        Err(GitError::OutsideWorkingTree(_))
+    ));
+
+    // Unstage + restage + commit in A leaves B untouched.
+    repo_a.unstage("only_a.txt").unwrap();
+    assert!(repo_a.status().unwrap().iter().all(|s| s.staged.is_none()));
+    repo_a.stage("only_a.txt").unwrap();
+    let sig = CommitSignature {
+        name: "Tester".to_owned(),
+        email: "tester@example.com".to_owned(),
+    };
+    repo_a.commit("add only_a", Some(&sig)).unwrap();
+    assert_eq!(repo_a.status().unwrap(), Vec::new());
+    assert_eq!(repo_b.status().unwrap().len(), 1);
+}
+
+#[test]
+fn commit_and_push_pushes_to_bare_remote_and_reports_push_failure_without_losing_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let bare_root = dir.path().join("remote.git");
+    fs::create_dir_all(&bare_root).unwrap();
+    git(&bare_root, &["init", "--bare"]);
+
+    let main_root = dir.path().join("repo-main");
+    let main_repo = init_main_repo(&main_root);
+    git(
+        &main_root,
+        &["remote", "add", "origin", bare_root.to_str().unwrap()],
+    );
+    git(&main_root, &["push", "-u", "origin", "main"]);
+
+    let sig = CommitSignature {
+        name: "Tester".to_owned(),
+        email: "tester@example.com".to_owned(),
+    };
+
+    // Case 1: valid upstream -> commit succeeds and push succeeds.
+    fs::write(main_root.join("pushed.txt"), "hello\n").unwrap();
+    main_repo.stage("pushed.txt").unwrap();
+    let ok_outcome = main_repo
+        .commit_and_push("feat: push test", Some(&sig))
+        .unwrap();
+    assert_eq!(ok_outcome.commit.summary, "feat: push test");
+    assert!(
+        ok_outcome.push_result.is_ok(),
+        "expected push to succeed: {:?}",
+        ok_outcome.push_result
+    );
+    let remote_head = git(&bare_root, &["rev-parse", "refs/heads/main"]);
+    assert_eq!(remote_head, ok_outcome.commit.id);
+
+    // Case 2: local repo without any remote -> commit is preserved, push reports Err.
+    let no_remote_root = dir.path().join("repo-no-remote");
+    let no_remote_repo = init_main_repo(&no_remote_root);
+    fs::write(no_remote_root.join("local.txt"), "offline\n").unwrap();
+    no_remote_repo.stage("local.txt").unwrap();
+    let failed_push = no_remote_repo
+        .commit_and_push("feat: local only", Some(&sig))
+        .unwrap();
+    assert_eq!(failed_push.commit.summary, "feat: local only");
+    assert!(failed_push.push_result.is_err());
+    // Commit was NOT rolled back.
+    assert_eq!(
+        no_remote_repo.resolve_revision("HEAD").unwrap(),
+        failed_push.commit.id
+    );
+    assert_eq!(no_remote_repo.status().unwrap(), Vec::new());
+}
+
+#[test]
+fn staged_diff_summary_respects_size_limit_and_lists_staged_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let main_root = dir.path().join("repo-main");
+    let repo = init_main_repo(&main_root);
+
+    assert_eq!(repo.staged_diff_summary(4096).unwrap(), "");
+
+    fs::write(main_root.join("README.md"), "# kova\nupdated line\n").unwrap();
+    fs::write(main_root.join("extra.txt"), "a".repeat(500)).unwrap();
+    repo.stage("README.md").unwrap();
+    repo.stage("extra.txt").unwrap();
+
+    let full = repo.staged_diff_summary(8192).unwrap();
+    assert!(full.contains("README.md"));
+    assert!(full.contains("extra.txt"));
+    assert!(full.contains("+updated line"));
+
+    let bounded = repo.staged_diff_summary(64).unwrap();
+    assert!(bounded.len() <= 64);
+    assert_ne!(bounded, "");
+    assert_eq!(repo.staged_diff_summary(0).unwrap(), "");
+}

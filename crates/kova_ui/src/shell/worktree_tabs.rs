@@ -148,31 +148,7 @@ impl WorkspaceShell {
 
         // Snapshot outgoing worktree state without touching dock drawer modes.
         if let Some(prev_key) = self.active_worktree.take() {
-            let root_pane = PaneId(1);
-            let mut fresh_panes = HashMap::new();
-            fresh_panes.insert(root_pane, PaneState::new(root_pane));
-            let snapshot = WorktreeLiveSnapshot {
-                split_tree: std::mem::replace(&mut self.split_tree, SplitTree::new(root_pane)),
-                panes: std::mem::replace(&mut self.panes, fresh_panes),
-                active_pane: self.active_pane,
-                documents: std::mem::take(&mut self.documents),
-                doc_states: std::mem::take(&mut self.doc_states),
-                read_only_docs: std::mem::take(&mut self.read_only_docs),
-                query_consoles: std::mem::take(&mut self.query_consoles),
-                document_modes: std::mem::take(&mut self.document_modes),
-                run_configs: std::mem::take(&mut self.run_configs),
-                last_run: self.last_run.take(),
-                bottom_panel: std::mem::take(&mut self.bottom_panel),
-                test_runner: std::mem::take(&mut self.test_runner),
-                debugger: std::mem::take(&mut self.debugger),
-                active_build_run_id: self.active_build_run_id.take(),
-                active_project_run_id: self.active_project_run_id.take(),
-                project_run_status: self.project_run_status.take(),
-                active_port_badge: self.active_port_badge.take(),
-                run_panel_shows_project: std::mem::take(&mut self.run_panel_shows_project),
-                last_test_run: self.last_test_run.take(),
-            };
-            self.worktree_snapshots.insert(prev_key, snapshot);
+            self.snapshot_outgoing_worktree(prev_key);
         }
 
         // Restore incoming worktree state or start a clean single-pane editor workspace.
@@ -222,6 +198,7 @@ impl WorkspaceShell {
 
         self.active_worktree = Some(next_key);
         self.project.set_root(&active.worktree_root);
+        self.switch_worktree_git_and_files(active, cx);
         self.project_run_label.borrow_mut().take();
         self.close_completion_popup(cx);
         self.close_hover_doc(cx);
@@ -238,6 +215,34 @@ impl WorkspaceShell {
         self.refresh_analysis(Duration::ZERO, cx);
         self.focus_active_editor(window, cx);
         cx.notify();
+    }
+
+    fn snapshot_outgoing_worktree(&mut self, prev_key: WorktreeContextKey) {
+        let root_pane = PaneId(1);
+        let mut fresh_panes = HashMap::new();
+        fresh_panes.insert(root_pane, PaneState::new(root_pane));
+        let snapshot = WorktreeLiveSnapshot {
+            split_tree: std::mem::replace(&mut self.split_tree, SplitTree::new(root_pane)),
+            panes: std::mem::replace(&mut self.panes, fresh_panes),
+            active_pane: self.active_pane,
+            documents: std::mem::take(&mut self.documents),
+            doc_states: std::mem::take(&mut self.doc_states),
+            read_only_docs: std::mem::take(&mut self.read_only_docs),
+            query_consoles: std::mem::take(&mut self.query_consoles),
+            document_modes: std::mem::take(&mut self.document_modes),
+            run_configs: std::mem::take(&mut self.run_configs),
+            last_run: self.last_run.take(),
+            bottom_panel: std::mem::take(&mut self.bottom_panel),
+            test_runner: std::mem::take(&mut self.test_runner),
+            debugger: std::mem::take(&mut self.debugger),
+            active_build_run_id: self.active_build_run_id.take(),
+            active_project_run_id: self.active_project_run_id.take(),
+            project_run_status: self.project_run_status.take(),
+            active_port_badge: self.active_port_badge.take(),
+            run_panel_shows_project: std::mem::take(&mut self.run_panel_shows_project),
+            last_test_run: self.last_test_run.take(),
+        };
+        self.worktree_snapshots.insert(prev_key, snapshot);
     }
 
     /// Synchronizes [`Self::tab_bar_run_widget`] with the active worktree, active document, run

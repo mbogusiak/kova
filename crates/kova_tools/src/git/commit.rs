@@ -7,7 +7,8 @@ use gix::bstr::{BStr, ByteSlice as _};
 use gix::index::entry::{Flags, Mode, Stat};
 use gix::object::tree::EntryKind;
 
-use super::diff::{apply_hunk, build_file_diff};
+use super::context_ops::GitContextOperation;
+use super::diff::{DiffLineKind, DiffTarget, apply_hunk, build_file_diff, unified_lines};
 use super::repo::GitRepository;
 use super::{GitError, GitResult};
 
@@ -27,6 +28,17 @@ pub struct CommitSummary {
     pub id: String,
     /// First line of the commit message.
     pub summary: String,
+}
+
+/// Result of [`GitRepository::commit_and_push`]: the local commit always succeeds when returned,
+/// while pushing to the configured remote may succeed or fail independently without rolling back
+/// the commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitAndPushOutcome {
+    /// Summary of the newly recorded commit on `HEAD`.
+    pub commit: CommitSummary,
+    /// Output of `git push` on success, or the redacted error message on failure.
+    pub push_result: Result<String, String>,
 }
 
 impl CommitSummary {
@@ -280,6 +292,95 @@ impl GitRepository {
             summary: message.lines().next().unwrap_or_default().to_owned(),
         })
     }
+
+    /// Commits staged changes on `HEAD` and then pushes the current branch via
+    /// [`GitContextOperation::Push`].
+    ///
+    /// If the push fails, the newly created local commit is preserved and reported in
+    /// [`CommitAndPushOutcome::commit`] alongside `Err(message)` in
+    /// [`CommitAndPushOutcome::push_result`].
+    ///
+    /// # Errors
+    /// Fails with the same errors as [`Self::commit`] if creating the local commit fails.
+    pub fn commit_and_push(
+        &self,
+        message: &str,
+        signature: Option<&CommitSignature>,
+    ) -> GitResult<CommitAndPushOutcome> {
+        let commit = self.commit(message, signature)?;
+        let push_result = self
+            .run_context_operation(&GitContextOperation::Push)
+            .map_err(|err| err.to_string());
+        Ok(CommitAndPushOutcome {
+            commit,
+            push_result,
+        })
+    }
+
+    /// Builds a deterministic summary of staged changes (file list + unified `HEAD` vs index diff)
+    /// bounded to at most `max_bytes` UTF-8 bytes, suitable as prompt context for AI commit
+    /// message generation.
+    ///
+    /// Returns an empty string when no files are staged or `max_bytes == 0`.
+    ///
+    /// # Errors
+    /// Fails when repository status or staged blob contents cannot be read.
+    pub fn staged_diff_summary(&self, max_bytes: usize) -> GitResult<String> {
+        if max_bytes == 0 {
+            return Ok(String::new());
+        }
+        let staged: Vec<_> = self
+            .status()?
+            .into_iter()
+            .filter_map(|entry| entry.staged.map(|kind| (entry.path, kind)))
+            .collect();
+        if staged.is_empty() {
+            return Ok(String::new());
+        }
+
+        let mut out = String::new();
+        out.push_str("Staged files:\n");
+        for (path, kind) in &staged {
+            let line = format!("{} {path}\n", kind.code());
+            if out.len().saturating_add(line.len()) > max_bytes {
+                return Ok(truncate_utf8(&out, max_bytes));
+            }
+            out.push_str(&line);
+        }
+
+        for (path, _kind) in &staged {
+            let (old_text, new_text, _) = self.diff_for_target(path, &DiffTarget::HeadVsIndex)?;
+            let header = format!("\n--- a/{path}\n+++ b/{path}\n");
+            if out.len().saturating_add(header.len()) > max_bytes {
+                return Ok(truncate_utf8(&out, max_bytes));
+            }
+            out.push_str(&header);
+            for line in unified_lines(&old_text, &new_text) {
+                let prefix = match line.kind {
+                    DiffLineKind::Context => ' ',
+                    DiffLineKind::Added => '+',
+                    DiffLineKind::Removed => '-',
+                };
+                let formatted = format!("{prefix}{}\n", line.text);
+                if out.len().saturating_add(formatted.len()) > max_bytes {
+                    return Ok(truncate_utf8(&out, max_bytes));
+                }
+                out.push_str(&formatted);
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
 }
 
 fn configured(

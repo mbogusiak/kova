@@ -17,7 +17,7 @@ use crate::dock::{DockToolId, FocusedRegion, TabId};
 use crate::document::StatusKind;
 use crate::git::{
     CommitPanel, DiffSource, DiffViewerEvent, DiffViewerView, GitLogEvent, GitLogPanel,
-    MergeResolverEvent, MergeResolverView, merge_tab_key,
+    MergeResolverEvent, MergeResolverView, merge_tab_key_for_worktree,
 };
 
 /// Tab shown in the left *Commit* dock.
@@ -131,7 +131,7 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let key = source.tab_key();
+        let key = source.tab_key_for_worktree(self.active_worktree_id().as_ref());
         if self.focus_git_tab(Path::new(&key), window, cx) {
             if let Some(ActiveGitView::Diff(view)) = self
                 .panes
@@ -169,7 +169,7 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let key = merge_tab_key(path);
+        let key = merge_tab_key_for_worktree(self.active_worktree_id().as_ref(), path);
         if self.focus_git_tab(Path::new(&key), window, cx) {
             return;
         }
@@ -287,7 +287,7 @@ impl WorkspaceShell {
         match event {
             MergeResolverEvent::ConflictResolved(path) => {
                 self.after_git_write(window, cx);
-                let key = merge_tab_key(path);
+                let key = merge_tab_key_for_worktree(self.active_worktree_id().as_ref(), path);
                 let tab = self.panes.iter().find_map(|(pane_id, pane)| {
                     pane.tabs
                         .find_by_path(Path::new(&key))
@@ -377,7 +377,10 @@ impl WorkspaceShell {
         }
         let panel = cx.new(GitLogPanel::new);
         let repo = self.git_repo.clone();
-        panel.update(cx, |panel, cx| panel.attach_repo(repo, cx));
+        let worktree_id = self.active_worktree_id();
+        panel.update(cx, |panel, cx| {
+            panel.attach_repo_for_worktree(worktree_id, repo, cx);
+        });
         let subscription = cx.subscribe_in(
             &panel,
             window,
@@ -405,7 +408,10 @@ impl WorkspaceShell {
     pub(super) fn attach_git_log_repo(&self, cx: &mut Context<'_, Self>) {
         if let Some((panel, _)) = &self.git_log_panel {
             let repo = self.git_repo.clone();
-            panel.update(cx, |panel, cx| panel.attach_repo(repo, cx));
+            let worktree_id = self.active_worktree_id();
+            panel.update(cx, |panel, cx| {
+                panel.attach_repo_for_worktree(worktree_id, repo, cx);
+            });
         }
     }
 

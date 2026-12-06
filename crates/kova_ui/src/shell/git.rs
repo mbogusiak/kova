@@ -13,18 +13,19 @@ use gpui::{
     MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     Window, div, px,
 };
+use kova_core::ActiveWorkspaceContext;
 use kova_theme::PluginVariant;
 use kova_tools::git::{ChangeKind, GitRepository, HeadState};
 
 use super::git_views::CommitDockTab;
 use super::{Palette, WorkspaceShell};
 use crate::controls::{Button, ControlPalette};
-use crate::dock::DockToolId;
+use crate::dock::{DockToolId, PinnedChangedFilesModel};
 use crate::document::{DocumentState, StatusKind};
 use crate::editor::{EditorView, SharedBuffer};
 use crate::git::{
-    BranchesPopup, BranchesPopupEvent, CheckState, CommitPanel, CommitPanelEvent,
-    ToggleBranchesPopup, ToggleCommitPanel,
+    AiCommitMessageSink, BranchesPopup, BranchesPopupEvent, CheckState, CommitPanel,
+    CommitPanelEvent, ToggleBranchesPopup, ToggleCommitPanel,
 };
 use crate::markdown_preview::MarkdownPreviewView;
 use crate::theme::KovaTheme;
@@ -34,6 +35,66 @@ impl WorkspaceShell {
     #[must_use]
     pub const fn git_repository(&self) -> Option<&Arc<GitRepository>> {
         self.git_repo.as_ref()
+    }
+
+    /// Returns the pinned *Changed files* headless model for the active worktree (`KOVA-098`).
+    #[must_use]
+    pub const fn pinned_changed_files(&self) -> &PinnedChangedFilesModel {
+        &self.pinned_changed_files
+    }
+
+    /// Installs or replaces the host AI commit message generator sink (`KOVA-098`).
+    pub fn set_ai_commit_message_sink(
+        &mut self,
+        sink: Option<AiCommitMessageSink>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.ai_commit_message_sink.clone_from(&sink);
+        if let Some((panel, _)) = &self.commit_panel {
+            panel.update(cx, |panel, _| panel.set_ai_message_sink(sink));
+        }
+    }
+
+    /// Switches the shell's active physical worktree context (Files tree, pinned changed files,
+    /// Git repository/panels, `BuildTools`, and per-worktree tabs) (`KOVA-098`).
+    pub fn switch_worktree_context(
+        &mut self,
+        ctx: &ActiveWorkspaceContext,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.activate_worktree_context(ctx, window, cx);
+    }
+
+    /// Resets and reloads worktree-bound Git, Files tree, pinned changed files, and `BuildTools`
+    /// state so no previous repository or worktree data leaks during or after switching.
+    pub(super) fn switch_worktree_git_and_files(
+        &mut self,
+        ctx: &ActiveWorkspaceContext,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let worktree_id = Some(ctx.worktree_id.clone());
+        self.git_discover_task = None;
+        self.branch_reload_task = None;
+        self.git_repo = None;
+        self.status_bar.git_branch.clear();
+        self.pinned_changed_files
+            .reset_for_worktree(worktree_id.clone());
+        if let Some((panel, _)) = &self.commit_panel {
+            panel.update(cx, |panel, cx| {
+                panel.attach_repo_for_worktree(worktree_id.clone(), None, cx);
+            });
+        }
+        if let Some((popup, _)) = &self.branches_popup {
+            popup.update(cx, |popup, cx| popup.attach_repo(None, cx));
+        }
+        if let Some((log, _)) = &self.git_log_panel {
+            log.update(cx, |log, cx| {
+                log.attach_repo_for_worktree(worktree_id, None, cx);
+            });
+        }
+        self.build_tools.reload(Some(ctx.worktree_root.clone()));
+        self.load_project(cx);
     }
 
     /// Whether the `Cmd+K` Commit modal overlay is open.
@@ -80,12 +141,22 @@ impl WorkspaceShell {
         branch: Option<String>,
         cx: &mut Context<'_, Self>,
     ) {
+        let worktree_id = self.active_worktree_id();
         self.git_repo.clone_from(&repo);
         if let Some(branch) = branch {
             self.status_bar.git_branch = branch;
+        } else if repo.is_none() {
+            self.status_bar.git_branch.clear();
+        }
+        if repo.is_none() {
+            self.pinned_changed_files
+                .reset_for_worktree(worktree_id.clone());
         }
         if let Some((panel, _)) = &self.commit_panel {
-            panel.update(cx, |panel, cx| panel.attach_repo(repo.clone(), cx));
+            let wt = worktree_id.clone();
+            panel.update(cx, |panel, cx| {
+                panel.attach_repo_for_worktree(wt, repo.clone(), cx);
+            });
         }
         if let Some((popup, _)) = &self.branches_popup {
             popup.update(cx, |popup, cx| popup.attach_repo(repo, cx));
@@ -177,7 +248,12 @@ impl WorkspaceShell {
         }
         let panel = cx.new(CommitPanel::new);
         let repo = self.git_repo.clone();
-        panel.update(cx, |panel, cx| panel.attach_repo(repo, cx));
+        let worktree_id = self.active_worktree_id();
+        let ai_sink = self.ai_commit_message_sink.clone();
+        panel.update(cx, |panel, cx| {
+            panel.set_ai_message_sink(ai_sink);
+            panel.attach_repo_for_worktree(worktree_id, repo, cx);
+        });
         let subscription = cx.subscribe_in(
             &panel,
             window,
@@ -208,11 +284,50 @@ impl WorkspaceShell {
                     cx,
                 );
             }
-            CommitPanelEvent::StatusUpdated { branch, .. } => {
+            CommitPanelEvent::CommittedAndPushed(outcome) => {
+                self.close_commit_panel(window, cx);
+                self.refresh_open_editors_git(cx);
+                match &outcome.push_result {
+                    Ok(_) => self.set_notice(
+                        StatusKind::Info,
+                        format!(
+                            "Committed & pushed {}: {}",
+                            outcome.commit.short_id(),
+                            outcome.commit.summary
+                        ),
+                        cx,
+                    ),
+                    Err(push_err) => self.set_notice(
+                        StatusKind::Warning,
+                        format!(
+                            "Committed {}, push failed: {push_err}",
+                            outcome.commit.short_id()
+                        ),
+                        cx,
+                    ),
+                }
+            }
+            CommitPanelEvent::StatusUpdated {
+                worktree_id,
+                branch,
+                entries,
+                ..
+            } => {
+                if worktree_id.as_ref() != self.active_worktree_id().as_ref() {
+                    return;
+                }
                 if !branch.is_empty() && self.status_bar.git_branch != *branch {
                     self.status_bar.git_branch.clone_from(branch);
-                    cx.notify();
                 }
+                let epoch = self
+                    .pinned_changed_files
+                    .reset_for_worktree(worktree_id.clone());
+                let _applied = self.pinned_changed_files.apply_status(
+                    worktree_id.as_ref(),
+                    epoch,
+                    entries.clone(),
+                );
+                cx.notify();
             }
             CommitPanelEvent::OpenFile(rel_path) => {
                 self.close_commit_panel(window, cx);
@@ -641,6 +756,25 @@ impl WorkspaceShell {
             "Commit… (Ctrl+K)"
         };
 
+        let (staged_count, can_commit, ai_generating, msg_preview) = self
+            .commit_panel
+            .as_ref()
+            .map(|(panel, _)| {
+                let model = panel.read(cx).model();
+                (
+                    model.staged_count(),
+                    model.can_commit(),
+                    model.is_ai_generating(),
+                    model.message().text().trim().to_owned(),
+                )
+            })
+            .unwrap_or_default();
+        let commit_variant = if can_commit {
+            PluginVariant::Primary
+        } else {
+            PluginVariant::Muted
+        };
+
         let island = island
             .child(Self::dock_header("Commit", detail, p))
             .child(self.render_commit_dock_tabs(p, cx));
@@ -649,30 +783,167 @@ impl WorkspaceShell {
         {
             return island.child(log);
         }
-        island.child(list).child(
-            div()
-                .p(px(8.0))
-                .border_t_1()
-                .border_color(p.border_subtle)
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    Button::ghost("Refresh", PluginVariant::Muted)
-                        .render("dock-git-refresh", &cp)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            let panel = this.ensure_commit_panel(window, cx);
-                            panel.update(cx, CommitPanel::refresh);
-                        })),
-                )
-                .child(
-                    Button::new(open_label, PluginVariant::Primary)
-                        .render("dock-git-commit-open", &cp)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.open_commit_panel(window, cx);
-                        })),
-                ),
-        )
+        island
+            .child(Self::render_commit_dock_toolbar(staged_count, &cp, p, cx))
+            .child(list)
+            .child(Self::render_commit_dock_footer(
+                open_label,
+                msg_preview,
+                ai_generating,
+                commit_variant,
+                &cp,
+                p,
+                cx,
+            ))
+    }
+
+    fn render_commit_dock_toolbar(
+        staged_count: usize,
+        cp: &ControlPalette,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> Div {
+        div()
+            .flex_none()
+            .px(px(6.0))
+            .py(px(4.0))
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .child(format!("{staged_count} staged")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        Button::ghost("Stage All", PluginVariant::Muted)
+                            .render("dock-git-stage-all", cp)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                let panel = this.ensure_commit_panel(window, cx);
+                                panel.update(cx, CommitPanel::stage_all);
+                            })),
+                    )
+                    .child(
+                        Button::ghost("Unstage", PluginVariant::Muted)
+                            .render("dock-git-unstage-all", cp)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                let panel = this.ensure_commit_panel(window, cx);
+                                panel.update(cx, CommitPanel::unstage_all);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_commit_dock_footer(
+        open_label: &str,
+        msg_preview: String,
+        ai_generating: bool,
+        commit_variant: PluginVariant,
+        cp: &ControlPalette,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> Div {
+        div()
+            .p(px(8.0))
+            .border_t_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id("dock-git-message-preview")
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(p.input)
+                    .border_1()
+                    .border_color(p.border_island)
+                    .text_size(px(11.5))
+                    .text_color(if msg_preview.is_empty() {
+                        p.text_muted
+                    } else {
+                        p.text_primary
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_commit_panel(window, cx);
+                    }))
+                    .child(if msg_preview.is_empty() {
+                        open_label.to_owned()
+                    } else {
+                        msg_preview
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .child(
+                        Button::ghost(
+                            if ai_generating { "AI…" } else { "AI Message" },
+                            PluginVariant::Muted,
+                        )
+                        .render("dock-git-ai-msg", cp)
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| {
+                                let panel = this.ensure_commit_panel(window, cx);
+                                panel.update(cx, CommitPanel::request_ai_message);
+                            },
+                        )),
+                    )
+                    .child(
+                        Button::ghost("Refresh", PluginVariant::Muted)
+                            .render("dock-git-refresh", cp)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                let panel = this.ensure_commit_panel(window, cx);
+                                panel.update(cx, CommitPanel::refresh);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .child(
+                        Button::new("Commit", commit_variant)
+                            .render("dock-git-commit", cp)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                let panel = this.ensure_commit_panel(window, cx);
+                                let ready = panel.read(cx).model().can_commit();
+                                if ready {
+                                    panel.update(cx, CommitPanel::commit_staged);
+                                } else {
+                                    this.open_commit_panel(window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::ghost("Commit & Push", commit_variant)
+                            .render("dock-git-commit-push", cp)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                let panel = this.ensure_commit_panel(window, cx);
+                                let ready = panel.read(cx).model().can_commit();
+                                if ready {
+                                    panel.update(cx, CommitPanel::commit_and_push);
+                                } else {
+                                    this.open_commit_panel(window, cx);
+                                }
+                            })),
+                    ),
+            )
     }
 
     fn render_commit_dock_row(

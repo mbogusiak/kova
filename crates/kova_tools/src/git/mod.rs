@@ -24,7 +24,7 @@ pub mod worktree;
 
 pub use blame::{BlameInfo, FileBlame};
 pub use branches::{BranchInfo, BranchKind, BranchList, CheckoutResult, FetchSummary, PullSummary};
-pub use commit::{CommitSignature, CommitSummary};
+pub use commit::{CommitAndPushOutcome, CommitSignature, CommitSummary};
 pub use conflict::{
     ConflictBlock, ConflictChoice, ConflictStages, MergeHunk, MergeModel, MergeResultLine,
     parse_conflicts,

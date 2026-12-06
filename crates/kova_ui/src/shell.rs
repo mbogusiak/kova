@@ -129,24 +129,26 @@ use crate::database::{
 use crate::debugger::{DebugCommand, DebugCommandSink, DebugStateHandoffSink, DebuggerModel};
 use crate::dock::bottom_panel::BOTTOM_TAB_BAR_HEIGHT_PX;
 use crate::dock::focus::{STATUSBAR_HEIGHT_PX, TITLEBAR_HEIGHT_PX};
-use crate::dock::project_tree::{PROJECT_INDENT_PX, file_icon_kind_for, lang_hint_for};
+use crate::dock::project_tree::{
+    PROJECT_INDENT_PX, file_icon_kind_for, is_read_only_tree_path, lang_hint_for,
+};
 use crate::dock::structure::{STRUCTURE_ROW_HEIGHT_PX, kind_icon};
 use crate::dock::{
     BadgeVariant, BottomPanelModel, BottomTab, BuildLogKind, BuildRunStatus, Direction,
     DockLayoutState, DockToolId, FileIconKind, FocusModeVariant, FocusTilingController,
     FocusToggle, FocusedRegion, LayoutDensity, LeftPanelMode, PROJECT_RAIL_WIDTH_PX, PaneId,
-    PortBadgeViewModel, ProblemEntry, ProblemRow, ProblemSeverity, ProjectIconPalette, ProjectNode,
-    ProjectNodeKind, ProjectRailModel, ProjectRailTooltip, ProjectTreeModel, SplitAxis, SplitTree,
-    StatusBarState, StructureModel, TabBarRunWidgetModel, TabGroupModel, TabId, TabItem,
-    ToolStripeTooltip, TreeActivation, VimModeBadge, format_breadcrumb_label,
-    render_add_project_icon, render_build_hammer_icon, render_file_icon, render_kova_brand_icon,
-    render_project_tile, render_run_play_icon, render_run_tests_icon, render_stop_icon,
-    render_tool_icon, stripe_icon_color,
+    PinnedChangedFilesModel, PortBadgeViewModel, ProblemEntry, ProblemRow, ProblemSeverity,
+    ProjectIconPalette, ProjectNode, ProjectNodeKind, ProjectRailModel, ProjectRailTooltip,
+    ProjectTreeModel, SplitAxis, SplitTree, StatusBarState, StructureModel, TabBarRunWidgetModel,
+    TabGroupModel, TabId, TabItem, ToolStripeTooltip, TreeActivation, VimModeBadge,
+    format_breadcrumb_label, render_add_project_icon, render_build_hammer_icon, render_file_icon,
+    render_kova_brand_icon, render_project_tile, render_run_play_icon, render_run_tests_icon,
+    render_stop_icon, render_tool_icon, stripe_icon_color,
 };
 use crate::document::{
     CompletionSink, DefinitionOutcome, DefinitionRequest, DefinitionSink, DefinitionTargetKind,
     DocumentState, HoverDocSink, ParameterInfoSink, QuickFixExecuteSink, QuickFixSink,
-    SAVE_PATH_REQUIRED_MESSAGE, SaveAction, SaveSink, SaveTicket, StatusKind,
+    SAVE_PATH_REQUIRED_MESSAGE, SaveAction, SaveSink, SaveTicket, StatusKind, WorktreeDocumentKey,
 };
 use crate::editor::actions::{Save, WORKSPACE_KEY_CONTEXT};
 use crate::editor::completion::CompletionPopupState;
@@ -681,6 +683,8 @@ pub struct WorkspaceShell {
     pending_expanded_dirs: Option<BTreeSet<PathBuf>>,
     pub(crate) dock_layout: DockLayoutState,
     project_tree: ProjectTreeModel,
+    /// Pinned *Changed files* section rendered above the scrollable physical worktree tree (`KOVA-098`).
+    pinned_changed_files: PinnedChangedFilesModel,
     project_scroll: UniformListScrollHandle,
     structure: StructureModel,
     structure_scroll: UniformListScrollHandle,
@@ -801,6 +805,8 @@ pub struct WorkspaceShell {
     http_executor: Option<HttpExecutor>,
     /// Discovered Git repository for the workspace (`KOVA-043`).
     git_repo: Option<Arc<GitRepository>>,
+    /// Host callback generating AI commit messages for staged changes (`KOVA-098`).
+    ai_commit_message_sink: Option<crate::git::AiCommitMessageSink>,
     /// Background Git discovery task when opening a standalone file.
     git_discover_task: Option<Task<()>>,
     /// `Cmd+K` Commit panel entity and subscription (`KOVA-043`).
@@ -1003,6 +1009,7 @@ impl WorkspaceShell {
             pending_expanded_dirs: None,
             dock_layout: DockLayoutState::default(),
             project_tree,
+            pinned_changed_files: PinnedChangedFilesModel::new(),
             project_scroll: UniformListScrollHandle::new(),
             structure: StructureModel::default(),
             structure_scroll: UniformListScrollHandle::new(),
@@ -1076,6 +1083,7 @@ impl WorkspaceShell {
             http_panel: None,
             http_executor: None,
             git_repo: None,
+            ai_commit_message_sink: None,
             git_discover_task: None,
             commit_panel: None,
             commit_panel_open: false,
@@ -1364,6 +1372,10 @@ impl WorkspaceShell {
         else {
             return;
         };
+        let active_worktree_id = self.active_worktree_id();
+        let pinned_epoch = self
+            .pinned_changed_files
+            .reset_for_worktree(active_worktree_id.clone());
         let scan = cx.background_executor().spawn(async move {
             let options = ProjectScanOptions {
                 include_git_ignored: true,
@@ -1371,16 +1383,23 @@ impl WorkspaceShell {
             };
             let tree = scan_project(&root, &options)
                 .map(|tree| ProjectTreeModel::from_project_tree_with_root(&tree, Some(&root)));
-            let repo = GitRepository::discover(&root).ok().map(Arc::new);
+            let repo = GitRepository::open_worktree(&root)
+                .or_else(|_| GitRepository::discover(&root))
+                .ok()
+                .map(Arc::new);
             let branch = repo
                 .as_ref()
                 .and_then(|r| r.head().ok())
                 .map(|h| Self::format_head_state(&h));
+            let changed_files = repo
+                .as_ref()
+                .and_then(|r| r.status().ok())
+                .unwrap_or_default();
             let run_configs = load_run_configurations(&root);
-            (tree, repo, branch, run_configs)
+            (tree, repo, branch, changed_files, run_configs)
         });
         self.project_task = Some(cx.spawn(async move |this, cx| {
-            let (tree, repo, branch, run_configs) = scan.await;
+            let (tree, repo, branch, changed_files, run_configs) = scan.await;
             this.update(cx, |this, cx| {
                 let outcome = tree.as_ref().map(|_| ()).map_err(ToString::to_string);
                 if !this.project.finish_load(generation, outcome) {
@@ -1404,6 +1423,11 @@ impl WorkspaceShell {
                 }
                 this.apply_run_configurations(run_configs);
                 this.set_git_repo(repo, branch, cx);
+                let _applied = this.pinned_changed_files.apply_status(
+                    active_worktree_id.as_ref(),
+                    pinned_epoch,
+                    changed_files,
+                );
                 cx.notify();
             })
             .ok();
@@ -2756,10 +2780,11 @@ impl WorkspaceShell {
         self.close_parameter_info(cx);
         self.close_context_menu(cx);
         let pane_id = self.active_pane;
+        let doc_key = WorktreeDocumentKey::new(self.active_worktree_id(), rel_path);
         let existing = self
             .panes
             .get(&pane_id)
-            .and_then(|pane| pane.tabs.find_by_path(rel_path))
+            .and_then(|pane| pane.tabs.find_by_document_key(&doc_key))
             .map(|tab| tab.id);
         let tab = if let Some(tab) = existing {
             if let Some(pane) = self.panes.get_mut(&pane_id) {
@@ -2769,6 +2794,9 @@ impl WorkspaceShell {
         } else {
             let vim_enabled = self.vim_enabled;
             let (font_family, font_size) = editor_font(&self.applied_settings);
+            if is_read_only_tree_path(rel_path) {
+                self.read_only_docs.insert(rel_path.to_path_buf());
+            }
             let is_read_only = self.read_only_docs.contains(rel_path);
             let lang_hint = SourceLanguageKind::from_path(rel_path);
             let initial_diagnostics = self.initial_editor_diagnostics(rel_path);
@@ -2805,10 +2833,11 @@ impl WorkspaceShell {
             let Some(pane) = self.panes.get_mut(&pane_id) else {
                 return;
             };
-            let tab = pane.tabs.open_or_focus(
-                Some(rel_path),
+            let tab = pane.tabs.open_or_focus_in_worktree(
+                &doc_key,
                 file_title(rel_path),
                 language_label(rel_path),
+                kova_core::EditorTabKind::File,
             );
             pane.tabs.set_read_only(tab, is_read_only);
             pane.editors.insert(tab, editor.clone());
@@ -9446,6 +9475,7 @@ fn demo_project_nodes() -> Vec<ProjectNode> {
         is_root: true,
         root_path_hint: Some("~/projects/kova-orders".to_owned()),
         is_git_ignored: false,
+        is_read_only: false,
         icon_kind: FileIconKind::Generic,
     });
     for (idx, (path, depth, is_dir)) in entries.iter().enumerate() {
@@ -9470,6 +9500,7 @@ fn demo_project_nodes() -> Vec<ProjectNode> {
             is_root: false,
             root_path_hint: None,
             is_git_ignored: false,
+            is_read_only: false,
         });
     }
     nodes

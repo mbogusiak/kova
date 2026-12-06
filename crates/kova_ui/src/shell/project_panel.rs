@@ -21,7 +21,7 @@ use crate::dock::project_icons::{
     render_file_icon, render_folder_icon, render_header_chevron, render_hide_icon,
     render_locate_file_icon, render_new_item_icon, render_options_icon,
 };
-use crate::dock::project_tree::{PROJECT_INDENT_PX, PROJECT_ROW_HEIGHT_PX};
+use crate::dock::project_tree::{PROJECT_INDENT_PX, PROJECT_ROW_HEIGHT_PX, read_only_root_kind};
 use crate::dock::{DockToolId, FocusedRegion, ProjectNode, ProjectNodeKind, TreeActivation};
 use crate::document::StatusKind;
 use crate::theme::{KovaTheme, hsla_from_rgba};
@@ -292,6 +292,12 @@ impl NewProjectItemState {
         {
             return Err("Invalid target path".to_owned());
         }
+        if let Some(ro_kind) = read_only_root_kind(&combined_rel) {
+            return Err(format!(
+                "Cannot create files or folders inside read-only '{}'",
+                ro_kind.label()
+            ));
+        }
 
         let canonical_root = std::fs::canonicalize(root)
             .map_err(|err| format!("Cannot access project root: {err}"))?;
@@ -400,6 +406,14 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) {
         let base_dir = self.project_tree.target_dir_for_creation();
+        if let Some(ro_kind) = read_only_root_kind(&base_dir) {
+            self.set_notice(
+                StatusKind::Warning,
+                format!("'{}' is read-only", ro_kind.label()),
+                cx,
+            );
+            return;
+        }
         self.project_options_open = false;
         self.project_options_bounds.set(None);
         self.close_completion_popup(cx);
@@ -651,6 +665,10 @@ impl WorkspaceShell {
             dock = dock.child(self.render_new_item_modal_card(p, cx.global::<KovaTheme>(), cx));
         }
 
+        if let Some(pinned) = self.render_pinned_changed_files(p, cx) {
+            dock = dock.child(pinned);
+        }
+
         dock = dock
             .child(
                 uniform_list(
@@ -685,6 +703,152 @@ impl WorkspaceShell {
             dock = dock.child(self.render_project_options_popover(p, cx));
         }
         dock
+    }
+
+    fn render_pinned_changed_files(&self, p: Palette, cx: &Context<'_, Self>) -> Option<Div> {
+        if self.pinned_changed_files.is_empty() {
+            return None;
+        }
+        let theme = cx.global::<KovaTheme>();
+        let count = self.pinned_changed_files.changed_count();
+        let collapsed = self.pinned_changed_files.is_collapsed();
+        let selected = self.pinned_changed_files.selected_index();
+
+        let header = div()
+            .id("pinned-changed-files-header")
+            .h(px(24.0))
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.hover))
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.pinned_changed_files.toggle_collapsed();
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_secondary)
+                    .child(if collapsed { "▸" } else { "▾" })
+                    .child(format!("Changed files ({count})")),
+            );
+
+        let mut section = div()
+            .flex_none()
+            .w_full()
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .flex_col()
+            .child(header);
+
+        if !collapsed {
+            let mut list = div()
+                .max_h(px(160.0))
+                .w_full()
+                .overflow_hidden()
+                .px(px(6.0))
+                .pb(px(4.0))
+                .flex()
+                .flex_col()
+                .gap(px(1.0));
+            for (idx, entry) in self.pinned_changed_files.entries().iter().enumerate() {
+                list = list.child(Self::render_pinned_changed_row(
+                    idx,
+                    entry,
+                    selected == Some(idx),
+                    theme,
+                    p,
+                    cx,
+                ));
+            }
+            section = section.child(list);
+        }
+
+        Some(section)
+    }
+
+    fn render_pinned_changed_row(
+        idx: usize,
+        entry: &kova_tools::git::FileStatus,
+        is_selected: bool,
+        theme: &KovaTheme,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> Stateful<Div> {
+        let kind = entry.display_kind();
+        let kind_color = match kind {
+            kova_tools::git::ChangeKind::Added | kova_tools::git::ChangeKind::Untracked => {
+                hsla_from_rgba(theme.gutter().git_added)
+            }
+            kova_tools::git::ChangeKind::Modified | kova_tools::git::ChangeKind::Renamed => {
+                hsla_from_rgba(theme.gutter().git_modified)
+            }
+            kova_tools::git::ChangeKind::Deleted | kova_tools::git::ChangeKind::Conflicted => {
+                hsla_from_rgba(theme.gutter().git_deleted)
+            }
+        };
+        let rel_path = entry.path.clone();
+        let rel_diff = entry.path.clone();
+        let mut row = div()
+            .id(SharedString::from(format!("pinned-changed-{idx}")))
+            .h(px(22.0))
+            .w_full()
+            .px(px(6.0))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.hover))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.pinned_changed_files.select_index(idx);
+                this.open_path(Path::new(&rel_path), None, window, cx);
+            }));
+        if is_selected {
+            row = row.bg(p.active);
+        }
+        row.child(
+            div()
+                .w(px(11.0))
+                .flex_none()
+                .text_size(px(10.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(kind_color)
+                .child(kind.code().to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(11.5))
+                .text_color(p.text_primary)
+                .child(entry.path.clone()),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("pinned-changed-diff-{idx}")))
+                .flex_none()
+                .px(px(4.0))
+                .rounded(px(3.0))
+                .text_size(px(10.0))
+                .text_color(p.text_muted)
+                .hover(move |s| s.bg(p.active).text_color(p.text_primary))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.pinned_changed_files.select_index(idx);
+                    this.open_changes_for(&rel_diff, window, cx);
+                }))
+                .child("Diff"),
+        )
     }
 
     fn render_project_header(&self, p: Palette, cx: &Context<'_, Self>) -> Stateful<Div> {
@@ -882,6 +1046,19 @@ impl WorkspaceShell {
                     .child(render_tree_chevron_slot(node, &icon_palette, p))
                     .child(render_tree_node_icon(node, &icon_palette))
                     .child(render_tree_node_label(node, text_color, p));
+                if node.is_read_only {
+                    inner = inner.child(
+                        div()
+                            .flex_none()
+                            .px(px(4.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .text_size(px(9.0))
+                            .text_color(p.text_muted)
+                            .child("RO"),
+                    );
+                }
 
                 div()
                     .id(("tree-row", row))

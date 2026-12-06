@@ -12,10 +12,34 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kova_buffer::BufferSnapshot;
+use kova_core::WorktreeId;
 use kova_core::completion::{CompletionProposal, CompletionTextEdit, CompletionTriggerKind};
 use kova_core::hover::{HoverDocTrigger, HoverQuickDoc};
 use kova_core::parameter_info::ParameterInfoSignature;
 use kova_core::quick_fix::QuickFixItem;
+
+/// Identifies a document scoped to an active physical worktree (`KOVA-098`).
+///
+/// The same relative path (e.g. `src/lib.rs`) opened in two different worktrees produces two
+/// distinct keys so buffers, dirty state, and editor tabs never collide across worktrees.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WorktreeDocumentKey {
+    /// Active worktree identifier, or `None` when no worktree context is bound.
+    pub worktree_id: Option<WorktreeId>,
+    /// Path relative to the worktree root (or an absolute / virtual `kova-*://` path).
+    pub rel_path: PathBuf,
+}
+
+impl WorktreeDocumentKey {
+    /// Creates a new worktree-scoped document key.
+    #[must_use]
+    pub fn new(worktree_id: Option<WorktreeId>, rel_path: impl Into<PathBuf>) -> Self {
+        Self {
+            worktree_id,
+            rel_path: rel_path.into(),
+        }
+    }
+}
 
 /// Status-bar message when saving an *Untitled* buffer without a path.
 pub const SAVE_PATH_REQUIRED_MESSAGE: &str = "Save path required (open via `kova <path>`)";

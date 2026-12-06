@@ -2,9 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use kova_core::EditorTabKind;
+use kova_core::{EditorTabKind, WorktreeId};
 
 use crate::dock::split::PaneId;
+use crate::document::WorktreeDocumentKey;
 
 /// Number of characters after which tab titles are compacted when many tabs are open.
 pub const COMPACT_TITLE_MAX_CHARS: usize = 14;
@@ -24,6 +25,8 @@ pub struct TabItem {
     pub title: String,
     /// Optional backing file path.
     pub path: Option<PathBuf>,
+    /// Optional worktree scope for this tab (`KOVA-098`).
+    pub worktree_id: Option<WorktreeId>,
     /// Whether the document has unsaved modifications (`●`).
     pub is_dirty: bool,
     /// Whether the document is read-only (e.g. a decompiled library class).
@@ -107,6 +110,47 @@ impl TabGroupModel {
             .find(|tab| tab.path.as_deref() == Some(path))
     }
 
+    /// Returns the tab matching `key` (`worktree_id` + `rel_path`), if one is open in this group.
+    #[must_use]
+    pub fn find_by_document_key(&self, key: &WorktreeDocumentKey) -> Option<&TabItem> {
+        self.tabs.iter().find(|tab| {
+            tab.worktree_id == key.worktree_id
+                && tab.path.as_deref() == Some(key.rel_path.as_path())
+        })
+    }
+
+    /// Opens a tab for `key` in its worktree (or focuses the existing tab if already open in the
+    /// same worktree) and returns its [`TabId`].
+    ///
+    /// A tab with the same `rel_path` in a different worktree is kept as a separate tab.
+    pub fn open_or_focus_in_worktree(
+        &mut self,
+        key: &WorktreeDocumentKey,
+        title: impl Into<String>,
+        language_label: impl Into<String>,
+        kind: EditorTabKind,
+    ) -> TabId {
+        if let Some(existing) = self.find_by_document_key(key) {
+            let id = existing.id;
+            self.activate(id);
+            return id;
+        }
+        let id = TabId(self.next_tab_id);
+        self.next_tab_id += 1;
+        self.tabs.push(TabItem {
+            id,
+            title: title.into(),
+            path: Some(key.rel_path.clone()),
+            worktree_id: key.worktree_id.clone(),
+            is_dirty: false,
+            is_read_only: false,
+            language_label: language_label.into(),
+            kind,
+        });
+        self.activate(id);
+        id
+    }
+
     /// Opens a tab for `path` (or focuses the existing tab if already open) and returns its [`TabId`].
     pub fn open_or_focus(
         &mut self,
@@ -140,6 +184,7 @@ impl TabGroupModel {
             id,
             title: title.into(),
             path: path.map(Path::to_path_buf),
+            worktree_id: None,
             is_dirty: false,
             is_read_only: false,
             language_label: language_label.into(),

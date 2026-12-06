@@ -19,7 +19,10 @@ pub use branches_popup::{
     BranchesKeyOutcome, BranchesMode, BranchesPopup, BranchesPopupEvent, BranchesPopupModel,
     BranchesRow, UnsavedFilesCheck,
 };
-pub use commit_panel::{CheckState, CommitPanel, CommitPanelEvent, CommitPanelModel, StageOp};
+pub use commit_panel::{
+    AiCommitMessageRequest, AiCommitMessageSink, CheckState, CommitPanel, CommitPanelEvent,
+    CommitPanelModel, StageOp,
+};
 pub use diff_viewer::{
     DIFF_TAB_PREFIX, DIFF_VIEWER_KEY_CONTEXT, DiffSource, DiffViewMode, DiffViewerEvent,
     DiffViewerModel, DiffViewerView,
@@ -28,7 +31,7 @@ pub use gutter::EditorGitState;
 pub use log_panel::{GitLogEvent, GitLogModel, GitLogPanel};
 pub use merge_resolver::{
     MERGE_TAB_PREFIX, MergeResolverEvent, MergeResolverModel, MergeResolverView, MergeRow,
-    merge_tab_key,
+    merge_tab_key, merge_tab_key_for_worktree,
 };
 
 /// Whether `key` is a virtual tab key owned by a Diff Viewer or Merge Resolver tab.

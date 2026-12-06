@@ -6,11 +6,13 @@
 
 use std::collections::BTreeSet;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
+use kova_core::WorktreeId;
 use kova_core::project::{
     ProjectNodeId as CoreNodeId, ProjectNodeKind as CoreNodeKind, ProjectTree as CoreProjectTree,
 };
+use kova_tools::git::FileStatus;
 
 /// Fixed row height of the Project tree in logical pixels.
 pub const PROJECT_ROW_HEIGHT_PX: f32 = 22.0;
@@ -18,8 +20,199 @@ pub const PROJECT_ROW_HEIGHT_PX: f32 = 22.0;
 pub const PROJECT_INDENT_PX: f32 = 14.0;
 
 /// Directory names collapsed by default to keep the tree focused on sources.
-const COLLAPSED_BY_DEFAULT: [&str; 6] =
-    [".git", "target", "build", ".gradle", "out", "node_modules"];
+const COLLAPSED_BY_DEFAULT: [&str; 9] = [
+    ".git",
+    "target",
+    "build",
+    ".gradle",
+    "out",
+    "node_modules",
+    "External Libraries",
+    "Dart Packages",
+    ".dart_tool",
+];
+
+/// Read-only dependency/library root kind in the project tree (`KOVA-098`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReadOnlyTreeRootKind {
+    /// External libraries (JDK / Maven / Gradle / attached dependency sources).
+    ExternalLibraries,
+    /// JavaScript / TypeScript `node_modules` tree.
+    NodeModules,
+    /// Dart / Flutter packages (`Dart Packages`, `.dart_tool`, `.pub-cache`).
+    DartPackages,
+}
+
+impl ReadOnlyTreeRootKind {
+    /// Short human-readable label for badges and validation messages.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ExternalLibraries => "External Libraries",
+            Self::NodeModules => "node_modules",
+            Self::DartPackages => "Dart Packages",
+        }
+    }
+}
+
+/// Classifies `path` when it resides under a read-only dependency root (`External Libraries`,
+/// `node_modules`, or `Dart Packages` / `.dart_tool` / `.pub-cache`).
+#[must_use]
+pub fn read_only_root_kind(path: &Path) -> Option<ReadOnlyTreeRootKind> {
+    for component in path.components() {
+        let Component::Normal(segment) = component else {
+            continue;
+        };
+        let Some(name) = segment.to_str() else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("External Libraries")
+            || name.eq_ignore_ascii_case("external_libraries")
+        {
+            return Some(ReadOnlyTreeRootKind::ExternalLibraries);
+        }
+        if name == "node_modules" {
+            return Some(ReadOnlyTreeRootKind::NodeModules);
+        }
+        if name.eq_ignore_ascii_case("Dart Packages")
+            || name == ".dart_tool"
+            || name == ".pub-cache"
+        {
+            return Some(ReadOnlyTreeRootKind::DartPackages);
+        }
+    }
+    None
+}
+
+/// Returns `true` when `path` is inside a read-only dependency/library root.
+#[must_use]
+pub fn is_read_only_tree_path(path: &Path) -> bool {
+    read_only_root_kind(path).is_some()
+}
+
+/// Headless model for the pinned *Changed files* section rendered above the scrollable
+/// physical worktree tree (`KOVA-098`).
+///
+/// Tracks `(worktree_id, epoch)` so stale background Git status results from a previous
+/// worktree or superseded scan are always rejected.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PinnedChangedFilesModel {
+    worktree_id: Option<WorktreeId>,
+    epoch: u64,
+    entries: Vec<FileStatus>,
+    selected_index: Option<usize>,
+    collapsed: bool,
+}
+
+impl PinnedChangedFilesModel {
+    /// Creates an empty pinned changed-files model.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the currently bound worktree id, if any.
+    #[must_use]
+    pub const fn worktree_id(&self) -> Option<&WorktreeId> {
+        self.worktree_id.as_ref()
+    }
+
+    /// Returns the monotonic epoch guarding async status updates.
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Returns the changed files currently pinned for the active worktree.
+    #[must_use]
+    pub fn entries(&self) -> &[FileStatus] {
+        &self.entries
+    }
+
+    /// Returns the number of changed files currently pinned.
+    #[must_use]
+    pub fn changed_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when there are no changed files to display.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns whether the pinned section body is collapsed.
+    #[must_use]
+    pub const fn is_collapsed(&self) -> bool {
+        self.collapsed
+    }
+
+    /// Toggles the collapsed state of the pinned section.
+    pub const fn toggle_collapsed(&mut self) {
+        self.collapsed = !self.collapsed;
+    }
+
+    /// Sets the collapsed state of the pinned section.
+    pub const fn set_collapsed(&mut self, collapsed: bool) {
+        self.collapsed = collapsed;
+    }
+
+    /// Returns the currently selected row index inside the pinned section, if any.
+    #[must_use]
+    pub const fn selected_index(&self) -> Option<usize> {
+        self.selected_index
+    }
+
+    /// Returns the currently selected [`FileStatus`], if any.
+    #[must_use]
+    pub fn selected_entry(&self) -> Option<&FileStatus> {
+        self.entries.get(self.selected_index?)
+    }
+
+    /// Selects row `index` if in range and returns the selected entry.
+    pub fn select_index(&mut self, index: usize) -> Option<&FileStatus> {
+        if index >= self.entries.len() {
+            return None;
+        }
+        self.selected_index = Some(index);
+        self.entries.get(index)
+    }
+
+    /// Clears the list immediately for `worktree_id`, bumps `epoch`, and returns the new epoch.
+    pub fn reset_for_worktree(&mut self, worktree_id: Option<WorktreeId>) -> u64 {
+        self.worktree_id = worktree_id;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.entries.clear();
+        self.selected_index = None;
+        self.epoch
+    }
+
+    /// Applies `entries` only when `(worktree_id, epoch)` matches the active context.
+    ///
+    /// Returns `true` when applied, or `false` when rejected as stale.
+    pub fn apply_status(
+        &mut self,
+        worktree_id: Option<&WorktreeId>,
+        epoch: u64,
+        entries: Vec<FileStatus>,
+    ) -> bool {
+        if self.worktree_id.as_ref() != worktree_id || self.epoch != epoch {
+            return false;
+        }
+        let prev_path = self.selected_entry().map(|entry| entry.path.clone());
+        self.entries = entries;
+        if self.entries.is_empty() {
+            self.selected_index = None;
+        } else if let Some(prev) = prev_path
+            && let Some(idx) = self.entries.iter().position(|entry| entry.path == prev)
+        {
+            self.selected_index = Some(idx);
+        } else if let Some(idx) = self.selected_index {
+            self.selected_index = Some(idx.min(self.entries.len().saturating_sub(1)));
+        }
+        true
+    }
+}
 
 /// Kind of node in the project tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,6 +364,10 @@ pub fn format_tilde_path_with_home(path: &Path, home: Option<&Path>) -> String {
 
 /// A flattened node in the project tree snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "four independent tree-row flags (kova.toml, root, git-ignored, read-only)"
+)]
 pub struct ProjectNode {
     /// Stable node identifier.
     pub node_id: u64,
@@ -190,6 +387,9 @@ pub struct ProjectNode {
     pub root_path_hint: Option<String>,
     /// Whether this node matched `.gitignore` / `.ignore` / `.git/info/exclude`.
     pub is_git_ignored: bool,
+    /// Whether this node resides under a read-only dependency root (`External Libraries`,
+    /// `node_modules`, `Dart Packages`, `KOVA-098`).
+    pub is_read_only: bool,
     /// Semantic vector icon kind for file nodes.
     pub icon_kind: FileIconKind,
 }
@@ -271,7 +471,7 @@ pub fn is_test_file_path(rel_path: &Path) -> bool {
 fn normal_segments(path: &Path) -> Vec<&str> {
     path.components()
         .filter_map(|c| match c {
-            std::path::Component::Normal(s) => s.to_str(),
+            Component::Normal(s) => s.to_str(),
             _ => None,
         })
         .collect()
@@ -410,6 +610,12 @@ impl ProjectTreeModel {
         let nodes: Vec<ProjectNode> = nodes
             .into_iter()
             .filter(|node| !is_hidden_idea_path(&node.path, &node.name))
+            .map(|mut node| {
+                if !node.is_root && is_read_only_tree_path(&node.path) {
+                    node.is_read_only = true;
+                }
+                node
+            })
             .collect();
         let lower_names = nodes.iter().map(|n| n.name.to_lowercase()).collect();
         let mut model = Self {
@@ -466,6 +672,7 @@ impl ProjectTreeModel {
                     is_root: true,
                     root_path_hint: project_root.map(format_tilde_path),
                     is_git_ignored: false,
+                    is_read_only: false,
                     icon_kind: FileIconKind::Generic,
                 });
             }
@@ -513,6 +720,7 @@ impl ProjectTreeModel {
                 is_root: false,
                 root_path_hint: None,
                 is_git_ignored: node.is_git_ignored,
+                is_read_only: is_read_only_tree_path(&node.rel_path),
             });
         }
         Self::from_nodes(nodes)
@@ -959,7 +1167,7 @@ impl ProjectTreeModel {
         let mut chain = Vec::new();
         let mut acc = PathBuf::new();
         for comp in rel_path.components() {
-            let std::path::Component::Normal(seg) = comp else {
+            let Component::Normal(seg) = comp else {
                 return false;
             };
             acc.push(seg);
@@ -1061,6 +1269,7 @@ impl ProjectTreeModel {
             is_root: false,
             root_path_hint: None,
             is_git_ignored,
+            is_read_only: false,
         };
         self.nodes.insert(insert_at, node);
         self.lower_names.insert(insert_at, new_lower);
@@ -1099,6 +1308,7 @@ mod tests {
             is_root: false,
             root_path_hint: None,
             is_git_ignored: false,
+            is_read_only: is_read_only_tree_path(Path::new(path)),
         }
     }
 
@@ -1117,6 +1327,7 @@ mod tests {
             is_root: false,
             root_path_hint: None,
             is_git_ignored: false,
+            is_read_only: is_read_only_tree_path(Path::new(path)),
             icon_kind: FileIconKind::Generic,
         }
     }
@@ -1132,6 +1343,7 @@ mod tests {
             is_root: true,
             root_path_hint: Some(hint.to_owned()),
             is_git_ignored: false,
+            is_read_only: false,
             icon_kind: FileIconKind::Generic,
         }
     }
