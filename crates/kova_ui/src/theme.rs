@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use kova_theme::{
     AetherTheme, BorderTokens, BuiltinTheme, EditorTokens, GutterTokens, RgbaColor, SemanticTokens,
-    StatusTokens, SurfaceTokens, UiTextTokens, WorktreeTokens,
+    StatusState, StatusTokens, SurfaceTokens, UiTextTokens, WorktreeIndicator, WorktreeSlot,
+    WorktreeTokens,
 };
 
 /// Reactive theme state holding the active [`AetherTheme`] and a monotonic revision counter.
@@ -168,6 +169,18 @@ impl KovaTheme {
     pub fn worktree(&self) -> &WorktreeTokens {
         &self.active.tokens.worktree
     }
+
+    /// Resolves a named product status to its semantic UI color.
+    #[must_use]
+    pub fn status_color(&self, state: StatusState) -> gpui::Hsla {
+        hsla_from_rgba(self.active.tokens.status.color_for(state))
+    }
+
+    /// Resolves a worktree slot to its stable color and indicator width.
+    #[must_use]
+    pub fn worktree_indicator(&self, slot: WorktreeSlot) -> WorktreeIndicator {
+        self.active.tokens.worktree.indicator(slot)
+    }
 }
 
 /// Installs `theme` as the global [`KovaTheme`] (bumping its revision) and repaints every
@@ -264,6 +277,13 @@ mod tests {
         assert_eq!(theme.tokens().gutter.run_icon, theme.gutter().run_icon);
         assert_eq!(theme.tokens().status, *theme.status());
         assert_eq!(theme.tokens().worktree, *theme.worktree());
+        assert_eq!(
+            theme.status_color(StatusState::Ready),
+            hsla_from_rgba(theme.status().ready_running_connected_add)
+        );
+        let indicator = theme.worktree_indicator(WorktreeSlot::Wt1);
+        assert_eq!(indicator.color.to_hex_string(), "#6366F1");
+        assert_eq!(indicator.width_px, 2);
 
         let mut state = theme.state();
         let light = Arc::new(AetherTheme::builtin(BuiltinTheme::KovaLight));

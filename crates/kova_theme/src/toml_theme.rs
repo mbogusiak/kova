@@ -80,7 +80,7 @@ impl BuiltinTheme {
 pub struct AetherTheme {
     /// Theme metadata (`[metadata]`).
     pub metadata: ThemeMetadata,
-    /// All 8 semantic token sections (`[surfaces]`, `[text]`, `[borders]`, etc.).
+    /// All semantic token sections (`[surfaces]`, `[text]`, `[borders]`, etc.).
     #[serde(flatten)]
     pub tokens: SemanticTokens,
 }

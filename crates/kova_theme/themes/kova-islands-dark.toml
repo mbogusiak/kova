@@ -24,6 +24,7 @@ scrollbar_thumb_hover = "#505F79B3"
 primary = "#DFE1E5"
 secondary = "#9DA0A8"
 muted = "#6F737A"
+informational = "#9DA0A8"
 inverse = "#111215"
 
 [borders]
@@ -33,6 +34,7 @@ strong = "#393B40"
 focus = "#58A6FF"
 tab_indicator = "#58A6FF"
 input = "#393B40"
+accessible_control = "#6F737A"
 
 [editor]
 background = "#1E1F22"

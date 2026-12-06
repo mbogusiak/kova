@@ -5,13 +5,13 @@
 
 use std::ops::Range;
 
-/// Default editor code font size in logical pixels (`editor_ux_guidelines.md` §2.1).
-pub const DEFAULT_EDITOR_FONT_SIZE_PX: f32 = 13.0;
+/// Default editor code font size in logical pixels (`KOVA-095`: `JetBrains Mono` 12.5px).
+pub const DEFAULT_EDITOR_FONT_SIZE_PX: f32 = 12.5;
 
 /// Default gutter line-number font size in logical pixels (`font_size - 1.0`).
 pub const DEFAULT_GUTTER_FONT_SIZE_PX: f32 = 12.0;
 
-/// Canonical line-height multiplier (`round(font_size * 1.45)` -> `19.0 px` for `13 px`).
+/// Canonical line-height multiplier (`round(font_size * 1.45)` -> `18.0 px` for `12.5 px`).
 pub const LINE_HEIGHT_FACTOR: f32 = 1.45;
 
 /// Number of extra lines shaped above and below the visible viewport to absorb fast scrolls.
@@ -70,7 +70,7 @@ pub enum GutterSlot {
 /// Quantized viewport metrics used to compute $O(1)$ visible line slices.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewportMetrics {
-    /// Fixed quantized row height in logical pixels (e.g. `19.0` for `13 px` font).
+    /// Fixed quantized row height in logical pixels (e.g. `18.0` for `12.5 px` font).
     pub line_height: f32,
     /// Monospace character advance in logical pixels.
     pub char_advance: f32,
@@ -386,7 +386,8 @@ mod tests {
 
     #[test]
     fn quantized_line_height_matches_guidelines() {
-        assert!((ViewportMetrics::quantized_line_height(13.0) - 19.0).abs() < f32::EPSILON);
+        assert!((DEFAULT_EDITOR_FONT_SIZE_PX - 12.5).abs() < f32::EPSILON);
+        assert!((ViewportMetrics::quantized_line_height(12.5) - 18.0).abs() < f32::EPSILON);
         assert!((ViewportMetrics::quantized_line_height(14.0) - 20.0).abs() < f32::EPSILON);
         assert!((ViewportMetrics::quantized_line_height(12.0) - 17.0).abs() < f32::EPSILON);
     }
