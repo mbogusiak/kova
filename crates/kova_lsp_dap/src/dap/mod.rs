@@ -11,11 +11,17 @@
 //! - [`java`]: `java-debug` `launch` / `attach` arguments and the `jdt.ls` commands that start
 //!   the adapter.
 
+pub mod adapters;
 pub mod client;
 pub mod java;
 pub mod model;
 pub mod protocol;
 pub mod session;
+
+pub use adapters::{
+    DART_DAP_ADAPTER_ENV, DartAttachConfig, DartLaunchConfig, DebugAdapterKind,
+    JVM_DAP_ADAPTER_ENV, NODE_DAP_ADAPTER_ENV, NodeAttachConfig, NodeLaunchConfig,
+};
 
 pub use client::{DEFAULT_DAP_REQUEST_TIMEOUT, DapClient, PendingRequest};
 pub use java::{

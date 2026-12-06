@@ -187,7 +187,7 @@ impl Default for UiSettings {
             focus_mode: false,
             show_status_bar: true,
             sidebar_width: 260.0,
-            bottom_panel_height: 240.0,
+            bottom_panel_height: 210.0,
         }
     }
 }

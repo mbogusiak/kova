@@ -42,9 +42,10 @@ pub use database::{
     pretty_print_json, write_export_to_path,
 };
 pub use debugger::{
-    BreakpointIcon, BreakpointSpec, DebugCommand, DebugCommandSink, DebugLaunchRequest, DebugStep,
-    DebugTargetKind, DebugUpdate, DebuggerModel, DebuggerStatus, EvaluateTarget, FrameItem,
-    ThreadItem, VariableItem,
+    BreakpointIcon, BreakpointSpec, DebugCommand, DebugCommandSink, DebugFrameReference,
+    DebugLaunchRequest, DebugStateHandoffRequest, DebugStateHandoffSink, DebugStep,
+    DebugTargetKind, DebugUpdate, DebugVariableReference, DebuggerModel, DebuggerStatus,
+    EvaluateTarget, FrameItem, ThreadItem, VariableItem,
 };
 pub use dock::{
     BadgeVariant, BottomPanelModel, BottomTab, BuildLogKind, BuildLogLine, BuildRunStatus,
@@ -74,8 +75,8 @@ pub use git::{
 pub use markdown_preview::{MarkdownPreviewEvent, MarkdownPreviewView};
 pub use plugin_ui::{PluginToolWindow, PluginUiEventSink};
 pub use shell::{
-    BuildEvent, BuildRunRequest, BuildRunSink, CancelRunKind, CancelRunSink, NewEntryKind,
-    NewItemKeyOutcome, NewProjectItemState, OpenProjectButton, OpenProjectDirtyEntry,
+    BuildEvent, BuildRunRequest, BuildRunSink, CancelRunKind, CancelRunRequest, CancelRunSink,
+    NewEntryKind, NewItemKeyOutcome, NewProjectItemState, OpenProjectButton, OpenProjectDirtyEntry,
     OpenProjectKeyOutcome, OpenProjectModal, OpenProjectModalMode, OpenProjectRequestOutcome,
     PendingProjectSwitch, ProjectDropdownAction, ProjectDropdownKeyOutcome, ProjectDropdownModel,
     ProjectDropdownRow, ProjectHostCommand, ProjectHostSink, ProjectRunRequest, ProjectRunSink,

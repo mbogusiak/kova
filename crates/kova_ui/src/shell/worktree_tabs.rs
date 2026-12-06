@@ -17,20 +17,25 @@ use gpui::{
 use kova_config::RunConfiguration;
 use kova_core::{
     ActiveWorkspaceContext, EditorDocumentKey, EditorDocumentMode, EditorTabKind,
-    QueryConsoleState, WorktreeContextKey,
+    QueryConsoleState, WorktreeContextKey, WorktreeId,
 };
 
-use super::{LastRunTarget, Palette, PaneState, WorkspaceShell, play_target};
+use super::{
+    LastRunTarget, LastTestRun, Palette, PaneState, ProjectRunStatus, WorkspaceShell, play_target,
+};
+use crate::debugger::DebuggerModel;
 use crate::dock::{
-    PaneId, RunDebugWidgetAction, SplitTree, TabBarRunContext, TabBarRunWidgetModel,
-    render_run_play_icon, render_stop_icon,
+    BottomPanelModel, PaneId, RunDebugWidgetAction, SplitTree, TabBarRunContext,
+    TabBarRunWidgetModel, render_run_play_icon, render_stop_icon,
 };
 use crate::document::DocumentState;
 use crate::editor::shared::SharedBuffer;
 use crate::git::DiffSource;
 use crate::keymap::DebugShellAction;
+use crate::test_runner::TestRunnerModel;
 
-/// Live in-memory editor state preserved for an inactive worktree across switches (`A → B → A`).
+/// Live in-memory editor and runtime state preserved for an inactive worktree across switches
+/// (`A → B → A`).
 pub(super) struct WorktreeLiveSnapshot {
     pub(super) split_tree: SplitTree,
     pub(super) panes: HashMap<PaneId, PaneState>,
@@ -42,6 +47,14 @@ pub(super) struct WorktreeLiveSnapshot {
     pub(super) document_modes: HashMap<PathBuf, EditorDocumentMode>,
     pub(super) run_configs: Vec<RunConfiguration>,
     pub(super) last_run: Option<LastRunTarget>,
+    pub(super) bottom_panel: BottomPanelModel,
+    pub(super) test_runner: TestRunnerModel,
+    pub(super) debugger: DebuggerModel,
+    pub(super) active_build_run_id: Option<u64>,
+    pub(super) active_project_run_id: Option<u64>,
+    pub(super) project_run_status: Option<ProjectRunStatus>,
+    pub(super) run_panel_shows_project: bool,
+    pub(super) last_test_run: Option<LastTestRun>,
 }
 
 impl WorkspaceShell {
@@ -49,6 +62,32 @@ impl WorkspaceShell {
     #[must_use]
     pub const fn active_worktree_context(&self) -> Option<&WorktreeContextKey> {
         self.active_worktree.as_ref()
+    }
+
+    /// Returns the active [`WorktreeId`], if bound to a worktree context (`KOVA-104`).
+    #[must_use]
+    pub fn active_worktree_id(&self) -> Option<WorktreeId> {
+        self.active_worktree.as_ref().map(|k| k.worktree_id.clone())
+    }
+
+    /// Returns `true` when an incoming event's `worktree_id` targets the active worktree.
+    pub(super) fn matches_active_worktree(&self, worktree_id: Option<&WorktreeId>) -> bool {
+        match (self.active_worktree.as_ref(), worktree_id) {
+            (Some(active), Some(id)) => &active.worktree_id == id,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    /// Finds the inactive worktree snapshot matching `worktree_id`, if any.
+    pub(super) fn snapshot_for_worktree_mut(
+        &mut self,
+        worktree_id: &WorktreeId,
+    ) -> Option<&mut WorktreeLiveSnapshot> {
+        self.worktree_snapshots
+            .iter_mut()
+            .find(|(key, _)| &key.worktree_id == worktree_id)
+            .map(|(_, snapshot)| snapshot)
     }
 
     /// Returns the pinned tab-bar Run/Debug widget model.
@@ -115,6 +154,14 @@ impl WorkspaceShell {
                 document_modes: std::mem::take(&mut self.document_modes),
                 run_configs: std::mem::take(&mut self.run_configs),
                 last_run: self.last_run.take(),
+                bottom_panel: std::mem::take(&mut self.bottom_panel),
+                test_runner: std::mem::take(&mut self.test_runner),
+                debugger: std::mem::take(&mut self.debugger),
+                active_build_run_id: self.active_build_run_id.take(),
+                active_project_run_id: self.active_project_run_id.take(),
+                project_run_status: self.project_run_status.take(),
+                run_panel_shows_project: std::mem::take(&mut self.run_panel_shows_project),
+                last_test_run: self.last_test_run.take(),
             };
             self.worktree_snapshots.insert(prev_key, snapshot);
         }
@@ -131,6 +178,14 @@ impl WorkspaceShell {
             self.document_modes = restored.document_modes;
             self.run_configs = restored.run_configs;
             self.last_run = restored.last_run;
+            self.bottom_panel = restored.bottom_panel;
+            self.test_runner = restored.test_runner;
+            self.debugger = restored.debugger;
+            self.active_build_run_id = restored.active_build_run_id;
+            self.active_project_run_id = restored.active_project_run_id;
+            self.project_run_status = restored.project_run_status;
+            self.run_panel_shows_project = restored.run_panel_shows_project;
+            self.last_test_run = restored.last_test_run;
         } else {
             let root_pane = PaneId(1);
             self.split_tree = SplitTree::new(root_pane);
@@ -144,6 +199,14 @@ impl WorkspaceShell {
             self.document_modes.clear();
             self.run_configs.clear();
             self.last_run = None;
+            self.bottom_panel = BottomPanelModel::default();
+            self.test_runner = TestRunnerModel::default();
+            self.debugger = DebuggerModel::default();
+            self.active_build_run_id = None;
+            self.active_project_run_id = None;
+            self.project_run_status = None;
+            self.run_panel_shows_project = false;
+            self.last_test_run = None;
         }
 
         self.active_worktree = Some(next_key);
@@ -154,6 +217,7 @@ impl WorkspaceShell {
         self.close_parameter_info(cx);
         self.close_context_menu(cx);
 
+        self.refresh_debug_gutters(cx);
         self.sync_tab_bar_run_widget();
         let title = self.active_window_title();
         if self.window_title != title {

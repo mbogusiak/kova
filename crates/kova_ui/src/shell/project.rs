@@ -981,7 +981,10 @@ impl WorkspaceShell {
         self.run_panel_shows_project = false;
         self.project_run_label.borrow_mut().take();
         if let Some(cancel) = &self.cancel_run_sink {
-            cancel(super::CancelRunKind::All);
+            cancel(super::CancelRunRequest::new(
+                self.active_worktree_id(),
+                super::CancelRunKind::All,
+            ));
         }
         self.git_discover_task = None;
         self.status_bar.git_branch.clear();

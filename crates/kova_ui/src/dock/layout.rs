@@ -21,7 +21,7 @@ pub const BOTTOM_PANEL_MIN_HEIGHT_PX: f32 = 100.0;
 /// Maximum height of the bottom panel in logical pixels.
 pub const BOTTOM_PANEL_MAX_HEIGHT_PX: f32 = 520.0;
 /// Default height of the bottom panel in logical pixels (matches `UiSettings::bottom_panel_height`).
-pub const BOTTOM_PANEL_DEFAULT_HEIGHT_PX: f32 = 240.0;
+pub const BOTTOM_PANEL_DEFAULT_HEIGHT_PX: f32 = 210.0;
 
 /// Identifier of a dockable tool window in the `IntelliJ` New UI Islands shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -400,6 +400,16 @@ impl DockLayoutState {
         }
     }
 
+    /// Returns the rendered height of the bottom drawer: `0.0` when closed, or `bottom_height` when open.
+    #[must_use]
+    pub const fn effective_bottom_height(&self) -> f32 {
+        if self.bottom_open.is_some() {
+            self.bottom_height
+        } else {
+            0.0
+        }
+    }
+
     /// Moves keyboard focus to the given region.
     pub fn focus(&mut self, region: FocusedRegion) {
         self.focused = region;
@@ -586,5 +596,36 @@ mod tests {
         }
         assert_eq!(DockToolId::from_session_id("git"), Some(DockToolId::Commit));
         assert_eq!(DockToolId::from_session_id("unknown"), None);
+    }
+
+    #[test]
+    fn bottom_drawer_starts_at_zero_opens_to_210_resizes_and_preserves_left_drawer() {
+        let mut state = DockLayoutState::default();
+        assert_eq!(state.bottom_open, None);
+        assert!((state.effective_bottom_height() - 0.0).abs() < f32::EPSILON);
+        assert!((state.bottom_height - 210.0).abs() < f32::EPSILON);
+        let initial_left = state.left_open;
+
+        // ⌘4 Run opens bottom drawer to 210px without changing left_open.
+        state.toggle_tool(DockToolId::Run, PaneId(1));
+        assert_eq!(state.bottom_open, Some(DockToolId::Run));
+        assert!((state.effective_bottom_height() - 210.0).abs() < f32::EPSILON);
+        assert_eq!(state.left_open, initial_left);
+
+        // Resizing updates effective_bottom_height within bounds.
+        state.set_bottom_height(315.0);
+        assert!((state.effective_bottom_height() - 315.0).abs() < f32::EPSILON);
+
+        // ⌘5 Debug switches bottom drawer to Debug without altering left_open.
+        state.toggle_tool(DockToolId::Debug, PaneId(1));
+        assert_eq!(state.bottom_open, Some(DockToolId::Debug));
+        assert!((state.effective_bottom_height() - 315.0).abs() < f32::EPSILON);
+        assert_eq!(state.left_open, initial_left);
+
+        // Closing bottom drawer returns effective height to 0px and still preserves left_open.
+        state.toggle_tool(DockToolId::Debug, PaneId(1));
+        assert_eq!(state.bottom_open, None);
+        assert!((state.effective_bottom_height() - 0.0).abs() < f32::EPSILON);
+        assert_eq!(state.left_open, initial_left);
     }
 }

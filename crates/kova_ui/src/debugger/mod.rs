@@ -13,9 +13,12 @@
 pub mod debugger_panel;
 pub mod evaluate_modal;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use kova_core::WorktreeId;
 
 pub use debugger_panel::{DEBUG_ROW_HEIGHT_PX, DebuggerColors, DebuggerHandler};
 pub use evaluate_modal::{EvaluateModal, EvaluateState};
@@ -26,6 +29,9 @@ pub const VARIABLES_PAGE_SIZE: usize = 100;
 pub const STACK_PAGE_SIZE: usize = 64;
 /// Maximum number of console lines kept.
 const MAX_CONSOLE_LINES: usize = 5_000;
+/// Process-wide monotonic debug session identifier generator so concurrent worktrees never
+/// collide on `session_id` (`KOVA-104`).
+static NEXT_DEBUG_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A breakpoint as edited in the gutter / *Breakpoints* dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -178,7 +184,7 @@ pub enum EvaluateTarget {
     Watch(usize),
 }
 
-/// Kind of JVM target launched by a debug session (`KOVA-063`).
+/// Kind of target launched by a debug session (`KOVA-063`, `KOVA-104`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DebugTargetKind {
     /// Standard JVM `main` class launched directly via `java-debug`.
@@ -186,22 +192,30 @@ pub enum DebugTargetKind {
     MainClass,
     /// `JUnit` / `Spock` test class or method launched via Gradle/Maven with JDWP suspended.
     JvmTest,
+    /// Node.js / TypeScript script or package script via `js-debug`.
+    NodeScript,
+    /// Dart or Flutter application entry point via `dart debug_adapter`.
+    DartApp,
+    /// Dart or Flutter test file via `dart debug_adapter`.
+    DartTest,
 }
 
 /// How a debug session is started.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DebugLaunchRequest {
+    /// Worktree owning this debug session (`KOVA-104`).
+    pub worktree_id: Option<WorktreeId>,
     /// Session identifier echoed by every [`DebugUpdate`].
     pub session_id: u64,
     /// Toolbar title.
     pub label: String,
-    /// Fully qualified main class (or test target `Class` / `Class#method`) to launch.
+    /// Fully qualified main class (or test target `Class` / `Class#method`, or script path) to launch.
     pub main_class: String,
-    /// Target kind (`MainClass` vs `JvmTest`).
+    /// Target kind (`MainClass`, `JvmTest`, `NodeScript`, `DartApp`, `DartTest`).
     pub target_kind: DebugTargetKind,
-    /// Optional absolute file path for submodule resolution when debugging tests.
+    /// Optional absolute file path for submodule resolution or script/Dart debugging.
     pub target_file: Option<PathBuf>,
-    /// Attach to a JVM already listening on this JDWP port instead of launching.
+    /// Attach to a runtime already listening on this port instead of launching.
     pub attach_port: Option<u16>,
     /// Project root.
     pub project_root: Option<PathBuf>,
@@ -320,6 +334,56 @@ pub enum DebugUpdate {
 /// Host callback executing [`DebugCommand`]s off the UI thread.
 pub type DebugCommandSink = Arc<dyn Fn(u64, DebugCommand) + Send + Sync>;
 
+/// Reference to a selected stack frame included in a [`DebugStateHandoffRequest`] (`KOVA-104`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugFrameReference {
+    /// DAP frame identifier.
+    pub frame_id: i64,
+    /// Method / frame display name.
+    pub name: String,
+    /// Source file path, when available.
+    pub path: Option<PathBuf>,
+    /// 1-based source line number.
+    pub line: u32,
+}
+
+/// Reference to a selected variable or scope included in a [`DebugStateHandoffRequest`] (`KOVA-104`).
+///
+/// Intentionally carries only structured references (never formatted handoff payloads or secret
+/// redaction — those belong exclusively to `KOVA-106`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugVariableReference {
+    /// Variable or scope name.
+    pub name: String,
+    /// DAP container reference (`0` for leaf values).
+    pub variables_reference: i64,
+    /// Optional expression evaluating to this variable.
+    pub evaluate_name: Option<String>,
+    /// Optional runtime type name.
+    pub type_name: Option<String>,
+}
+
+/// Typed request emitted by the Debug drawer's *Send Debug State* action for `KOVA-106`.
+///
+/// `KOVA-104` owns only this typed request entry point; `KOVA-106` exclusively builds handoff
+/// payloads, redacts secrets, owns `⌘⇧F`, and sends to Herdr.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugStateHandoffRequest {
+    /// Worktree owning this debug session, when bound to a worktree context.
+    pub worktree_id: Option<WorktreeId>,
+    /// Active debug session identifier.
+    pub session_id: u64,
+    /// Selected thread identifier, if suspended.
+    pub thread_id: Option<i64>,
+    /// Selected stack frame references.
+    pub selected_frames: Vec<DebugFrameReference>,
+    /// Selected variable references.
+    pub selected_variables: Vec<DebugVariableReference>,
+}
+
+/// Host/coordinator callback receiving typed [`DebugStateHandoffRequest`]s (`KOVA-104` → `KOVA-106`).
+pub type DebugStateHandoffSink = Arc<dyn Fn(DebugStateHandoffRequest) + Send + Sync>;
+
 /// One row of the *Variables & Watches* tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VariableRow {
@@ -390,6 +454,24 @@ pub enum DebuggerAction {
     LoadMore(usize),
     /// Remove a watch.
     RemoveWatch(usize),
+    /// Toggle selection of a variable row for *Send Debug State*.
+    ToggleVariableSelection(usize),
+    /// Emit a typed [`DebugStateHandoffRequest`] for `KOVA-106`.
+    SendDebugState,
+    /// Jump to a breakpoint's source file and 1-based line.
+    JumpToBreakpoint {
+        /// Absolute breakpoint file path.
+        file: PathBuf,
+        /// 1-based line number.
+        line: u32,
+    },
+    /// Remove a breakpoint from the *Breakpoints* list.
+    RemoveBreakpoint {
+        /// Absolute breakpoint file path.
+        file: PathBuf,
+        /// 1-based line number.
+        line: u32,
+    },
 }
 
 /// Where a frame points to in the editor.
@@ -413,6 +495,7 @@ pub struct DebuggerModel {
     frames: Vec<FrameItem>,
     selected_frame: usize,
     variables: Vec<VariableRow>,
+    selected_variables: BTreeSet<usize>,
     watches: Vec<WatchItem>,
     console: Vec<String>,
     evaluate: Option<EvaluateModal>,
@@ -512,7 +595,8 @@ impl DebuggerModel {
         attach_port: Option<u16>,
         project_root: Option<PathBuf>,
     ) -> DebugCommand {
-        self.start_request(
+        self.start_target_in_worktree(
+            None,
             label,
             main_class,
             DebugTargetKind::MainClass,
@@ -530,7 +614,8 @@ impl DebuggerModel {
         target_file: Option<PathBuf>,
         project_root: Option<PathBuf>,
     ) -> DebugCommand {
-        self.start_request(
+        self.start_target_in_worktree(
+            None,
             label,
             test_target,
             DebugTargetKind::JvmTest,
@@ -540,8 +625,14 @@ impl DebuggerModel {
         )
     }
 
-    fn start_request(
+    /// Starts a new debug session scoped to `worktree_id` for any supported [`DebugTargetKind`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "launch request fields mirror DebugLaunchRequest directly"
+    )]
+    pub fn start_target_in_worktree(
         &mut self,
+        worktree_id: Option<WorktreeId>,
         label: impl Into<String>,
         main_class: impl Into<String>,
         target_kind: DebugTargetKind,
@@ -549,7 +640,7 @@ impl DebuggerModel {
         attach_port: Option<u16>,
         project_root: Option<PathBuf>,
     ) -> DebugCommand {
-        self.session_id += 1;
+        self.session_id = NEXT_DEBUG_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         self.label = label.into();
         self.status = DebuggerStatus::Connecting;
         self.threads.clear();
@@ -557,11 +648,13 @@ impl DebuggerModel {
         self.frames.clear();
         self.selected_frame = 0;
         self.variables.clear();
+        self.selected_variables.clear();
         self.console.clear();
         for spec in self.breakpoints.values_mut().flat_map(BTreeMap::values_mut) {
             spec.verified = None;
         }
         DebugCommand::Start(DebugLaunchRequest {
+            worktree_id,
             session_id: self.session_id,
             label: self.label.clone(),
             main_class: main_class.into(),
@@ -627,6 +720,83 @@ impl DebuggerModel {
         &self.variables
     }
 
+    /// Indices of variable rows currently selected for *Send Debug State*.
+    #[must_use]
+    pub const fn selected_variable_indices(&self) -> &BTreeSet<usize> {
+        &self.selected_variables
+    }
+
+    /// Toggles selection of variable row `index` for *Send Debug State*.
+    pub fn toggle_variable_selection(&mut self, index: usize) {
+        if matches!(self.variables.get(index), Some(VariableRow::Value { .. }))
+            && !self.selected_variables.remove(&index)
+        {
+            self.selected_variables.insert(index);
+        }
+    }
+
+    /// Builds a typed [`DebugStateHandoffRequest`] containing selected Frames and Variables
+    /// references for `KOVA-106`, or `None` when no active/suspended debug state exists.
+    ///
+    /// Does not build handoff payloads, redact secrets, or send anything to Herdr.
+    #[must_use]
+    pub fn build_handoff_request(
+        &self,
+        worktree_id: Option<WorktreeId>,
+    ) -> Option<DebugStateHandoffRequest> {
+        if !self.status.is_active() && self.frames.is_empty() {
+            return None;
+        }
+        let selected_frames = self
+            .selected_frame()
+            .map(|frame| {
+                vec![DebugFrameReference {
+                    frame_id: frame.id,
+                    name: frame.name.clone(),
+                    path: frame.path.clone(),
+                    line: frame.line,
+                }]
+            })
+            .unwrap_or_default();
+
+        let selected_variables: Vec<DebugVariableReference> = if self.selected_variables.is_empty()
+        {
+            self.variables
+                .iter()
+                .filter_map(|row| match row {
+                    VariableRow::Value { item, .. } => Some(DebugVariableReference {
+                        name: item.name.clone(),
+                        variables_reference: item.reference,
+                        evaluate_name: item.evaluate_name.clone(),
+                        type_name: item.type_name.clone(),
+                    }),
+                    VariableRow::Loading { .. } | VariableRow::More { .. } => None,
+                })
+                .collect()
+        } else {
+            self.selected_variables
+                .iter()
+                .filter_map(|&idx| match self.variables.get(idx) {
+                    Some(VariableRow::Value { item, .. }) => Some(DebugVariableReference {
+                        name: item.name.clone(),
+                        variables_reference: item.reference,
+                        evaluate_name: item.evaluate_name.clone(),
+                        type_name: item.type_name.clone(),
+                    }),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        Some(DebugStateHandoffRequest {
+            worktree_id,
+            session_id: self.session_id,
+            thread_id: self.selected_thread,
+            selected_frames,
+            selected_variables,
+        })
+    }
+
     /// *Watches*.
     #[must_use]
     pub fn watches(&self) -> &[WatchItem] {
@@ -661,28 +831,7 @@ impl DebuggerModel {
         }
         let mut follow_up = Vec::new();
         match update {
-            DebugUpdate::Status(status) => {
-                if let DebuggerStatus::Suspended {
-                    thread_id: Some(thread_id),
-                    ..
-                } = &status
-                {
-                    self.selected_thread = Some(*thread_id);
-                    follow_up.push(DebugCommand::LoadStack {
-                        thread_id: *thread_id,
-                    });
-                }
-                if !status.is_suspended() {
-                    self.frames.clear();
-                    self.selected_frame = 0;
-                    self.variables.clear();
-                }
-                if matches!(status, DebuggerStatus::Terminated { .. }) {
-                    self.threads.clear();
-                    self.selected_thread = None;
-                }
-                self.status = status;
-            }
+            DebugUpdate::Status(status) => self.apply_status(status, &mut follow_up),
             DebugUpdate::Threads(threads) => {
                 if self
                     .selected_thread
@@ -697,6 +846,7 @@ impl DebuggerModel {
                     self.frames = frames;
                     self.selected_frame = 0;
                     self.variables.clear();
+                    self.selected_variables.clear();
                     if let Some(frame) = self.frames.first() {
                         follow_up.push(DebugCommand::LoadScopes { frame_id: frame.id });
                     }
@@ -705,6 +855,7 @@ impl DebuggerModel {
             }
             DebugUpdate::Scopes { frame_id, scopes } => {
                 if self.selected_frame().map(|f| f.id) == Some(frame_id) {
+                    self.selected_variables.clear();
                     self.variables = scopes
                         .into_iter()
                         .map(|item| VariableRow::Value {
@@ -757,6 +908,30 @@ impl DebuggerModel {
             }
         }
         follow_up
+    }
+
+    fn apply_status(&mut self, status: DebuggerStatus, follow_up: &mut Vec<DebugCommand>) {
+        if let DebuggerStatus::Suspended {
+            thread_id: Some(thread_id),
+            ..
+        } = &status
+        {
+            self.selected_thread = Some(*thread_id);
+            follow_up.push(DebugCommand::LoadStack {
+                thread_id: *thread_id,
+            });
+        }
+        if !status.is_suspended() {
+            self.frames.clear();
+            self.selected_frame = 0;
+            self.variables.clear();
+            self.selected_variables.clear();
+        }
+        if matches!(status, DebuggerStatus::Terminated { .. }) {
+            self.threads.clear();
+            self.selected_thread = None;
+        }
+        self.status = status;
     }
 
     // -- User actions -------------------------------------------------------
@@ -1302,5 +1477,97 @@ mod tests {
             model.evaluate_modal().unwrap().state(),
             EvaluateState::Error(_)
         ));
+    }
+
+    #[test]
+    fn build_handoff_request_emits_typed_frame_and_variable_references_only() {
+        let mut model = DebuggerModel::default();
+        let dir = std::env::temp_dir();
+        let paths = kova_config::KovaPaths::from_roots(dir.clone(), dir.clone(), dir.clone())
+            .expect("valid temp paths");
+        let wt = WorktreeId::from_root(&dir, &paths).expect("valid worktree id");
+        assert!(model.build_handoff_request(Some(wt.clone())).is_none());
+
+        model.start_target_in_worktree(
+            Some(wt.clone()),
+            "App",
+            "com.acme.App",
+            DebugTargetKind::MainClass,
+            None,
+            None,
+            None,
+        );
+        let id = model.session_id();
+        suspended(&mut model);
+        model.apply(
+            id,
+            DebugUpdate::Stack {
+                thread_id: 1,
+                frames: frames(),
+            },
+        );
+        model.apply(
+            id,
+            DebugUpdate::Scopes {
+                frame_id: 10,
+                scopes: vec![
+                    VariableItem {
+                        name: "Locals".to_owned(),
+                        value: String::new(),
+                        type_name: None,
+                        reference: 100,
+                        indexed: None,
+                        evaluate_name: None,
+                    },
+                    VariableItem {
+                        name: "token".to_owned(),
+                        value: "sk-secret-raw-value".to_owned(),
+                        type_name: Some("String".to_owned()),
+                        reference: 0,
+                        indexed: None,
+                        evaluate_name: Some("token".to_owned()),
+                    },
+                ],
+            },
+        );
+
+        // Without explicit selection, all visible variable references are included.
+        let req_all = model
+            .build_handoff_request(Some(wt.clone()))
+            .expect("active suspended session must produce a handoff request");
+        assert_eq!(req_all.worktree_id, Some(wt.clone()));
+        assert_eq!(req_all.session_id, id);
+        assert_eq!(req_all.thread_id, Some(1));
+        assert_eq!(req_all.selected_frames.len(), 1);
+        assert_eq!(req_all.selected_frames[0].frame_id, 10);
+        assert_eq!(req_all.selected_variables.len(), 2);
+        assert_eq!(req_all.selected_variables[0].variables_reference, 100);
+        assert_eq!(req_all.selected_variables[1].name, "token");
+
+        // Selecting a specific variable row scopes selected_variables to just that reference.
+        let token_idx = model
+            .variable_rows()
+            .iter()
+            .position(|row| matches!(row, VariableRow::Value { item, .. } if item.name == "token"))
+            .expect("token variable row must be present");
+        model.toggle_variable_selection(token_idx);
+        let req_selected = model
+            .build_handoff_request(Some(wt))
+            .expect("handoff request with selected variable");
+        assert_eq!(req_selected.selected_variables.len(), 1);
+        assert_eq!(req_selected.selected_variables[0].name, "token");
+        assert_eq!(
+            req_selected.selected_variables[0].evaluate_name.as_deref(),
+            Some("token")
+        );
+    }
+
+    #[test]
+    fn separate_debugger_models_allocate_unique_session_ids() {
+        let mut wt_a = DebuggerModel::default();
+        let mut wt_b = DebuggerModel::default();
+        wt_a.start("A", "com.acme.A", None, None);
+        wt_b.start("B", "com.acme.B", None, None);
+        assert_ne!(wt_a.session_id(), wt_b.session_id());
     }
 }

@@ -167,31 +167,42 @@ pub enum AppEvent {
     ConfigUnavailable(String),
     /// A selected language-server process could not be started.
     LanguageServerUnavailable(String),
-    /// A batch of `JUnit` / `Cargo` *Test Runner* events for run `run_id` (`KOVA-040`).
+    /// A batch of `JUnit` / `Cargo` *Test Runner* events for run `run_id` (`KOVA-040`, `KOVA-104`).
     TestEvents {
+        /// Worktree owning this test run.
+        worktree_id: Option<kova_core::WorktreeId>,
         /// Run identifier from the shell's request.
         run_id: u64,
         /// Events in arrival order.
         events: Vec<kova_tools::junit::TestEvent>,
     },
-    /// A batch of streamed `Build Project` events for run `run_id` (`KOVA-058`).
+    /// A batch of streamed `Build Project` events for run `run_id` (`KOVA-058`, `KOVA-104`).
     BuildEvents {
+        /// Worktree owning this build.
+        worktree_id: Option<kova_core::WorktreeId>,
         /// Run identifier from the shell's build request.
         run_id: u64,
         /// Events in arrival order.
         events: Vec<kova_ui::BuildEvent>,
     },
-    /// A batch of default project run (`▶`) events for run `run_id` (`KOVA-083`).
+    /// A batch of default project run (`▶`) events for run `run_id` (`KOVA-083`, `KOVA-104`).
     ProjectRunEvents {
+        /// Worktree owning this run.
+        worktree_id: Option<kova_core::WorktreeId>,
         /// Run identifier from the shell's project run request.
         run_id: u64,
         /// Events in arrival order.
         events: Vec<kova_tools::junit::RunEvent>,
     },
-    /// Clears previous compiler/build diagnostics at the start of a build or test run (`KOVA-058`).
-    ClearBuildProblems,
-    /// Compile diagnostics of one file reported by the build server or compiler (`KOVA-040`, `KOVA-058`).
+    /// Clears previous compiler/build diagnostics at the start of a build or test run (`KOVA-058`, `KOVA-104`).
+    ClearBuildProblems {
+        /// Worktree whose build problems are cleared.
+        worktree_id: Option<kova_core::WorktreeId>,
+    },
+    /// Compile diagnostics of one file reported by the build server or compiler (`KOVA-040`, `KOVA-058`, `KOVA-104`).
     BuildProblems {
+        /// Worktree owning these build problems.
+        worktree_id: Option<kova_core::WorktreeId>,
         /// Project-relative file.
         file: String,
         /// Problems (empty clears the file).
@@ -199,8 +210,10 @@ pub enum AppEvent {
     },
     /// The `Recent Projects` list changed or finished loading (`KOVA-049`).
     RecentProjects(Result<Vec<kova_core::RecentProject>, String>),
-    /// An update of JVM debug session `session_id` (`KOVA-041`).
+    /// An update of debug session `session_id` (`KOVA-041`, `KOVA-104`).
     Debug {
+        /// Worktree owning this debug session.
+        worktree_id: Option<kova_core::WorktreeId>,
         /// Session identifier from the shell's start request.
         session_id: u64,
         /// Update for the *Debugger* dock.
@@ -896,6 +909,10 @@ pub fn spawn_background_work(
 }
 
 /// Applies one [`AppEvent`] to `shell` on the GPUI thread.
+#[allow(
+    clippy::too_many_lines,
+    reason = "central AppEvent dispatch table covering all background host events"
+)]
 pub fn handle_app_event(
     shell: &mut WorkspaceShell,
     event: AppEvent,
@@ -936,17 +953,39 @@ pub fn handle_app_event(
             format!("Live config reload unavailable: {message}"),
             cx,
         ),
-        AppEvent::TestEvents { run_id, events } => shell.apply_test_events(run_id, events, cx),
-        AppEvent::BuildEvents { run_id, events } => shell.apply_build_events(run_id, events, cx),
-        AppEvent::ProjectRunEvents { run_id, events } => {
-            shell.apply_project_run_events(run_id, events, cx);
+        AppEvent::TestEvents {
+            worktree_id,
+            run_id,
+            events,
+        } => shell.apply_test_events(worktree_id.as_ref(), run_id, events, cx),
+        AppEvent::BuildEvents {
+            worktree_id,
+            run_id,
+            events,
+        } => shell.apply_build_events(worktree_id.as_ref(), run_id, events, cx),
+        AppEvent::ProjectRunEvents {
+            worktree_id,
+            run_id,
+            events,
+        } => {
+            shell.apply_project_run_events(worktree_id.as_ref(), run_id, events, cx);
         }
-        AppEvent::ClearBuildProblems => shell.clear_build_problems(cx),
-        AppEvent::BuildProblems { file, problems } => {
-            shell.set_build_problems(&file, problems, cx);
+        AppEvent::ClearBuildProblems { worktree_id } => {
+            shell.clear_build_problems(worktree_id.as_ref(), cx);
         }
-        AppEvent::Debug { session_id, update } => {
-            shell.apply_debug_update(session_id, update, window, cx);
+        AppEvent::BuildProblems {
+            worktree_id,
+            file,
+            problems,
+        } => {
+            shell.set_build_problems(worktree_id.as_ref(), &file, problems, cx);
+        }
+        AppEvent::Debug {
+            worktree_id,
+            session_id,
+            update,
+        } => {
+            shell.apply_debug_update(worktree_id.as_ref(), session_id, update, window, cx);
         }
         AppEvent::RecentProjects(Ok(recent)) => {
             menus::refresh_menus(&recent, cx);
