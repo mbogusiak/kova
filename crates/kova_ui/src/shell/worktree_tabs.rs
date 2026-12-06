@@ -1,0 +1,580 @@
+//! Per-worktree live editor restoration, `Code | Diff` toggle, and pinned tab-bar Run/Debug
+//! widget for [`WorkspaceShell`] (`KOVA-099`).
+//!
+//! Consumes KOVA-092's [`ActiveWorkspaceContext`] without reimplementing `ProjectId`/`WorktreeId`
+//! derivation or atomic workspace activation. Switching worktrees restores that worktree's tabs,
+//! dirty buffers, cursor/scroll positions, split tree, active document, and run configuration
+//! selection while leaving `dock_layout.left_open` and `dock_layout.bottom_open` untouched.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use gpui::{
+    ClickEvent, Context, Div, FontWeight, InteractiveElement as _, ParentElement as _,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+};
+use kova_config::RunConfiguration;
+use kova_core::{
+    ActiveWorkspaceContext, EditorDocumentKey, EditorDocumentMode, EditorTabKind,
+    QueryConsoleState, WorktreeContextKey,
+};
+
+use super::{LastRunTarget, Palette, PaneState, WorkspaceShell, play_target};
+use crate::dock::{
+    PaneId, RunDebugWidgetAction, SplitTree, TabBarRunContext, TabBarRunWidgetModel,
+    render_run_play_icon, render_stop_icon,
+};
+use crate::document::DocumentState;
+use crate::editor::shared::SharedBuffer;
+use crate::git::DiffSource;
+use crate::keymap::DebugShellAction;
+
+/// Live in-memory editor state preserved for an inactive worktree across switches (`A → B → A`).
+pub(super) struct WorktreeLiveSnapshot {
+    pub(super) split_tree: SplitTree,
+    pub(super) panes: HashMap<PaneId, PaneState>,
+    pub(super) active_pane: PaneId,
+    pub(super) documents: HashMap<PathBuf, SharedBuffer>,
+    pub(super) doc_states: HashMap<PathBuf, DocumentState>,
+    pub(super) read_only_docs: HashSet<PathBuf>,
+    pub(super) query_consoles: HashMap<PathBuf, QueryConsoleState>,
+    pub(super) document_modes: HashMap<PathBuf, EditorDocumentMode>,
+    pub(super) run_configs: Vec<RunConfiguration>,
+    pub(super) last_run: Option<LastRunTarget>,
+}
+
+impl WorkspaceShell {
+    /// Returns the active worktree context key bound to the shell, if any.
+    #[must_use]
+    pub const fn active_worktree_context(&self) -> Option<&WorktreeContextKey> {
+        self.active_worktree.as_ref()
+    }
+
+    /// Returns the pinned tab-bar Run/Debug widget model.
+    #[must_use]
+    pub const fn tab_bar_run_widget(&self) -> &TabBarRunWidgetModel {
+        &self.tab_bar_run_widget
+    }
+
+    /// Returns the context-scoped [`EditorDocumentKey`] for the currently active tab, if a
+    /// worktree context and document are active.
+    #[must_use]
+    pub fn active_worktree_document_key(&self) -> Option<EditorDocumentKey> {
+        let context = self.active_worktree.clone()?;
+        let active_tab = self.active_tabs()?.active_tab()?;
+        let path = active_tab.path.clone()?;
+        Some(match active_tab.kind {
+            EditorTabKind::File => EditorDocumentKey::file(context, path),
+            EditorTabKind::SqlConsole => EditorDocumentKey::sql_console(context, path),
+        })
+    }
+
+    /// Returns the active document's `Code` vs `Diff` mode (defaults to [`EditorDocumentMode::Code`]).
+    #[must_use]
+    pub fn active_document_mode(&self) -> EditorDocumentMode {
+        if self.git_view_active() {
+            return EditorDocumentMode::Diff;
+        }
+        self.active_document_key()
+            .and_then(|path| self.document_modes.get(&path).copied())
+            .unwrap_or(EditorDocumentMode::Code)
+    }
+
+    /// Switches the shell's visible editor tabs, splits, dirty buffers, and pinned Run/Debug
+    /// widget to `active` (produced by `WorkspaceContexts::activate`).
+    ///
+    /// Preserves the outgoing worktree's live editor state for later restoration (`A → B → A`) and
+    /// explicitly leaves `self.dock_layout.left_open` and `self.dock_layout.bottom_open` unchanged.
+    pub fn activate_worktree_context(
+        &mut self,
+        active: &ActiveWorkspaceContext,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let next_key = WorktreeContextKey::from_active(active);
+        if self.active_worktree.as_ref() == Some(&next_key) {
+            self.sync_tab_bar_run_widget();
+            cx.notify();
+            return;
+        }
+
+        // Snapshot outgoing worktree state without touching dock drawer modes.
+        if let Some(prev_key) = self.active_worktree.take() {
+            let root_pane = PaneId(1);
+            let mut fresh_panes = HashMap::new();
+            fresh_panes.insert(root_pane, PaneState::new(root_pane));
+            let snapshot = WorktreeLiveSnapshot {
+                split_tree: std::mem::replace(&mut self.split_tree, SplitTree::new(root_pane)),
+                panes: std::mem::replace(&mut self.panes, fresh_panes),
+                active_pane: self.active_pane,
+                documents: std::mem::take(&mut self.documents),
+                doc_states: std::mem::take(&mut self.doc_states),
+                read_only_docs: std::mem::take(&mut self.read_only_docs),
+                query_consoles: std::mem::take(&mut self.query_consoles),
+                document_modes: std::mem::take(&mut self.document_modes),
+                run_configs: std::mem::take(&mut self.run_configs),
+                last_run: self.last_run.take(),
+            };
+            self.worktree_snapshots.insert(prev_key, snapshot);
+        }
+
+        // Restore incoming worktree state or start a clean single-pane editor workspace.
+        if let Some(restored) = self.worktree_snapshots.remove(&next_key) {
+            self.split_tree = restored.split_tree;
+            self.panes = restored.panes;
+            self.active_pane = restored.active_pane;
+            self.documents = restored.documents;
+            self.doc_states = restored.doc_states;
+            self.read_only_docs = restored.read_only_docs;
+            self.query_consoles = restored.query_consoles;
+            self.document_modes = restored.document_modes;
+            self.run_configs = restored.run_configs;
+            self.last_run = restored.last_run;
+        } else {
+            let root_pane = PaneId(1);
+            self.split_tree = SplitTree::new(root_pane);
+            self.panes.clear();
+            self.panes.insert(root_pane, PaneState::new(root_pane));
+            self.active_pane = root_pane;
+            self.documents.clear();
+            self.doc_states.clear();
+            self.read_only_docs.clear();
+            self.query_consoles.clear();
+            self.document_modes.clear();
+            self.run_configs.clear();
+            self.last_run = None;
+        }
+
+        self.active_worktree = Some(next_key);
+        self.project.set_root(&active.worktree_root);
+        self.project_run_label.borrow_mut().take();
+        self.close_completion_popup(cx);
+        self.close_hover_doc(cx);
+        self.close_parameter_info(cx);
+        self.close_context_menu(cx);
+
+        self.sync_tab_bar_run_widget();
+        let title = self.active_window_title();
+        if self.window_title != title {
+            self.window_title.clone_from(&title);
+            window.set_window_title(&title);
+        }
+        self.refresh_analysis(Duration::ZERO, cx);
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    /// Synchronizes [`Self::tab_bar_run_widget`] with the active worktree, active document, run
+    /// configurations, and running state without modifying any drawer state.
+    pub(super) fn sync_tab_bar_run_widget(&mut self) {
+        let active_doc = self.active_document_key();
+        let selected = play_target(self.last_run, self.run_configs.len());
+        let default_label = self.titlebar_run_label();
+        let is_running = self.is_any_run_active();
+        let has_last_run = self.last_run.is_some() || self.project_run_status.is_some();
+        self.tab_bar_run_widget.sync_context(TabBarRunContext {
+            context: self.active_worktree.clone(),
+            active_document: active_doc,
+            configurations: self.run_configs.clone(),
+            selected_index: selected,
+            default_label,
+            is_running,
+            has_last_run,
+        });
+    }
+
+    /// Executes an action from the pinned Run/Debug widget at the right edge of the editor tab bar.
+    pub fn handle_tab_bar_run_widget_action(
+        &mut self,
+        action: RunDebugWidgetAction,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match action {
+            RunDebugWidgetAction::ToggleDropdown => {
+                self.tab_bar_run_widget.toggle_dropdown();
+                cx.notify();
+            }
+            RunDebugWidgetAction::SelectConfiguration(index) => {
+                if self.tab_bar_run_widget.select_configuration(index) {
+                    self.last_run = Some(LastRunTarget::RunConfig(index));
+                }
+                cx.notify();
+            }
+            RunDebugWidgetAction::Run => {
+                self.tab_bar_run_widget.close_dropdown();
+                if let Some(idx) = self.tab_bar_run_widget.selected_index() {
+                    self.run_configuration(idx, cx);
+                } else {
+                    self.run_last_action(cx);
+                }
+                self.sync_tab_bar_run_widget();
+            }
+            RunDebugWidgetAction::Rerun => {
+                self.tab_bar_run_widget.close_dropdown();
+                if self.is_any_run_active() {
+                    self.stop_active_run_action(cx);
+                }
+                if let Some(idx) = self.tab_bar_run_widget.selected_index() {
+                    self.run_configuration(idx, cx);
+                } else {
+                    self.run_last_action(cx);
+                }
+                self.sync_tab_bar_run_widget();
+            }
+            RunDebugWidgetAction::Stop => {
+                self.tab_bar_run_widget.close_dropdown();
+                self.stop_active_run_action(cx);
+                self.sync_tab_bar_run_widget();
+            }
+            RunDebugWidgetAction::Debug => {
+                self.tab_bar_run_widget.close_dropdown();
+                self.run_debug_action(DebugShellAction::DebugContext, window, cx);
+                self.sync_tab_bar_run_widget();
+            }
+        }
+    }
+
+    /// Toggles `Code` vs `Diff` mode for the active document.
+    pub fn toggle_active_code_diff(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let next = self.active_document_mode().toggle();
+        self.set_active_document_mode(next, window, cx);
+    }
+
+    /// Sets `Code` or `Diff` mode for the active document.
+    pub fn set_active_document_mode(
+        &mut self,
+        mode: EditorDocumentMode,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(path) = self.active_document_key() else {
+            return;
+        };
+        self.document_modes.insert(path.clone(), mode);
+        if mode == EditorDocumentMode::Diff && !self.git_view_active() {
+            let rel = path.to_string_lossy().into_owned();
+            if !rel.starts_with("kova-diff://") && !rel.starts_with("kova-merge://") {
+                self.open_diff_view(DiffSource::LocalChanges { path: rel }, window, cx);
+            }
+        } else if mode == EditorDocumentMode::Code
+            && self.git_view_active()
+            && let Some(pane) = self.panes.get(&self.active_pane)
+            && let Some(tab_id) = pane.tabs.active_tab_id()
+        {
+            let active_pane = self.active_pane;
+            self.close_tab(active_pane, tab_id, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Renders the compact `Code | Diff` segmented toggle for the active document in the tab bar.
+    pub(super) fn render_code_diff_toggle(
+        &self,
+        pane_id: PaneId,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> Div {
+        let active_mode = self.active_document_mode();
+        let mut switcher = div()
+            .h(px(22.0))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(1.0))
+            .p(px(2.0))
+            .rounded(px(5.0))
+            .bg(p.input)
+            .border_1()
+            .border_color(p.border_subtle);
+        for mode in EditorDocumentMode::ALL {
+            let is_selected = mode == active_mode;
+            let mut btn = div()
+                .id(SharedString::from(format!(
+                    "code-diff-{}-{}",
+                    pane_id.0,
+                    mode.label()
+                )))
+                .h_full()
+                .px(px(6.0))
+                .rounded(px(3.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.set_active_pane(pane_id, cx);
+                    this.set_active_document_mode(mode, window, cx);
+                }))
+                .child(mode.label());
+            btn = if is_selected {
+                btn.bg(p.tab_active)
+                    .text_color(p.text_primary)
+                    .font_weight(FontWeight::SEMIBOLD)
+            } else {
+                btn.text_color(p.text_muted)
+                    .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
+            };
+            switcher = switcher.child(btn);
+        }
+        switcher
+    }
+
+    /// Renders the pinned Run/Debug widget anchored at the right edge of the editor tab bar:
+    /// configuration dropdown (`▾`) plus `▶ Run`, `↻ Rerun/Restart`, `■ Stop`, and `Debug`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "renders the pinned tab-bar Run/Debug widget controls as one cohesive GPUI strip"
+    )]
+    pub(super) fn render_tab_bar_run_widget(
+        &self,
+        pane_id: PaneId,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> Div {
+        let label = self.tab_bar_run_widget.selected_label();
+        let actions = self.tab_bar_run_widget.actions();
+        let dropdown_open = self.tab_bar_run_widget.is_dropdown_open();
+
+        let dropdown_btn = div()
+            .id(SharedString::from(format!(
+                "tabbar-run-config-{}",
+                pane_id.0
+            )))
+            .h(px(22.0))
+            .max_w(px(140.0))
+            .px(px(7.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(if dropdown_open {
+                p.border_focus
+            } else {
+                p.border_subtle
+            })
+            .bg(if dropdown_open { p.hover } else { p.input })
+            .text_size(px(11.0))
+            .text_color(p.text_primary)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover).border_color(p.text_muted))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.handle_tab_bar_run_widget_action(
+                    RunDebugWidgetAction::ToggleDropdown,
+                    window,
+                    cx,
+                );
+            }))
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(label),
+            )
+            .child(div().text_color(p.text_muted).child("▾"));
+
+        let run_btn = div()
+            .id(SharedString::from(format!("tabbar-run-play-{}", pane_id.0)))
+            .w(px(22.0))
+            .h(px(22.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.handle_tab_bar_run_widget_action(RunDebugWidgetAction::Run, window, cx);
+            }))
+            .child(render_run_play_icon(if actions.can_run {
+                p.run_icon
+            } else {
+                p.text_muted
+            }));
+
+        let rerun_btn = div()
+            .id(SharedString::from(format!(
+                "tabbar-run-rerun-{}",
+                pane_id.0
+            )))
+            .w(px(22.0))
+            .h(px(22.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .text_size(px(12.0))
+            .text_color(if actions.can_rerun {
+                p.run_icon
+            } else {
+                p.text_muted
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.handle_tab_bar_run_widget_action(RunDebugWidgetAction::Rerun, window, cx);
+            }))
+            .child("↻");
+
+        let stop_btn = div()
+            .id(SharedString::from(format!("tabbar-run-stop-{}", pane_id.0)))
+            .w(px(22.0))
+            .h(px(22.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.handle_tab_bar_run_widget_action(RunDebugWidgetAction::Stop, window, cx);
+            }))
+            .child(render_stop_icon(if actions.can_stop {
+                p.error
+            } else {
+                p.text_muted
+            }));
+
+        let debug_btn = div()
+            .id(SharedString::from(format!(
+                "tabbar-run-debug-{}",
+                pane_id.0
+            )))
+            .h(px(22.0))
+            .px(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .text_size(px(11.0))
+            .text_color(if actions.can_debug {
+                p.text_secondary
+            } else {
+                p.text_muted
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover).text_color(p.text_primary))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.handle_tab_bar_run_widget_action(RunDebugWidgetAction::Debug, window, cx);
+            }))
+            .child("Debug");
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.0))
+            .child(div().w(px(1.0)).h(px(14.0)).mx(px(3.0)).bg(p.border_subtle))
+            .child(dropdown_btn)
+            .child(run_btn)
+            .child(rerun_btn)
+            .child(stop_btn)
+            .child(debug_btn)
+    }
+
+    /// Renders the floating configuration dropdown menu when the pinned Run/Debug widget dropdown
+    /// is open.
+    pub(super) fn render_tab_bar_run_dropdown_overlay(
+        &self,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> Option<Stateful<Div>> {
+        if !self.tab_bar_run_widget.is_dropdown_open() {
+            return None;
+        }
+        let selected = self.tab_bar_run_widget.selected_index();
+        let configs = self.tab_bar_run_widget.configurations();
+        let mut menu = div()
+            .id("tabbar-run-config-menu")
+            .absolute()
+            .top(px(72.0))
+            .right(px(16.0))
+            .w(px(220.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(p.border_focus)
+            .bg(p.island)
+            .shadow_md()
+            .flex()
+            .flex_col();
+
+        if configs.is_empty() {
+            menu = menu.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .child(self.tab_bar_run_widget.selected_label()),
+            );
+        } else {
+            for (idx, config) in configs.iter().enumerate() {
+                let is_selected = selected == Some(idx);
+                let mut row = div()
+                    .id(SharedString::from(format!("tabbar-run-config-item-{idx}")))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(11.5))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.handle_tab_bar_run_widget_action(
+                            RunDebugWidgetAction::SelectConfiguration(idx),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(config.name.clone());
+                row = if is_selected {
+                    row.bg(p.tab_active)
+                        .text_color(p.text_primary)
+                        .font_weight(FontWeight::SEMIBOLD)
+                } else {
+                    row.text_color(p.text_secondary)
+                };
+                menu = menu.child(row);
+            }
+        }
+        Some(menu)
+    }
+
+    /// Closes the pinned Run/Debug configuration dropdown if open.
+    pub(super) fn close_tab_bar_run_dropdown(&mut self) {
+        self.tab_bar_run_widget.close_dropdown();
+    }
+
+    /// Helper used by `open_query_console` to ensure SQL tabs carry `EditorTabKind::SqlConsole`.
+    pub(super) fn mark_active_tab_as_sql_console(
+        &mut self,
+        path: &Path,
+        title: String,
+    ) -> Option<crate::dock::TabId> {
+        let pane_id = self.active_pane;
+        let pane = self.panes.get_mut(&pane_id)?;
+        let id = pane.tabs.find_by_path(path).map(|t| t.id)?;
+        pane.tabs.set_title(id, title);
+        // Ensure the tab kind is SqlConsole if it was created through `show_document`.
+        let existing_dirty = pane.tabs.find_by_path(path).is_some_and(|t| t.is_dirty);
+        let existing_ro = pane.tabs.find_by_path(path).is_some_and(|t| t.is_read_only);
+        if pane
+            .tabs
+            .find_by_path(path)
+            .is_some_and(|t| t.kind != EditorTabKind::SqlConsole)
+        {
+            // Re-open with SqlConsole kind preserving state isn't needed if we update kind directly;
+            // TabGroupModel stores `kind` on `TabItem`.
+            pane.tabs.set_kind(id, EditorTabKind::SqlConsole);
+            pane.tabs.set_dirty(id, existing_dirty);
+            pane.tabs.set_read_only(id, existing_ro);
+        }
+        Some(id)
+    }
+}

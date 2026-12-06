@@ -66,8 +66,10 @@ mod project_panel;
 mod quick_fix;
 mod refactor;
 mod update_modal;
+mod worktree_tabs;
 
 use context_menu::ContextMenuState;
+use worktree_tabs::WorktreeLiveSnapshot;
 
 pub use open_project_modal::{
     MAX_DIRTY_PREVIEW_ITEMS, OpenProjectButton, OpenProjectDirtyEntry, OpenProjectKeyOutcome,
@@ -118,10 +120,10 @@ use crate::dock::{
     FocusToggle, FocusedRegion, LEFT_STRIPE_BOTTOM_TOOLS, LEFT_STRIPE_TOP_TOOLS, LayoutDensity,
     PaneId, ProblemEntry, ProblemRow, ProblemSeverity, ProjectIconPalette, ProjectNode,
     ProjectNodeKind, ProjectTreeModel, RIGHT_STRIPE_BOTTOM_TOOLS, RIGHT_STRIPE_TOP_TOOLS,
-    SplitAxis, SplitTree, StatusBarState, StructureModel, TabGroupModel, TabId, TabItem,
-    ToolStripeTooltip, TreeActivation, VimModeBadge, render_build_hammer_icon, render_file_icon,
-    render_kova_brand_icon, render_run_play_icon, render_run_tests_icon, render_stop_icon,
-    render_tool_icon, stripe_icon_color,
+    SplitAxis, SplitTree, StatusBarState, StructureModel, TabBarRunWidgetModel, TabGroupModel,
+    TabId, TabItem, ToolStripeTooltip, TreeActivation, VimModeBadge, format_breadcrumb_label,
+    render_build_hammer_icon, render_file_icon, render_kova_brand_icon, render_run_play_icon,
+    render_run_tests_icon, render_stop_icon, render_tool_icon, stripe_icon_color,
 };
 use crate::document::{
     CompletionSink, DefinitionOutcome, DefinitionRequest, DefinitionSink, DefinitionTargetKind,
@@ -618,6 +620,14 @@ pub struct WorkspaceShell {
     on_first_frame: Option<FirstFrameCallback>,
     /// Active project: root, titlebar name and generation-tagged loading phase (`KOVA-049`).
     project: ActiveProject,
+    /// Active `(ProjectId, WorktreeId)` context key (`KOVA-099`).
+    active_worktree: Option<kova_core::WorktreeContextKey>,
+    /// Live editor snapshots preserved for inactive worktrees (`KOVA-099`).
+    worktree_snapshots: HashMap<kova_core::WorktreeContextKey, WorktreeLiveSnapshot>,
+    /// Per-document `Code` vs `Diff` toggle state in the active worktree (`KOVA-099`).
+    document_modes: HashMap<PathBuf, kova_core::EditorDocumentMode>,
+    /// Pinned Run/Debug widget anchored at the right edge of the editor tab bar (`KOVA-099`).
+    tab_bar_run_widget: TabBarRunWidgetModel,
     /// Whether initial workspace session restoration completed for the active project (`KOVA-078`).
     session_ready: bool,
     /// Canonical workspace hash supplied by [`Self::apply_restored_session`] (`KOVA-078`).
@@ -923,6 +933,10 @@ impl WorkspaceShell {
             exit_after_first_frame,
             on_first_frame,
             project: ActiveProject::unloaded("kova-orders"),
+            active_worktree: None,
+            worktree_snapshots: HashMap::new(),
+            document_modes: HashMap::new(),
+            tab_bar_run_widget: TabBarRunWidgetModel::default(),
             session_ready: false,
             session_workspace_hash: None,
             pending_expanded_dirs: None,
@@ -2091,6 +2105,7 @@ impl WorkspaceShell {
             }
             Err(err) => self.run_configs_error = Some(err),
         }
+        self.sync_tab_bar_run_widget();
     }
 
     /// Re-reads `kova.toml` off the UI thread.
@@ -2733,6 +2748,7 @@ impl WorkspaceShell {
             }
         }
         self.set_active_pane(pane, cx);
+        self.sync_tab_bar_run_widget();
         self.refresh_analysis(Duration::ZERO, cx);
         self.emit_save_session(cx);
         self.focus_active_editor(window, cx);
@@ -2760,6 +2776,7 @@ impl WorkspaceShell {
             self.set_active_pane(pane, cx);
         }
         self.drop_unused_documents();
+        self.sync_tab_bar_run_widget();
         self.refresh_analysis(Duration::ZERO, cx);
         self.emit_save_session(cx);
         self.focus_active_editor(window, cx);
@@ -2778,6 +2795,8 @@ impl WorkspaceShell {
         self.read_only_docs
             .retain(|path| documents.contains_key(path));
         self.query_consoles
+            .retain(|path, _| documents.contains_key(path));
+        self.document_modes
             .retain(|path, _| documents.contains_key(path));
         self.prune_document_diagnostics();
     }
@@ -2993,6 +3012,7 @@ impl WorkspaceShell {
         self.dock_layout
             .focus(FocusedRegion::EditorPane(self.active_pane));
         self.drop_unused_documents();
+        self.sync_tab_bar_run_widget();
         self.refresh_analysis(Duration::ZERO, cx);
     }
 
@@ -3787,12 +3807,8 @@ impl WorkspaceShell {
         );
         self.show_document(&path, buffer, None, window, cx);
 
-        let pane_id = self.active_pane;
-        let tab_id = self.panes.get_mut(&pane_id).and_then(|pane| {
-            let id = pane.tabs.find_by_path(&path).map(|t| t.id)?;
-            pane.tabs.set_title(id, title);
-            Some(id)
-        });
+        let tab_id = self.mark_active_tab_as_sql_console(&path, title);
+        self.sync_tab_bar_run_widget();
         cx.notify();
         tab_id
     }
@@ -7984,6 +8000,15 @@ impl WorkspaceShell {
                     Self::render_markdown_mode_switcher(pane_id, active_mode, active_tab_id, p, cx)
                 });
 
+        let code_diff_toggle = pane
+            .tabs
+            .active_tab()
+            .and_then(|tab| tab.path.as_deref())
+            .is_some()
+            .then(|| self.render_code_diff_toggle(pane_id, p, cx));
+        let run_widget =
+            (pane_id == self.active_pane).then(|| self.render_tab_bar_run_widget(pane_id, p, cx));
+
         div()
             .h(px(TAB_BAR_HEIGHT_PX))
             .w_full()
@@ -8024,9 +8049,11 @@ impl WorkspaceShell {
                             .text_color(p.text_muted)
                             .child(breadcrumbs),
                     )
+                    .children(code_diff_toggle)
                     .children(md_switcher)
                     .child(action("split-right", "◫", SplitAxis::Horizontal))
-                    .child(action("split-down", "⬓", SplitAxis::Vertical)),
+                    .child(action("split-down", "⬓", SplitAxis::Vertical))
+                    .children(run_widget),
             )
     }
 
@@ -8453,6 +8480,7 @@ impl Render for WorkspaceShell {
                 this.handle_hover_doc_outside_click(event, cx);
                 this.handle_parameter_info_outside_click(event, cx);
                 this.handle_project_overlay_outside_click(event, window, cx);
+                this.close_tab_bar_run_dropdown();
             }))
             .child(self.render_titlebar(p, cx))
             .child(workspace);
@@ -8497,6 +8525,10 @@ impl WorkspaceShell {
             None => root,
         };
         let root = match self.render_project_dropdown_overlay(p, cx) {
+            Some(overlay) => root.child(overlay),
+            None => root,
+        };
+        let root = match self.render_tab_bar_run_dropdown_overlay(p, cx) {
             Some(overlay) => root.child(overlay),
             None => root,
         };
@@ -8780,18 +8812,7 @@ fn resolve_markdown_relative_path(doc_path: Option<&Path>, target: &Path) -> Opt
 
 /// Builds the discrete breadcrumb label (`src › main › java › …`) for the tab bar.
 fn breadcrumb_label(path: &Path) -> String {
-    let parts: Vec<String> = path
-        .parent()
-        .into_iter()
-        .flat_map(Path::components)
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    if parts.len() > 3 {
-        let tail = &parts[parts.len() - 2..];
-        format!("{} › … › {}", parts[0], tail.join(" › "))
-    } else {
-        parts.join(" › ")
-    }
+    format_breadcrumb_label(path)
 }
 
 /// Extracts the branch name from the contents of `.git/HEAD`.

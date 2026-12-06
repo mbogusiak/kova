@@ -7,6 +7,7 @@
 
 pub mod active;
 pub mod build_tool;
+pub mod editor_context;
 pub mod recent;
 pub mod scanner;
 pub mod session;
@@ -22,6 +23,9 @@ pub use active::{ActiveProject, ProjectGeneration, ProjectPhase};
 pub use build_tool::{
     BuildCommandOptions, BuildToolCommand, BuildToolKind, BuildToolProject, BuildTreeNode,
     build_tool_command, detect_build_tool, parse_build_tool_project,
+};
+pub use editor_context::{
+    CursorScrollState, EditorDocumentKey, EditorDocumentMode, EditorTabKind, WorktreeContextKey,
 };
 pub use recent::{MAX_RECENT_PROJECTS_IN_MENU, RecentProject, RecentProjectsStore};
 pub use scanner::{

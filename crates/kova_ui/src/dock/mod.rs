@@ -13,6 +13,7 @@ pub mod status_bar;
 pub mod structure;
 pub mod tabs;
 pub mod tool_icons;
+pub mod worktree_editor;
 
 pub use bottom_panel::{
     BottomPanelModel, BottomTab, BuildLogKind, BuildLogLine, BuildRunStatus, ProblemEntry,
@@ -41,3 +42,7 @@ pub use status_bar::{BadgeVariant, StatusBarState, VimModeBadge};
 pub use structure::{StructureModel, StructureSymbolItem};
 pub use tabs::{TabGroupModel, TabId, TabItem};
 pub use tool_icons::{ToolStripeTooltip, render_tool_icon, stripe_icon_color};
+pub use worktree_editor::{
+    RunDebugActionAvailability, RunDebugWidgetAction, TabBarRunContext, TabBarRunWidgetModel,
+    WorktreeDocumentEntry, WorktreeEditorManager, WorktreeEditorState, format_breadcrumb_label,
+};
