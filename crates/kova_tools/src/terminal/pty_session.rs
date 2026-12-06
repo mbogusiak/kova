@@ -9,6 +9,7 @@
 //! grace period) and reaps it on a background thread, so no orphaned shell survives a closed
 //! tab or window.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
+use kova_config::{ChildProcessEnvironment, WorktreePathBoundary};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use super::env_builder::TerminalEnv;
@@ -50,9 +52,9 @@ pub struct PtySpawnConfig {
     pub program: PathBuf,
     /// Program arguments.
     pub args: Vec<String>,
-    /// Working directory (the project root).
+    /// Working directory (normally the project/worktree root).
     pub cwd: Option<PathBuf>,
-    /// Environment overrides on top of the inherited environment.
+    /// Explicit environment overrides on top of Kova's child-process allowlist.
     pub env: TerminalEnv,
     /// Initial grid size.
     pub size: TerminalSize,
@@ -137,16 +139,39 @@ impl PtySession {
     /// # Errors
     /// Returns [`TerminalError`] when the PTY cannot be opened or the program cannot start.
     pub fn spawn(config: &PtySpawnConfig) -> Result<Self, TerminalError> {
+        let requested_cwd = match &config.cwd {
+            Some(cwd) => cwd.clone(),
+            None => std::env::current_dir().map_err(|error| {
+                TerminalError::OpenPty(format!(
+                    "cannot determine terminal working directory: {error}"
+                ))
+            })?,
+        };
+        let boundary = WorktreePathBoundary::new(&requested_cwd, &[]).map_err(|error| {
+            TerminalError::OpenPty(format!("invalid terminal working directory: {error}"))
+        })?;
+        let overrides: BTreeMap<String, String> = config
+            .env
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        let child_env = ChildProcessEnvironment::from_process(&overrides).map_err(|error| {
+            TerminalError::OpenPty(format!("terminal child environment rejected: {error}"))
+        })?;
         let pair = native_pty_system()
             .openpty(pty_size(config.size))
             .map_err(|err| TerminalError::OpenPty(err.to_string()))?;
 
         let mut cmd = CommandBuilder::new(&config.program);
         cmd.args(&config.args);
-        if let Some(cwd) = &config.cwd {
-            cmd.cwd(cwd);
-        }
-        for (key, value) in config.env.iter() {
+        cmd.cwd(boundary.root());
+        cmd.env_clear();
+        for (key, value) in child_env.variables() {
             cmd.env(key, value);
         }
 

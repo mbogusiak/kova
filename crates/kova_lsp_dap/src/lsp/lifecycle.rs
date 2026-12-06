@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use kova_config::EffectiveConfig;
+use kova_config::{ChildProcessEnvironment, EffectiveConfig, WorktreePathBoundary};
 use kova_toolchain::JdtlsLaunchSpec;
 use lsp_types::{InitializeResult, ServerCapabilities};
 use serde::Serialize;
@@ -429,15 +429,23 @@ impl JdtlsClient {
     pub async fn start_with_command(
         program: &Path,
         args: &[String],
-        config: ClientRuntimeConfig,
+        mut config: ClientRuntimeConfig,
     ) -> Result<Self, LspDapError> {
         let program_name = program.display().to_string();
         let spawn_failed = |reason: String| LspDapError::SpawnFailed {
             program: program_name.clone(),
             reason,
         };
+        let boundary = WorktreePathBoundary::new(&config.project_root, &[])
+            .map_err(|error| spawn_failed(format!("invalid worktree root: {error}")))?;
+        config.project_root = boundary.root().to_path_buf();
+        let child_env =
+            ChildProcessEnvironment::from_process(&std::collections::BTreeMap::new())
+                .map_err(|error| spawn_failed(format!("child environment rejected: {error}")))?;
         let mut child = Command::new(program)
             .args(args)
+            .env_clear()
+            .envs(child_env.variables())
             .current_dir(&config.project_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -474,10 +482,16 @@ impl JdtlsClient {
             program: program.clone(),
             reason,
         };
+        let boundary = WorktreePathBoundary::new(&spec.working_dir, &[])
+            .map_err(|error| spawn_failed(format!("invalid worktree root: {error}")))?;
+        config.project_root = boundary.root().to_path_buf();
+        let child_env = ChildProcessEnvironment::from_process(&spec.env)
+            .map_err(|error| spawn_failed(format!("child environment rejected: {error}")))?;
         let mut child = Command::new(&spec.java_bin)
             .args(&spec.jvm_and_app_args)
-            .envs(&spec.env)
-            .current_dir(&spec.working_dir)
+            .env_clear()
+            .envs(child_env.variables())
+            .current_dir(boundary.root())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

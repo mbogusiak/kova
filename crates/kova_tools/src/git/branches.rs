@@ -519,19 +519,38 @@ impl GitRepository {
     }
 
     fn run_git_command(&self, op: &'static str, args: &[&str]) -> GitResult<String> {
+        let boundary =
+            kova_config::WorktreePathBoundary::new(self.workdir(), &[]).map_err(|err| {
+                GitError::RemoteCommandFailed {
+                    op,
+                    message: format!("invalid worktree root: {err}"),
+                }
+            })?;
+        let mut overrides = BTreeMap::new();
+        overrides.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
+        let child_env =
+            kova_config::ChildProcessEnvironment::from_process(&overrides).map_err(|err| {
+                GitError::RemoteCommandFailed {
+                    op,
+                    message: format!("git child environment rejected: {err}"),
+                }
+            })?;
         let output = Command::new("git")
             .args(args)
-            .current_dir(self.workdir())
-            .env("GIT_TERMINAL_PROMPT", "0")
+            .env_clear()
+            .envs(child_env.variables())
+            .current_dir(boundary.root())
             .stdin(Stdio::null())
             .output()
             .map_err(|err| GitError::RemoteCommandFailed {
                 op,
-                message: err.to_string(),
+                message: kova_config::redact_sensitive_text(&err.to_string()),
             })?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout =
+            kova_config::redact_sensitive_text(String::from_utf8_lossy(&output.stdout).trim());
+        let stderr =
+            kova_config::redact_sensitive_text(String::from_utf8_lossy(&output.stderr).trim());
         let combined = match (stdout.is_empty(), stderr.is_empty()) {
             (false, false) => format!("{stdout}\n{stderr}"),
             (false, true) => stdout,

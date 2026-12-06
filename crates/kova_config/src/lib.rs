@@ -8,6 +8,7 @@ pub mod databases;
 pub mod document;
 pub mod model;
 pub mod paths;
+pub mod process_boundary;
 pub mod project;
 pub mod run_config;
 pub mod watcher;
@@ -22,6 +23,10 @@ pub use model::{
     TerminalSettings, UiSettings, UpdatesSettings,
 };
 pub use paths::{KovaPaths, PathsError};
+pub use process_boundary::{
+    ChildProcessEnvironment, ProcessBoundaryError, WorktreePathBoundary, redact_sensitive_text,
+    worktree_port, worktree_port_offset,
+};
 pub use project::{
     EffectiveConfig, ProjectBuildTool, ProjectConfig, ProjectConfigDocument,
     ProjectEditorOverrides, ProjectHttpConfig, ProjectJvmOverrides, RunConfigKind,

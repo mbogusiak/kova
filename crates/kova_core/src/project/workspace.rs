@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use kova_config::KovaPaths;
+use kova_config::{
+    KovaPaths, ProcessBoundaryError, WorktreePathBoundary, worktree_port, worktree_port_offset,
+};
 use serde::{Deserialize, Serialize};
 
 use super::session::{WorkspaceSession, load_workspace_session_or_default};
@@ -39,6 +41,18 @@ impl ProjectId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Returns a deterministic non-zero port offset in `1..=999` for this worktree.
+    #[must_use]
+    pub fn port_offset(&self) -> u16 {
+        worktree_port_offset(&self.0)
+    }
+
+    /// Returns `base_port + self.port_offset()` if it fits in a TCP port.
+    #[must_use]
+    pub fn port(&self, base_port: u16) -> Option<u16> {
+        worktree_port(base_port, &self.0)
+    }
 }
 
 impl fmt::Display for ProjectId {
@@ -68,6 +82,18 @@ impl WorktreeId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Returns a deterministic non-zero port offset in `1..=999` for this worktree.
+    #[must_use]
+    pub fn port_offset(&self) -> u16 {
+        worktree_port_offset(&self.0)
+    }
+
+    /// Returns `base_port + self.port_offset()` if it fits in a TCP port.
+    #[must_use]
+    pub fn port(&self, base_port: u16) -> Option<u16> {
+        worktree_port(base_port, &self.0)
+    }
 }
 
 impl fmt::Display for WorktreeId {
@@ -87,6 +113,34 @@ pub struct WorktreeWorkspace {
     pub session: WorkspaceSession,
     /// Diagnostic retained when migration had to fall back from an invalid legacy session.
     pub session_warning: Option<String>,
+}
+
+impl WorktreeWorkspace {
+    /// Constructs a canonical filesystem boundary rooted at this worktree plus optional
+    /// explicitly allowlisted external symlink roots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessBoundaryError::InvalidRoot`] if the worktree root or an allowlisted root
+    /// is not an existing directory.
+    pub fn path_boundary(
+        &self,
+        allowed_symlink_roots: &[PathBuf],
+    ) -> Result<WorktreePathBoundary, ProcessBoundaryError> {
+        WorktreePathBoundary::new(&self.root, allowed_symlink_roots)
+    }
+
+    /// Returns the deterministic non-zero port offset in `1..=999` for this worktree.
+    #[must_use]
+    pub fn port_offset(&self) -> u16 {
+        self.id.port_offset()
+    }
+
+    /// Returns `base_port + self.port_offset()` if it fits in a TCP port.
+    #[must_use]
+    pub fn port(&self, base_port: u16) -> Option<u16> {
+        self.id.port(base_port)
+    }
 }
 
 /// A project identity and its registered physical worktrees.
@@ -1023,5 +1077,27 @@ mod tests {
             .expect("validated active session")
             .expect("active context exists");
         assert_eq!(active_session.open_tabs.len(), 0);
+    }
+
+    #[test]
+    fn worktree_workspace_exposes_canonical_boundary_and_deterministic_port() {
+        let temp = TempDir::new().expect("temporary directory");
+        let paths = paths(&temp);
+        let wt_a = temp.path().join("wt-a");
+        let wt_b = temp.path().join("wt-b");
+        std::fs::create_dir_all(wt_a.join("src")).expect("wt-a");
+        std::fs::create_dir_all(&wt_b).expect("wt-b");
+        std::fs::write(wt_a.join("src/lib.rs"), "pub fn ok() {}\n").expect("lib.rs");
+
+        let project = ProjectWorkspace::open(&wt_a, &paths).expect("open wt-a");
+        let worktree = project.worktrees.values().next().expect("main worktree");
+        let boundary = worktree.path_boundary(&[]).expect("worktree boundary");
+        assert_eq!(boundary.root(), worktree.root.as_path());
+        assert!(boundary.resolve_existing(Path::new("src/lib.rs")).is_ok());
+        assert!(boundary.resolve_existing(Path::new("../wt-b")).is_err());
+
+        let offset = worktree.port_offset();
+        assert!((1..=999).contains(&offset));
+        assert_eq!(worktree.port(8080), Some(8080 + offset));
     }
 }

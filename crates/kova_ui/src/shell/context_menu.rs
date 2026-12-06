@@ -1901,7 +1901,9 @@ impl WorkspaceShell {
             let (result, head) = cx
                 .background_executor()
                 .spawn(async move {
-                    let result = repo.run_context_operation(&operation);
+                    let confirmed = matches!(operation, GitContextOperation::Rollback(_));
+                    let result =
+                        repo.run_context_operation_with_confirmation(&operation, confirmed);
                     let head = if result.is_ok() {
                         repo.head().ok()
                     } else {

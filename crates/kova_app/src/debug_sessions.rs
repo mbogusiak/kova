@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use kova_config::{ProjectBuildTool, ProjectConfig};
+use kova_config::{
+    ChildProcessEnvironment, ProjectBuildTool, ProjectConfig, WorktreePathBoundary,
+    redact_sensitive_text,
+};
 use kova_lsp_dap::bsp::{apply_submodule_scope, resolve_submodule_for_file};
 use kova_lsp_dap::dap::{
     BreakpointStore, DapClient, DapScope, DapStackFrame, DapVariable, DebugEvent, DebugSession,
@@ -149,8 +152,11 @@ fn spawn_test_for_jdwp(
     command: &TestCommand,
     reporter: &Reporter,
 ) -> Result<(Child, oneshot::Receiver<()>), String> {
+    let boundary = WorktreePathBoundary::new(&command.working_dir, &[])
+        .map_err(|error| format!("invalid worktree root: {error}"))?;
+    let working_dir = boundary.root();
     let toolchain = resolve_toolchain_env(&ToolchainEnvOptions {
-        project_root: Some(command.working_dir.clone()),
+        project_root: Some(working_dir.to_path_buf()),
         ..ToolchainEnvOptions::default()
     });
     let mut env_vars = toolchain.vars;
@@ -176,10 +182,13 @@ fn spawn_test_for_jdwp(
         }
     }
 
+    let child_env =
+        ChildProcessEnvironment::from_process(&env_vars).map_err(|error| error.to_string())?;
     let mut child = Command::new(&resolved_program)
         .args(&resolved_args)
-        .envs(&env_vars)
-        .current_dir(&command.working_dir)
+        .env_clear()
+        .envs(child_env.variables())
+        .current_dir(working_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -229,6 +238,7 @@ async fn pump_test_debug_stream<R: AsyncRead + Unpin>(
         {
             tx.send(()).ok();
         }
+        let line = redact_sensitive_text(&line);
         let formatted = if is_stderr {
             format!("[stderr] {line}\n")
         } else {
@@ -533,6 +543,7 @@ async fn handle_event(session: &mut DebugSession, event: DebugEvent, reporter: &
             reporter.send(DebugUpdate::Status(DebuggerStatus::Running));
         }
         DebugEvent::Output { category, text } => {
+            let text = redact_sensitive_text(&text);
             let text = match category {
                 OutputCategory::Stderr => format!("[stderr] {text}"),
                 OutputCategory::Stdout | OutputCategory::Console => text,

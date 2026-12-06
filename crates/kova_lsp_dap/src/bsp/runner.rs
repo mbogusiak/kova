@@ -10,6 +10,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
+use kova_config::{ChildProcessEnvironment, WorktreePathBoundary, redact_sensitive_text};
 use kova_toolchain::{
     DartSdkKind, ToolchainEnvOptions, build_augmented_path, discover_dart_sdk, resolve_executable,
     resolve_toolchain_env,
@@ -598,7 +599,18 @@ async fn run_cli_streaming(
     sink: &mpsc::UnboundedSender<BspEvent>,
     started: SystemTime,
 ) -> Result<bool, LspDapError> {
+    let boundary = WorktreePathBoundary::new(working_dir, &[]).map_err(|error| {
+        LspDapError::InvalidArgument {
+            reason: format!("invalid worktree root for child process: {error}"),
+        }
+    })?;
+    let working_dir = boundary.root();
     let prepared = prepare_command_env(working_dir, extra_env, program, args);
+    let child_env = ChildProcessEnvironment::from_process(&prepared.env_vars).map_err(|error| {
+        LspDapError::InvalidArgument {
+            reason: format!("child process environment rejected: {error}"),
+        }
+    })?;
     if matches!(tool, BuildTool::Gradle | BuildTool::Maven)
         && let Some(java_home) = prepared.env_vars.get("JAVA_HOME")
     {
@@ -617,7 +629,8 @@ async fn run_cli_streaming(
     let program_display = prepared.program.display().to_string();
     let mut child = Command::new(&prepared.program)
         .args(&prepared.args)
-        .envs(&prepared.env_vars)
+        .env_clear()
+        .envs(child_env.variables())
         .current_dir(working_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -715,7 +728,7 @@ async fn pump_lines<R: AsyncRead + Unpin>(
                 drop(sink.send(BspEvent::Test(TestEvent::Output {
                     id: None,
                     stream: out_stream,
-                    text,
+                    text: redact_sensitive_text(&text),
                 })));
             }
             if !decoded.diagnostics.is_empty() {
@@ -732,7 +745,7 @@ async fn pump_lines<R: AsyncRead + Unpin>(
         drop(sink.send(BspEvent::Test(TestEvent::Output {
             id: None,
             stream,
-            text: line.clone(),
+            text: redact_sensitive_text(&line),
         })));
 
         let diags = compiler_parser.parse_line(&line);

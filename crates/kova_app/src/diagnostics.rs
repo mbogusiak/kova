@@ -138,10 +138,20 @@ fn run_eslint(
     let working_directory = project_root
         .or_else(|| filename.parent())
         .unwrap_or_else(|| Path::new("."));
+    let Ok(boundary) = kova_config::WorktreePathBoundary::new(working_directory, &[]) else {
+        return Vec::new();
+    };
+    let Ok(child_env) =
+        kova_config::ChildProcessEnvironment::from_process(&std::collections::BTreeMap::new())
+    else {
+        return Vec::new();
+    };
     let Ok(mut child) = Command::new(program)
         .args(["--format", "json", "--stdin", "--stdin-filename"])
         .arg(filename)
-        .current_dir(working_directory)
+        .env_clear()
+        .envs(child_env.variables())
+        .current_dir(boundary.root())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
