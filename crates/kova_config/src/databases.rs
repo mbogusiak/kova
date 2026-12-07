@@ -28,7 +28,7 @@ const FORBIDDEN_SECRET_KEYS: [&str; 6] = [
     "token",
 ];
 
-/// Supported SQL database engines.
+/// Supported database engines (SQL and `NoSQL` adapters).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DatabaseDialect {
     /// `PostgreSQL` (default port `5432`).
@@ -43,6 +43,12 @@ pub enum DatabaseDialect {
     /// Embedded `SQLite` database file or `:memory:`.
     #[serde(rename = "sqlite")]
     Sqlite,
+    /// `MongoDB` document database (default port `27017`).
+    #[serde(rename = "mongodb")]
+    MongoDb,
+    /// `Redis` in-memory key-value store (default port `6379`).
+    #[serde(rename = "redis")]
+    Redis,
 }
 
 impl DatabaseDialect {
@@ -53,6 +59,8 @@ impl DatabaseDialect {
             Self::Postgres => Some(5432),
             Self::MySql | Self::MariaDb => Some(3306),
             Self::Sqlite => None,
+            Self::MongoDb => Some(27_017),
+            Self::Redis => Some(6379),
         }
     }
 
@@ -62,11 +70,28 @@ impl DatabaseDialect {
         matches!(self, Self::Sqlite)
     }
 
-    /// Quotes an identifier according to the dialect's SQL rules.
+    /// Returns `true` for relational SQL engines (`PostgreSQL`, `MySQL`, `MariaDB`, `SQLite`).
+    #[must_use]
+    pub const fn is_sql(self) -> bool {
+        matches!(
+            self,
+            Self::Postgres | Self::MySql | Self::MariaDb | Self::Sqlite
+        )
+    }
+
+    /// Returns `true` for non-SQL engines (`MongoDB`, `Redis`).
+    #[must_use]
+    pub const fn is_nosql(self) -> bool {
+        matches!(self, Self::MongoDb | Self::Redis)
+    }
+
+    /// Quotes an identifier according to the dialect's identifier rules.
     #[must_use]
     pub fn quote_ident(self, ident: &str) -> String {
         match self {
-            Self::Postgres | Self::Sqlite => format!("\"{}\"", ident.replace('"', "\"\"")),
+            Self::Postgres | Self::Sqlite | Self::MongoDb | Self::Redis => {
+                format!("\"{}\"", ident.replace('"', "\"\""))
+            }
             Self::MySql | Self::MariaDb => format!("`{}`", ident.replace('`', "``")),
         }
     }
@@ -79,6 +104,8 @@ impl DatabaseDialect {
             Self::MySql => "MySQL",
             Self::MariaDb => "MariaDB",
             Self::Sqlite => "SQLite",
+            Self::MongoDb => "MongoDB",
+            Self::Redis => "Redis",
         }
     }
 
@@ -90,6 +117,8 @@ impl DatabaseDialect {
             Self::MySql => "mysql",
             Self::MariaDb => "mariadb",
             Self::Sqlite => "sqlite",
+            Self::MongoDb => "mongodb",
+            Self::Redis => "redis",
         }
     }
 }
@@ -531,13 +560,28 @@ impl ConnectionProfile {
                     reason: "port must be between 1 and 65535".to_owned(),
                 });
             }
-            if let Some(db) = self.database.as_deref()
-                && (db.trim().is_empty() || db.contains('\0'))
-            {
-                return Err(ConfigError::Validation {
-                    field: "connections.database",
-                    reason: "database name must not be blank when provided".to_owned(),
-                });
+            if let Some(db) = self.database.as_deref() {
+                if db.trim().is_empty() || db.contains('\0') {
+                    return Err(ConfigError::Validation {
+                        field: "connections.database",
+                        reason: "database name must not be blank when provided".to_owned(),
+                    });
+                }
+                if self.dialect == DatabaseDialect::Redis {
+                    let trimmed = db.trim();
+                    let digits = trimmed
+                        .strip_prefix("db")
+                        .or_else(|| trimmed.strip_prefix("DB"))
+                        .unwrap_or(trimmed);
+                    if digits.parse::<u16>().is_err() {
+                        return Err(ConfigError::Validation {
+                            field: "connections.database",
+                            reason: format!(
+                                "Redis database index must be a non-negative integer (e.g. `0` or `db0`), got `{trimmed}`"
+                            ),
+                        });
+                    }
+                }
             }
             if let Some(user) = self.username.as_deref()
                 && user.contains('\0')
@@ -1435,9 +1479,21 @@ mod tests {
         assert_eq!(DatabaseDialect::MySql.default_port(), Some(3306));
         assert_eq!(DatabaseDialect::MariaDb.default_port(), Some(3306));
         assert_eq!(DatabaseDialect::Sqlite.default_port(), None);
+        assert_eq!(DatabaseDialect::MongoDb.default_port(), Some(27_017));
+        assert_eq!(DatabaseDialect::Redis.default_port(), Some(6379));
 
         assert!(!DatabaseDialect::Postgres.is_file_based());
         assert!(DatabaseDialect::Sqlite.is_file_based());
+        assert!(DatabaseDialect::Postgres.is_sql());
+        assert!(DatabaseDialect::MongoDb.is_nosql());
+        assert!(DatabaseDialect::Redis.is_nosql());
+        assert!(!DatabaseDialect::MongoDb.is_sql());
+        assert!(!DatabaseDialect::Redis.is_sql());
+
+        assert_eq!(DatabaseDialect::MongoDb.display_name(), "MongoDB");
+        assert_eq!(DatabaseDialect::MongoDb.as_str(), "mongodb");
+        assert_eq!(DatabaseDialect::Redis.display_name(), "Redis");
+        assert_eq!(DatabaseDialect::Redis.as_str(), "redis");
 
         assert_eq!(
             DatabaseDialect::Postgres.quote_ident("my\"col"),
@@ -1446,6 +1502,53 @@ mod tests {
         assert_eq!(DatabaseDialect::MySql.quote_ident("my`col"), "`my``col`");
         assert_eq!(DatabaseDialect::MariaDb.quote_ident("users"), "`users`");
         assert_eq!(DatabaseDialect::Sqlite.quote_ident("users"), "\"users\"");
+    }
+
+    #[test]
+    fn mongodb_and_redis_profiles_validate_and_enforce_prod_read_only() {
+        let mut mongo = sample_pg_profile("mongo-prod");
+        mongo.name = "Orders Mongo".to_owned();
+        mongo.dialect = DatabaseDialect::MongoDb;
+        mongo.environment = EnvironmentTag::Prod;
+        mongo.read_only = false;
+        mongo.port = None;
+        mongo.database = Some("orders".to_owned());
+        mongo.validate().expect("valid mongo profile");
+        assert_eq!(mongo.effective_port(), Some(27_017));
+        assert!(mongo.effective_read_only());
+        assert_eq!(
+            mongo.preview_url(),
+            "mongodb://kova@db.internal:27017/orders"
+        );
+
+        let mut redis = sample_pg_profile("redis-prod");
+        redis.name = "Cache Redis".to_owned();
+        redis.dialect = DatabaseDialect::Redis;
+        redis.environment = EnvironmentTag::Prod;
+        redis.read_only = false;
+        redis.port = None;
+        redis.database = Some("0".to_owned());
+        redis.validate().expect("valid redis profile");
+        assert_eq!(redis.effective_port(), Some(6379));
+        assert!(redis.effective_read_only());
+        assert_eq!(redis.preview_url(), "redis://kova@db.internal:6379/0");
+
+        let mut redis_db_prefix = redis.clone();
+        redis_db_prefix.database = Some("db3".to_owned());
+        redis_db_prefix.validate().expect("db3 valid");
+
+        let mut redis_bad_db = redis;
+        redis_bad_db.database = Some("not-a-db".to_owned());
+        assert!(redis_bad_db.validate().is_err());
+
+        let mut doc = DatabasesDocument::default_template().expect("template");
+        doc.upsert_profile(&mongo).expect("upsert mongo");
+        doc.upsert_profile(&redis_db_prefix).expect("upsert redis");
+        let serialized = doc.to_toml_string();
+        assert!(serialized.contains("dialect = \"mongodb\""));
+        assert!(serialized.contains("dialect = \"redis\""));
+        let reparsed = DatabasesDocument::from_toml_str(&serialized).expect("reparse");
+        assert_eq!(reparsed.profiles().len(), 2);
     }
 
     #[test]

@@ -37,6 +37,11 @@ name              = "db_worker_lifecycle_headless"
 path              = "tests/db_worker_lifecycle_headless.rs"
 required-features = ["db-drivers"]
 
+[[test]]
+name              = "db_mongodb_redis_headless"
+path              = "tests/db_mongodb_redis_headless.rs"
+required-features = ["db-drivers"]
+
 [dependencies]
 alacritty_terminal  = { workspace = true }
 gix                 = { workspace = true }

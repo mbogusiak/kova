@@ -74,6 +74,28 @@ impl DbCategoryKind {
             Self::Functions => "Functions",
         }
     }
+
+    /// Engine-adapted category folder title (`Collections` for `MongoDB`, `Keys` for `Redis`).
+    #[must_use]
+    pub const fn title_for_engine(self, engine: DbEngine) -> &'static str {
+        match (self, engine) {
+            (Self::Tables, DbEngine::MongoDb) => "Collections",
+            (Self::Tables, DbEngine::Redis) => "Keys",
+            _ => self.title(),
+        }
+    }
+
+    /// Relevant categories displayed for `engine`.
+    #[must_use]
+    pub const fn categories_for_engine(engine: DbEngine) -> &'static [Self] {
+        match engine {
+            DbEngine::MongoDb => &[Self::Tables, Self::Indexes],
+            DbEngine::Redis => &[Self::Tables],
+            DbEngine::PostgreSql | DbEngine::MySql | DbEngine::MariaDb | DbEngine::Sqlite => {
+                &Self::ALL
+            }
+        }
+    }
 }
 
 /// Informational / loading / error placeholder child row in the lazy tree.
@@ -1426,6 +1448,7 @@ impl DatabaseExplorerModel {
                     for schema in schemas {
                         append_filtered_schema_rows(
                             id,
+                            entry.summary.config.engine,
                             schema,
                             &needle,
                             ds_matches,
@@ -1479,7 +1502,13 @@ impl DatabaseExplorerModel {
                 }
                 LoadState::Loaded(schemas) => {
                     for schema in schemas {
-                        append_expanded_schema_rows(id, schema, &self.expanded, &mut rows);
+                        append_expanded_schema_rows(
+                            id,
+                            entry.summary.config.engine,
+                            schema,
+                            &self.expanded,
+                            &mut rows,
+                        );
                     }
                 }
             }
@@ -1532,6 +1561,7 @@ fn placeholder_row(parent: DbNodeKey, depth: u16, kind: PlaceholderKind) -> DbTr
 
 fn append_expanded_schema_rows(
     id: &DataSourceId,
+    engine: DbEngine,
     schema: &SchemaMeta,
     expanded: &HashSet<DbNodeKey>,
     out: &mut Vec<DbTreeRow>,
@@ -1563,8 +1593,16 @@ fn append_expanded_schema_rows(
             ));
         }
         LoadState::Loaded(objects) => {
-            for cat in DbCategoryKind::ALL {
-                append_expanded_category_rows(id, &schema.name, cat, objects, expanded, out);
+            for &cat in DbCategoryKind::categories_for_engine(engine) {
+                append_expanded_category_rows(
+                    id,
+                    engine,
+                    &schema.name,
+                    cat,
+                    objects,
+                    expanded,
+                    out,
+                );
             }
         }
     }
@@ -1572,6 +1610,7 @@ fn append_expanded_schema_rows(
 
 fn append_expanded_category_rows(
     id: &DataSourceId,
+    engine: DbEngine,
     schema_name: &str,
     cat: DbCategoryKind,
     objects: &SchemaObjects,
@@ -1584,7 +1623,7 @@ fn append_expanded_category_rows(
     out.push(DbTreeRow {
         key: cat_key,
         depth: 2,
-        label: cat.title().to_owned(),
+        label: cat.title_for_engine(engine).to_owned(),
         expandable: count > 0,
         expanded: is_expanded && count > 0,
         kind: DbTreeRowKind::Category {
@@ -1698,6 +1737,7 @@ fn append_columns_state(
 
 fn append_filtered_schema_rows(
     id: &DataSourceId,
+    engine: DbEngine,
     schema: &SchemaMeta,
     needle: &str,
     force_include_children: bool,
@@ -1706,9 +1746,10 @@ fn append_filtered_schema_rows(
     let schema_matches = force_include_children || contains_ci(&schema.name, needle);
     let mut cat_rows = Vec::new();
     if let LoadState::Loaded(objects) = &schema.objects_state {
-        for cat in DbCategoryKind::ALL {
+        for &cat in DbCategoryKind::categories_for_engine(engine) {
             append_filtered_category_rows(
                 id,
+                engine,
                 &schema.name,
                 cat,
                 objects,
@@ -1734,8 +1775,13 @@ fn append_filtered_schema_rows(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal tree filter helper passes source, engine, schema, category, and output accumulator"
+)]
 fn append_filtered_category_rows(
     id: &DataSourceId,
+    engine: DbEngine,
     schema_name: &str,
     cat: DbCategoryKind,
     objects: &SchemaObjects,
@@ -1743,7 +1789,8 @@ fn append_filtered_category_rows(
     force_include: bool,
     out: &mut Vec<DbTreeRow>,
 ) {
-    let cat_matches = force_include || contains_ci(cat.title(), needle);
+    let title = cat.title_for_engine(engine);
+    let cat_matches = force_include || contains_ci(title, needle);
     let mut item_rows = Vec::new();
 
     match cat {
@@ -1799,7 +1846,7 @@ fn append_filtered_category_rows(
         out.push(DbTreeRow {
             key: DbNodeKey::Category(id.clone(), schema_name.to_owned(), cat),
             depth: 2,
-            label: cat.title().to_owned(),
+            label: title.to_owned(),
             expandable: count > 0,
             expanded: true,
             kind: DbTreeRowKind::Category {
@@ -1978,6 +2025,8 @@ struct DbIconPalette {
     mysql: Hsla,
     mariadb: Hsla,
     sqlite: Hsla,
+    mongodb: Hsla,
+    redis: Hsla,
     schema: Hsla,
     table: Hsla,
     view: Hsla,
@@ -1996,6 +2045,8 @@ impl DbIconPalette {
                 mysql: rgb_hex(0x0056_D4DD),
                 mariadb: rgb_hex(0x00F6_C177),
                 sqlite: rgb_hex(0x0098_E08D),
+                mongodb: rgb_hex(0x004A_DE80),
+                redis: rgb_hex(0x00F8_7171),
                 schema: rgb_hex(0x007D_D3FC),
                 table: rgb_hex(0x0060_A5FA),
                 view: rgb_hex(0x007D_D3FC),
@@ -2011,6 +2062,8 @@ impl DbIconPalette {
                 mysql: rgb_hex(0x000E_7490),
                 mariadb: rgb_hex(0x00B4_5309),
                 sqlite: rgb_hex(0x0015_803D),
+                mongodb: rgb_hex(0x0016_6534),
+                redis: rgb_hex(0x00B9_1C1C),
                 schema: rgb_hex(0x0002_84C7),
                 table: rgb_hex(0x0025_63EB),
                 view: rgb_hex(0x000E_7490),
@@ -2029,6 +2082,8 @@ impl DbIconPalette {
             DbEngine::MySql => self.mysql,
             DbEngine::MariaDb => self.mariadb,
             DbEngine::Sqlite => self.sqlite,
+            DbEngine::MongoDb => self.mongodb,
+            DbEngine::Redis => self.redis,
         }
     }
 }
@@ -3795,5 +3850,80 @@ mod tests {
 
         // Failure event preserves current explorer selection.
         assert_eq!(model.selected(), Some(&table_key));
+    }
+
+    #[test]
+    fn mongodb_and_redis_render_engine_specific_categories_and_prod_badges() {
+        let mut model = DatabaseExplorerModel::new();
+        let mongo_id = DataSourceId("mongo-prod".to_owned());
+        let redis_id = DataSourceId("redis-prod".to_owned());
+
+        let mut mongo_src = sample_source("mongo-prod", "Orders Mongo");
+        mongo_src.config.engine = DbEngine::MongoDb;
+        mongo_src.config.port = Some(27_017);
+        mongo_src.config.database = Some("orders".to_owned());
+
+        let mut redis_src = sample_source("redis-prod", "Sessions Redis");
+        redis_src.config.engine = DbEngine::Redis;
+        redis_src.config.port = Some(6379);
+        redis_src.config.database = Some("0".to_owned());
+
+        model.set_sources(vec![mongo_src, redis_src]);
+        model.apply_event(DatabaseEvent::SchemasLoaded {
+            source_id: mongo_id.clone(),
+            schemas: vec![SchemaMeta {
+                name: "orders".to_owned(),
+                objects_state: LoadState::NotLoaded,
+            }],
+        });
+        model.apply_event(DatabaseEvent::SchemaObjectsLoaded {
+            source_id: mongo_id.clone(),
+            schema: "orders".to_owned(),
+            objects: SchemaObjects {
+                tables: vec![TableMeta {
+                    schema: "orders".to_owned(),
+                    name: "invoices".to_owned(),
+                    estimated_rows: None,
+                    columns_state: LoadState::NotLoaded,
+                }],
+                ..SchemaObjects::default()
+            },
+        });
+        model.apply_event(DatabaseEvent::SchemasLoaded {
+            source_id: redis_id.clone(),
+            schemas: vec![SchemaMeta {
+                name: "db0".to_owned(),
+                objects_state: LoadState::NotLoaded,
+            }],
+        });
+        model.apply_event(DatabaseEvent::SchemaObjectsLoaded {
+            source_id: redis_id.clone(),
+            schema: "db0".to_owned(),
+            objects: SchemaObjects {
+                tables: vec![TableMeta {
+                    schema: "db0".to_owned(),
+                    name: "session:42".to_owned(),
+                    estimated_rows: None,
+                    columns_state: LoadState::NotLoaded,
+                }],
+                ..SchemaObjects::default()
+            },
+        });
+
+        drop(model.expand_node(&DbNodeKey::DataSource(mongo_id.clone())));
+        drop(model.expand_node(&DbNodeKey::Schema(mongo_id, "orders".to_owned())));
+        drop(model.expand_node(&DbNodeKey::DataSource(redis_id.clone())));
+        drop(model.expand_node(&DbNodeKey::Schema(redis_id, "db0".to_owned())));
+
+        let labels: Vec<&str> = model
+            .visible_rows()
+            .iter()
+            .map(|r| r.label.as_str())
+            .collect();
+        assert!(labels.contains(&"Collections"));
+        assert!(labels.contains(&"Indexes"));
+        assert!(labels.contains(&"Keys"));
+        assert!(!labels.contains(&"Sequences"));
+        assert!(!labels.contains(&"Functions"));
     }
 }

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use kova_config::{ConnectionProfile, DatabaseDialect};
 
-use crate::db::driver::ensure_read_only_sql;
+use crate::db::driver::ensure_read_only_for_dialect;
 use crate::db::error::DbError;
 use crate::db::model::{
     CellValue, ConnectionTestSuccess, ParameterizedStatement, QueryCancelHandle, QueryResultSet,
@@ -227,7 +227,7 @@ impl DatabaseSession {
         cancel: &QueryCancelHandle,
     ) -> Result<QueryResultSet, DbError> {
         self.ensure_open()?;
-        ensure_read_only_sql(self.read_only, sql)?;
+        ensure_read_only_for_dialect(self.dialect, self.read_only, sql)?;
         let reply = self
             .supervisor
             .request(
@@ -268,7 +268,7 @@ impl DatabaseSession {
         cancel: &QueryCancelHandle,
     ) -> Result<QueryResultSet, DbError> {
         self.ensure_open()?;
-        ensure_read_only_sql(self.read_only, sql)?;
+        ensure_read_only_for_dialect(self.dialect, self.read_only, sql)?;
         let reply = self
             .supervisor
             .request(
@@ -536,7 +536,7 @@ pub(crate) mod local {
     use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 
     use crate::db::driver::{
-        DbConnection, await_with_cancel_and_timeout, ensure_read_only_sql, open_connection,
+        DbConnection, await_with_cancel_and_timeout, ensure_read_only_for_dialect, open_connection,
     };
     use crate::db::error::DbError;
     use crate::db::model::{
@@ -868,7 +868,8 @@ pub(crate) mod local {
             max_rows: usize,
             cancel: &QueryCancelHandle,
         ) -> Result<QueryResultSet, DbError> {
-            ensure_read_only_sql(self.read_only, sql)?;
+            let dialect = self.lease.conn()?.dialect();
+            ensure_read_only_for_dialect(dialect, self.read_only, sql)?;
             if self.tx_mode == TransactionMode::Manual && !self.in_transaction {
                 self.begin(cancel).await?;
             }
@@ -884,7 +885,8 @@ pub(crate) mod local {
             max_rows: usize,
             cancel: &QueryCancelHandle,
         ) -> Result<QueryResultSet, DbError> {
-            ensure_read_only_sql(self.read_only, sql)?;
+            let dialect = self.lease.conn()?.dialect();
+            ensure_read_only_for_dialect(dialect, self.read_only, sql)?;
             if self.tx_mode == TransactionMode::Manual && !self.in_transaction {
                 self.begin(cancel).await?;
             }

@@ -645,7 +645,11 @@ fn push_sql_literal(out: &mut String, val: &DbValue, engine: DbEngine) {
         DbValue::Null => out.push_str("NULL"),
         DbValue::Bool(b) => match engine {
             DbEngine::Sqlite => out.push(if *b { '1' } else { '0' }),
-            DbEngine::PostgreSql | DbEngine::MySql | DbEngine::MariaDb => {
+            DbEngine::PostgreSql
+            | DbEngine::MySql
+            | DbEngine::MariaDb
+            | DbEngine::MongoDb
+            | DbEngine::Redis => {
                 out.push_str(if *b { "TRUE" } else { "FALSE" });
             }
         },
@@ -676,7 +680,11 @@ fn push_sql_literal(out: &mut String, val: &DbValue, engine: DbEngine) {
                 push_hex_lower(out, bytes);
                 out.push('\'');
             }
-            DbEngine::MySql | DbEngine::MariaDb | DbEngine::Sqlite => {
+            DbEngine::MySql
+            | DbEngine::MariaDb
+            | DbEngine::Sqlite
+            | DbEngine::MongoDb
+            | DbEngine::Redis => {
                 out.push_str("X'");
                 push_hex_lower(out, bytes);
                 out.push('\'');

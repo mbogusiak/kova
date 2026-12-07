@@ -58,7 +58,7 @@ impl DataSourceId {
     }
 }
 
-/// Supported SQL database engines selectable in the UI.
+/// Supported database engines selectable in the UI (SQL and `NoSQL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DbEngine {
     /// `PostgreSQL` (`$1, $2` placeholders, `"ident"` quotes, default port `5432`).
@@ -70,11 +70,22 @@ pub enum DbEngine {
     MariaDb,
     /// Embedded `SQLite` database file or `:memory:` (`?` placeholders, `"ident"` quotes).
     Sqlite,
+    /// `MongoDB` document database (default port `27017`).
+    MongoDb,
+    /// `Redis` in-memory key-value store (default port `6379`).
+    Redis,
 }
 
 impl DbEngine {
     /// All database engines in selector display order.
-    pub const ALL: [Self; 4] = [Self::PostgreSql, Self::MySql, Self::MariaDb, Self::Sqlite];
+    pub const ALL: [Self; 6] = [
+        Self::PostgreSql,
+        Self::MySql,
+        Self::MariaDb,
+        Self::Sqlite,
+        Self::MongoDb,
+        Self::Redis,
+    ];
 
     /// Human-readable engine name.
     #[must_use]
@@ -84,6 +95,8 @@ impl DbEngine {
             Self::MySql => "MySQL",
             Self::MariaDb => "MariaDB",
             Self::Sqlite => "SQLite",
+            Self::MongoDb => "MongoDB",
+            Self::Redis => "Redis",
         }
     }
 
@@ -95,6 +108,8 @@ impl DbEngine {
             Self::MySql => "MySQL",
             Self::MariaDb => "Maria",
             Self::Sqlite => "SQLite",
+            Self::MongoDb => "Mongo",
+            Self::Redis => "Redis",
         }
     }
 
@@ -106,6 +121,8 @@ impl DbEngine {
             Self::MySql => "mysql",
             Self::MariaDb => "mariadb",
             Self::Sqlite => "sqlite",
+            Self::MongoDb => "mongodb",
+            Self::Redis => "redis",
         }
     }
 
@@ -116,16 +133,19 @@ impl DbEngine {
             Self::PostgreSql => Some(5432),
             Self::MySql | Self::MariaDb => Some(3306),
             Self::Sqlite => None,
+            Self::MongoDb => Some(27_017),
+            Self::Redis => Some(6379),
         }
     }
 
-    /// Default schema name assumed when none is specified explicitly.
+    /// Default schema / namespace name assumed when none is specified explicitly.
     #[must_use]
     pub const fn default_schema(self) -> Option<&'static str> {
         match self {
             Self::PostgreSql => Some("public"),
             Self::Sqlite => Some("main"),
-            Self::MySql | Self::MariaDb => None,
+            Self::Redis => Some("db0"),
+            Self::MySql | Self::MariaDb | Self::MongoDb => None,
         }
     }
 
@@ -135,11 +155,19 @@ impl DbEngine {
         matches!(self, Self::Sqlite)
     }
 
-    /// Quotes an identifier according to the dialect's SQL identifier rules.
+    /// Returns `true` for non-SQL engines (`MongoDB`, `Redis`).
+    #[must_use]
+    pub const fn is_nosql(self) -> bool {
+        matches!(self, Self::MongoDb | Self::Redis)
+    }
+
+    /// Quotes an identifier according to the dialect's identifier rules.
     #[must_use]
     pub fn quote_ident(self, ident: &str) -> String {
         match self {
-            Self::PostgreSql | Self::Sqlite => format!("\"{}\"", ident.replace('"', "\"\"")),
+            Self::PostgreSql | Self::Sqlite | Self::MongoDb | Self::Redis => {
+                format!("\"{}\"", ident.replace('"', "\"\""))
+            }
             Self::MySql | Self::MariaDb => format!("`{}`", ident.replace('`', "``")),
         }
     }
@@ -167,6 +195,8 @@ impl DbEngine {
             DatabaseDialect::MySql => Self::MySql,
             DatabaseDialect::MariaDb => Self::MariaDb,
             DatabaseDialect::Sqlite => Self::Sqlite,
+            DatabaseDialect::MongoDb => Self::MongoDb,
+            DatabaseDialect::Redis => Self::Redis,
         }
     }
 
@@ -178,6 +208,8 @@ impl DbEngine {
             Self::MySql => DatabaseDialect::MySql,
             Self::MariaDb => DatabaseDialect::MariaDb,
             Self::Sqlite => DatabaseDialect::Sqlite,
+            Self::MongoDb => DatabaseDialect::MongoDb,
+            Self::Redis => DatabaseDialect::Redis,
         }
     }
 
@@ -185,7 +217,7 @@ impl DbEngine {
     #[must_use]
     pub const fn to_sql_dialect(self) -> SqlDialect {
         match self {
-            Self::PostgreSql => SqlDialect::PostgreSql,
+            Self::PostgreSql | Self::MongoDb | Self::Redis => SqlDialect::PostgreSql,
             Self::MySql => SqlDialect::MySql,
             Self::MariaDb => SqlDialect::MariaDb,
             Self::Sqlite => SqlDialect::Sqlite,
@@ -203,30 +235,22 @@ impl DbEngine {
     pub fn placeholder(self, one_based_index: usize) -> String {
         match self {
             Self::PostgreSql => format!("${one_based_index}"),
-            Self::MySql | Self::MariaDb | Self::Sqlite => "?".to_owned(),
+            Self::MySql | Self::MariaDb | Self::Sqlite | Self::MongoDb | Self::Redis => {
+                "?".to_owned()
+            }
         }
     }
 }
 
 impl From<DatabaseDialect> for DbEngine {
     fn from(dialect: DatabaseDialect) -> Self {
-        match dialect {
-            DatabaseDialect::Postgres => Self::PostgreSql,
-            DatabaseDialect::MySql => Self::MySql,
-            DatabaseDialect::MariaDb => Self::MariaDb,
-            DatabaseDialect::Sqlite => Self::Sqlite,
-        }
+        Self::from_dialect(dialect)
     }
 }
 
 impl From<DbEngine> for DatabaseDialect {
     fn from(engine: DbEngine) -> Self {
-        match engine {
-            DbEngine::PostgreSql => Self::Postgres,
-            DbEngine::MySql => Self::MySql,
-            DbEngine::MariaDb => Self::MariaDb,
-            DbEngine::Sqlite => Self::Sqlite,
-        }
+        engine.to_dialect()
     }
 }
 

@@ -820,6 +820,10 @@ fn render_engine_chip(engine: DbEngine, theme: &KovaTheme) -> Div {
         (DbEngine::MariaDb, false) => rgb(0x00B4_5309),
         (DbEngine::Sqlite, true) => rgb(0x0098_E08D),
         (DbEngine::Sqlite, false) => rgb(0x0015_803D),
+        (DbEngine::MongoDb, true) => rgb(0x004A_DE80),
+        (DbEngine::MongoDb, false) => rgb(0x0016_6534),
+        (DbEngine::Redis, true) => rgb(0x00F8_7171),
+        (DbEngine::Redis, false) => rgb(0x00B9_1C1C),
     };
     div()
         .px(px(4.0))

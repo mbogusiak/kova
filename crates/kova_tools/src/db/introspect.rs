@@ -26,6 +26,8 @@ pub(crate) async fn list_schemas(
         DatabaseDialect::Sqlite => list_sqlite_schemas(conn, cancel).await,
         DatabaseDialect::Postgres => list_postgres_schemas(conn, cancel).await,
         DatabaseDialect::MySql | DatabaseDialect::MariaDb => list_mysql_schemas(conn, cancel).await,
+        DatabaseDialect::MongoDb => list_mongodb_databases(conn, cancel).await,
+        DatabaseDialect::Redis => list_redis_keyspaces(conn, cancel).await,
     }
 }
 
@@ -45,6 +47,8 @@ pub(crate) async fn introspect_schema(
         DatabaseDialect::MySql | DatabaseDialect::MariaDb => {
             introspect_mysql_schema(conn, schema, cancel).await
         }
+        DatabaseDialect::MongoDb => introspect_mongodb_database(conn, schema, cancel).await,
+        DatabaseDialect::Redis => introspect_redis_keyspace(conn, schema, cancel).await,
     }
 }
 
@@ -85,6 +89,10 @@ pub(crate) async fn introspect_table_columns(
                 })?;
             Ok((found.columns, found.primary_key, found.foreign_keys))
         }
+        DatabaseDialect::MongoDb => {
+            introspect_mongodb_collection_fields(conn, schema, table, cancel).await
+        }
+        DatabaseDialect::Redis => introspect_redis_key_columns(conn, schema, table, cancel).await,
     }
 }
 
@@ -1103,6 +1111,332 @@ fn cell_as_bool(cell: Option<&CellValue>) -> Option<bool> {
         Some(CellValue::I64(i)) => Some(*i != 0),
         Some(CellValue::U64(u)) => Some(*u != 0),
         _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MongoDB introspection (databases, collections, bounded field sampling)
+// ---------------------------------------------------------------------------
+
+async fn list_mongodb_databases(
+    conn: &dyn DbConnection,
+    cancel: &QueryCancelHandle,
+) -> Result<Vec<String>, DbError> {
+    let res = conn
+        .execute("show dbs", INTROSPECT_ROW_LIMIT, None, cancel)
+        .await?;
+    let mut dbs: Vec<String> = res
+        .rows
+        .iter()
+        .filter_map(|row| cell_as_opt_string(row.first()))
+        .filter(|name| !name.is_empty())
+        .collect();
+    dbs.sort();
+    dbs.dedup();
+    Ok(dbs)
+}
+
+async fn introspect_mongodb_database(
+    conn: &dyn DbConnection,
+    db_name: &str,
+    cancel: &QueryCancelHandle,
+) -> Result<SchemaInfo, DbError> {
+    let res = conn
+        .execute(
+            "show collections",
+            INTROSPECT_ROW_LIMIT,
+            Some(db_name),
+            cancel,
+        )
+        .await?;
+
+    let mut tables = Vec::new();
+    let mut indexes = Vec::new();
+
+    for row in &res.rows {
+        let Some(coll_name) = cell_as_opt_string(row.first()).filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        let (columns, primary_key, foreign_keys) =
+            introspect_mongodb_collection_fields(conn, db_name, &coll_name, cancel).await?;
+        let coll_indexes =
+            introspect_mongodb_collection_indexes(conn, db_name, &coll_name, cancel).await;
+        indexes.extend(coll_indexes);
+        tables.push(TableInfo {
+            schema: db_name.to_owned(),
+            name: coll_name,
+            estimated_rows: None,
+            columns,
+            primary_key,
+            foreign_keys,
+        });
+    }
+
+    tables.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(SchemaInfo {
+        name: db_name.to_owned(),
+        tables,
+        views: Vec::new(),
+        indexes,
+        sequences: Vec::new(),
+        functions: Vec::new(),
+    })
+}
+
+async fn introspect_mongodb_collection_fields(
+    conn: &dyn DbConnection,
+    db_name: &str,
+    collection: &str,
+    cancel: &QueryCancelHandle,
+) -> Result<(Vec<ColumnInfo>, Vec<String>, Vec<ForeignKeyInfo>), DbError> {
+    let cmd = serde_json::json!({
+        "find": collection,
+        "limit": 5,
+        "$db": db_name,
+    })
+    .to_string();
+    let sample = conn.execute(&cmd, 5, Some(db_name), cancel).await?;
+
+    let mut field_types: BTreeMap<String, String> = BTreeMap::new();
+    field_types.insert("_id".to_owned(), "ObjectId".to_owned());
+
+    for row in &sample.rows {
+        if let Some(CellValue::Json(doc_json)) = row.get(1)
+            && let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_str::<serde_json::Value>(doc_json)
+        {
+            for (k, v) in map {
+                let kind = match v {
+                    serde_json::Value::Null => "null",
+                    serde_json::Value::Bool(_) => "bool",
+                    serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => "int64",
+                    serde_json::Value::Number(_) => "double",
+                    serde_json::Value::String(_) if k == "_id" => "ObjectId",
+                    serde_json::Value::String(_) => "string",
+                    serde_json::Value::Array(_) => "array",
+                    serde_json::Value::Object(_) => "document",
+                };
+                field_types.entry(k).or_insert_with(|| kind.to_owned());
+            }
+        }
+    }
+
+    let mut columns = Vec::with_capacity(field_types.len());
+    if let Some(id_type) = field_types.remove("_id") {
+        columns.push(ColumnInfo {
+            name: "_id".to_owned(),
+            data_type: id_type,
+            nullable: false,
+            is_primary_key: true,
+            foreign_key: None,
+            default_expr: None,
+            ordinal_position: 1,
+        });
+    }
+    for (idx, (name, data_type)) in field_types.into_iter().enumerate() {
+        columns.push(ColumnInfo {
+            name,
+            data_type,
+            nullable: true,
+            is_primary_key: false,
+            foreign_key: None,
+            default_expr: None,
+            ordinal_position: u32::try_from(idx + 2).unwrap_or(u32::MAX),
+        });
+    }
+
+    Ok((columns, vec!["_id".to_owned()], Vec::new()))
+}
+
+async fn introspect_mongodb_collection_indexes(
+    conn: &dyn DbConnection,
+    db_name: &str,
+    collection: &str,
+    cancel: &QueryCancelHandle,
+) -> Vec<IndexInfo> {
+    let cmd = serde_json::json!({
+        "listIndexes": collection,
+        "$db": db_name,
+    })
+    .to_string();
+    let Ok(res) = conn.execute(&cmd, 200, Some(db_name), cancel).await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for row in &res.rows {
+        let Some(CellValue::Json(raw)) = row.first() else {
+            continue;
+        };
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw)
+        else {
+            continue;
+        };
+        let Some(name) = map.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let is_primary = name == "_id_";
+        let is_unique = is_primary
+            || map
+                .get("unique")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+        let columns: Vec<String> = map
+            .get("key")
+            .and_then(serde_json::Value::as_object)
+            .map(|k| k.keys().cloned().collect())
+            .unwrap_or_default();
+        out.push(IndexInfo {
+            schema: db_name.to_owned(),
+            name: name.to_owned(),
+            table_name: collection.to_owned(),
+            is_unique,
+            is_primary,
+            method: Some("btree".to_owned()),
+            columns,
+        });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Redis introspection (keyspaces, keys, TYPE, TTL)
+// ---------------------------------------------------------------------------
+
+async fn list_redis_keyspaces(
+    conn: &dyn DbConnection,
+    cancel: &QueryCancelHandle,
+) -> Result<Vec<String>, DbError> {
+    let res = conn.execute("INFO keyspace", 16, None, cancel).await?;
+    let mut dbs = Vec::new();
+    if let Some(info_text) = res.rows.first().and_then(|r| cell_as_opt_string(r.first())) {
+        for line in info_text.lines() {
+            let trimmed = line.trim();
+            if let Some((prefix, _rest)) = trimmed.split_once(':')
+                && let Some(digits) = prefix.strip_prefix("db")
+                && digits.parse::<u16>().is_ok()
+            {
+                dbs.push(prefix.to_owned());
+            }
+        }
+    }
+    if dbs.is_empty() {
+        dbs.push("db0".to_owned());
+    }
+    dbs.sort();
+    dbs.dedup();
+    Ok(dbs)
+}
+
+async fn introspect_redis_keyspace(
+    conn: &dyn DbConnection,
+    db_name: &str,
+    cancel: &QueryCancelHandle,
+) -> Result<SchemaInfo, DbError> {
+    const REDIS_SCAN_PREVIEW_LIMIT: usize = 200;
+    let res = conn
+        .execute("KEYSPACE", REDIS_SCAN_PREVIEW_LIMIT, Some(db_name), cancel)
+        .await?;
+
+    let mut tables = Vec::with_capacity(res.rows.len());
+    for row in &res.rows {
+        let Some(key) = cell_as_opt_string(row.first()).filter(|k| !k.is_empty()) else {
+            continue;
+        };
+        let key_type = cell_as_opt_string(row.get(1)).unwrap_or_else(|| "unknown".to_owned());
+        let ttl = cell_as_i64(row.get(2)).unwrap_or(-1);
+        let ttl_label = format_redis_ttl_label(ttl);
+        tables.push(TableInfo {
+            schema: db_name.to_owned(),
+            name: key,
+            estimated_rows: u64::try_from(ttl).ok(),
+            columns: vec![
+                ColumnInfo {
+                    name: "type".to_owned(),
+                    data_type: key_type,
+                    nullable: false,
+                    is_primary_key: false,
+                    foreign_key: None,
+                    default_expr: None,
+                    ordinal_position: 1,
+                },
+                ColumnInfo {
+                    name: "ttl".to_owned(),
+                    data_type: ttl_label,
+                    nullable: false,
+                    is_primary_key: false,
+                    foreign_key: None,
+                    default_expr: None,
+                    ordinal_position: 2,
+                },
+            ],
+            primary_key: vec!["key".to_owned()],
+            foreign_keys: Vec::new(),
+        });
+    }
+
+    tables.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(SchemaInfo {
+        name: db_name.to_owned(),
+        tables,
+        views: Vec::new(),
+        indexes: Vec::new(),
+        sequences: Vec::new(),
+        functions: Vec::new(),
+    })
+}
+
+async fn introspect_redis_key_columns(
+    conn: &dyn DbConnection,
+    db_name: &str,
+    key: &str,
+    cancel: &QueryCancelHandle,
+) -> Result<(Vec<ColumnInfo>, Vec<String>, Vec<ForeignKeyInfo>), DbError> {
+    let escaped = key.replace('"', "\\\"");
+    let type_res = conn
+        .execute(&format!("TYPE \"{escaped}\""), 1, Some(db_name), cancel)
+        .await?;
+    let ttl_res = conn
+        .execute(&format!("TTL \"{escaped}\""), 1, Some(db_name), cancel)
+        .await?;
+    let key_type = type_res
+        .rows
+        .first()
+        .and_then(|r| cell_as_opt_string(r.first()))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let ttl = ttl_res
+        .rows
+        .first()
+        .and_then(|r| cell_as_i64(r.first()))
+        .unwrap_or(-1);
+    let columns = vec![
+        ColumnInfo {
+            name: "type".to_owned(),
+            data_type: key_type,
+            nullable: false,
+            is_primary_key: false,
+            foreign_key: None,
+            default_expr: None,
+            ordinal_position: 1,
+        },
+        ColumnInfo {
+            name: "ttl".to_owned(),
+            data_type: format_redis_ttl_label(ttl),
+            nullable: false,
+            is_primary_key: false,
+            foreign_key: None,
+            default_expr: None,
+            ordinal_position: 2,
+        },
+    ];
+    Ok((columns, vec!["key".to_owned()], Vec::new()))
+}
+
+fn format_redis_ttl_label(ttl: i64) -> String {
+    match ttl {
+        -1 => "no-expiry".to_owned(),
+        -2 => "missing".to_owned(),
+        secs if secs >= 0 => format!("{secs}s"),
+        other => format!("{other}s"),
     }
 }
 

@@ -12,7 +12,7 @@ use kova_config::DatabaseDialect;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::Mutex;
 
-use crate::db::driver::ensure_read_only_sql;
+use crate::db::driver::ensure_read_only_for_dialect;
 use crate::db::error::DbError;
 use crate::db::introspect;
 use crate::db::model::QueryCancelHandle;
@@ -205,6 +205,8 @@ async fn handle_request(
                     DatabaseDialect::MySql,
                     DatabaseDialect::MariaDb,
                     DatabaseDialect::Sqlite,
+                    DatabaseDialect::MongoDb,
+                    DatabaseDialect::Redis,
                 ],
             })
         }
@@ -222,7 +224,7 @@ async fn handle_request(
             max_rows,
             schema,
         } => {
-            ensure_read_only_sql(profile.effective_read_only(), &sql)?;
+            ensure_read_only_for_dialect(profile.dialect, profile.effective_read_only(), &sql)?;
             state.record_dialect(profile.dialect).await;
             let secrets = ConnectionSecrets::from(secrets);
             let lease = state.pool.acquire(&profile, &secrets, cancel).await?;
@@ -239,7 +241,11 @@ async fn handle_request(
             max_rows,
             schema,
         } => {
-            ensure_read_only_sql(profile.effective_read_only(), &stmt.sql)?;
+            ensure_read_only_for_dialect(
+                profile.dialect,
+                profile.effective_read_only(),
+                &stmt.sql,
+            )?;
             state.record_dialect(profile.dialect).await;
             let secrets = ConnectionSecrets::from(secrets);
             let lease = state.pool.acquire(&profile, &secrets, cancel).await?;
