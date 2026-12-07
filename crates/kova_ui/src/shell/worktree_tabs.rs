@@ -23,6 +23,7 @@ use kova_core::{
 use super::{
     LastRunTarget, LastTestRun, Palette, PaneState, ProjectRunStatus, WorkspaceShell, play_target,
 };
+use crate::database::DatabaseResultsModel;
 use crate::debugger::DebuggerModel;
 use crate::dock::{
     BottomPanelModel, PaneId, RunDebugWidgetAction, SplitTree, TabBarRunContext,
@@ -44,6 +45,8 @@ pub(super) struct WorktreeLiveSnapshot {
     pub(super) doc_states: HashMap<PathBuf, DocumentState>,
     pub(super) read_only_docs: HashSet<PathBuf>,
     pub(super) query_consoles: HashMap<PathBuf, QueryConsoleState>,
+    pub(super) db_results: DatabaseResultsModel,
+    pub(super) db_export_menu_open: bool,
     pub(super) document_modes: HashMap<PathBuf, EditorDocumentMode>,
     pub(super) run_configs: Vec<RunConfiguration>,
     pub(super) last_run: Option<LastRunTarget>,
@@ -168,6 +171,8 @@ impl WorkspaceShell {
             self.doc_states = restored.doc_states;
             self.read_only_docs = restored.read_only_docs;
             self.query_consoles = restored.query_consoles;
+            self.db_results = restored.db_results;
+            self.db_export_menu_open = restored.db_export_menu_open;
             self.document_modes = restored.document_modes;
             self.run_configs = restored.run_configs;
             self.last_run = restored.last_run;
@@ -190,6 +195,8 @@ impl WorkspaceShell {
             self.doc_states.clear();
             self.read_only_docs.clear();
             self.query_consoles.clear();
+            self.db_results = DatabaseResultsModel::new();
+            self.db_export_menu_open = false;
             self.document_modes.clear();
             self.run_configs.clear();
             self.last_run = None;
@@ -237,6 +244,8 @@ impl WorkspaceShell {
             doc_states: std::mem::take(&mut self.doc_states),
             read_only_docs: std::mem::take(&mut self.read_only_docs),
             query_consoles: std::mem::take(&mut self.query_consoles),
+            db_results: std::mem::replace(&mut self.db_results, DatabaseResultsModel::new()),
+            db_export_menu_open: std::mem::take(&mut self.db_export_menu_open),
             document_modes: std::mem::take(&mut self.document_modes),
             run_configs: std::mem::take(&mut self.run_configs),
             last_run: self.last_run.take(),

@@ -231,6 +231,8 @@ pub enum ConsoleHeaderAction {
     SelectSchema(String),
     /// Execute selection or statement at caret (`▶ Run`).
     Run,
+    /// Run dialect-appropriate `EXPLAIN` on selection or statement at caret (`KOVA-109`).
+    Explain,
     /// Cancel running query (`■ Stop`).
     Stop,
     /// Toggle `Tx: Auto` ↔ `Tx: Manual`.
@@ -565,6 +567,21 @@ pub fn render_console_header(
         }))
     });
 
+    let on_explain = on_action.clone();
+    let explain_btn = Button::new("Explain", PluginVariant::Muted)
+        .render(
+            SharedString::from(format!("console-explain-{}-{}", pane_id.0, tab_id.0)),
+            &p,
+        )
+        .h(px(24.0))
+        .px(px(8.0))
+        .text_size(px(11.0))
+        .when(can_run, |el| {
+            el.on_click(cx.listener(move |shell, _: &ClickEvent, window, cx| {
+                on_explain(ConsoleHeaderAction::Explain, shell, window, cx);
+            }))
+        });
+
     let on_stop = on_action.clone();
     let stop_btn = render_icon_action_button(
         SharedString::from(format!("console-stop-{}-{}", pane_id.0, tab_id.0)),
@@ -706,6 +723,7 @@ pub fn render_console_header(
                         .bg(hsla_from_rgba(borders.subtle)),
                 )
                 .child(run_btn)
+                .child(explain_btn)
                 .child(stop_btn)
                 .child(
                     div()

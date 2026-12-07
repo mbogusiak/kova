@@ -129,9 +129,10 @@ use crate::database::console::{
 };
 use crate::database::explorer::DatabaseExplorerModel;
 use crate::database::{
-    ConnectionStatus, DataSourceConfig, DataSourceId, DataSourceSecrets, DataSourceSummary,
-    DatabaseCommand, DatabaseCommandSink, DatabaseEvent, DatabaseResultsModel, DdlAgentPayload,
-    DdlAgentSink, SecretRef,
+    ConnectionStatus, DEFAULT_PREVIEW_ROW_LIMIT, DataSourceConfig, DataSourceId, DataSourceSecrets,
+    DataSourceSummary, DatabaseCommand, DatabaseCommandSink, DatabaseEvent, DatabaseResultsModel,
+    DbResultAgentPayload, DbResultAgentSink, DdlAgentPayload, DdlAgentSink, SecretRef,
+    SqlErrorInfo, build_db_result_agent_payload,
 };
 use crate::debugger::{DebugCommand, DebugCommandSink, DebugStateHandoffSink, DebuggerModel};
 use crate::dock::bottom_panel::BOTTOM_TAB_BAR_HEIGHT_PX;
@@ -941,6 +942,8 @@ pub struct WorkspaceShell {
     db_sink: Option<DatabaseCommandSink>,
     /// Callback routing sanitized DDL payloads to the captured worktree's agent (`KOVA-107`).
     ddl_agent_sink: Option<DdlAgentSink>,
+    /// Callback routing sanitized DB Results / EXPLAIN payloads to the active worktree's agent (`KOVA-109`).
+    db_result_agent_sink: Option<DbResultAgentSink>,
     /// Monotonic counter for `TestConnection` requests (`KOVA-067`).
     pub(crate) next_db_test_request_id: u64,
     /// `Database Results` SQL data grid state (`KOVA-069`).
@@ -965,6 +968,7 @@ pub struct WorkspaceShell {
 #[derive(Debug, Clone)]
 struct PendingSqlExecution {
     console_path: PathBuf,
+    worktree_id: Option<kova_core::WorktreeId>,
     source_id: String,
     source_name: String,
     schema: Option<String>,
@@ -1186,6 +1190,7 @@ impl WorkspaceShell {
             add_source_modal: None,
             db_sink: None,
             ddl_agent_sink: None,
+            db_result_agent_sink: None,
             next_db_test_request_id: 1,
             db_results: DatabaseResultsModel::new(),
             db_grid_scroll: UniformListScrollHandle::new(),
@@ -2854,7 +2859,8 @@ impl WorkspaceShell {
                     first_src.map(DataSourceConfig::effective_name),
                     first_src.and_then(|s| s.engine.default_schema().map(str::to_owned)),
                     first_src.map_or(SqlDialect::PostgreSql, |s| s.engine.to_sql_dialect()),
-                );
+                )
+                .with_worktree_id(self.active_worktree_id());
                 state.is_attached_file = !rel_path.to_string_lossy().starts_with("kova-console://");
                 self.query_consoles.insert(rel_path.to_path_buf(), state);
             }
@@ -4057,7 +4063,8 @@ impl WorkspaceShell {
             Some(source_name),
             schema,
             dialect,
-        );
+        )
+        .with_worktree_id(self.active_worktree_id());
         self.query_consoles.insert(path.clone(), state);
 
         let buffer = SharedBuffer::new(Buffer::from_text(""));
@@ -4093,8 +4100,12 @@ impl WorkspaceShell {
             .or_else(|| self.db_explorer.schema_names(&source_id).into_iter().next());
         let dialect = source.map_or(SqlDialect::PostgreSql, |s| s.engine.to_sql_dialect());
 
+        let active_wt = self.active_worktree_id();
         if let Some(console) = self.query_consoles.get_mut(path) {
             console.set_source(source_id.0, source_name, dialect, schema);
+            if console.worktree_id.is_none() {
+                console.set_worktree_id(active_wt);
+            }
         } else {
             let console_id = QueryConsoleId(self.next_query_console_id);
             self.next_query_console_id = self.next_query_console_id.saturating_add(1);
@@ -4104,7 +4115,8 @@ impl WorkspaceShell {
                 Some(source_name),
                 schema,
                 dialect,
-            );
+            )
+            .with_worktree_id(active_wt);
             state.is_attached_file = !path.to_string_lossy().starts_with("kova-console://");
             self.query_consoles.insert(path.to_path_buf(), state);
         }
@@ -4119,7 +4131,22 @@ impl WorkspaceShell {
         outcome: QueryOutcome,
     ) {
         let pending = self.pending_sql_executions.remove(&execution_id);
-        let console = if let Some(cid) = console_id {
+        let target_wt = pending.as_ref().and_then(|p| p.worktree_id.clone());
+        let console = if let Some(ref wt) = target_wt
+            && !self.matches_active_worktree(Some(wt))
+        {
+            self.snapshot_for_worktree_mut(wt).and_then(|snap| {
+                if let Some(cid) = console_id {
+                    snap.query_consoles
+                        .values_mut()
+                        .find(|c| c.console_id == cid)
+                } else if let Some(ref p) = pending {
+                    snap.query_consoles.get_mut(&p.console_path)
+                } else {
+                    None
+                }
+            })
+        } else if let Some(cid) = console_id {
             self.query_consoles
                 .values_mut()
                 .find(|c| c.console_id == cid)
@@ -4162,7 +4189,16 @@ impl WorkspaceShell {
         }
     }
 
+    /// Executes `EXPLAIN` for the SQL statement at caret or active selection (`KOVA-109`).
+    pub fn execute_active_sql_explain(&mut self, cx: &mut Context<'_, Self>) {
+        self.run_sql_at_caret_or_selection(true, cx);
+    }
+
     fn execute_sql_at_caret_or_selection(&mut self, cx: &mut Context<'_, Self>) {
+        self.run_sql_at_caret_or_selection(false, cx);
+    }
+
+    fn run_sql_at_caret_or_selection(&mut self, explain: bool, cx: &mut Context<'_, Self>) {
         let Some(path) = self.active_document_key() else {
             return;
         };
@@ -4183,7 +4219,7 @@ impl WorkspaceShell {
         match resolve_execution_target(&text, cursor_byte, selection) {
             Some(SqlExecutionTarget::Statement(stmt)) => {
                 if let Some(sql) = text.get(stmt.exec_range) {
-                    self.execute_sql_in_console(&path, sql.to_owned(), cx);
+                    self.execute_sql_in_console_with_mode(&path, sql.to_owned(), explain, cx);
                 }
             }
             Some(SqlExecutionTarget::Selection { range, statements }) => {
@@ -4193,7 +4229,7 @@ impl WorkspaceShell {
                     text.get(range).unwrap_or("")
                 };
                 if !sql.trim().is_empty() {
-                    self.execute_sql_in_console(&path, sql.to_owned(), cx);
+                    self.execute_sql_in_console_with_mode(&path, sql.to_owned(), explain, cx);
                 }
             }
             None => {
@@ -4208,9 +4244,24 @@ impl WorkspaceShell {
         sql: String,
         cx: &mut Context<'_, Self>,
     ) {
+        self.execute_sql_in_console_with_mode(console_path, sql, false, cx);
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "validates KOVA-107 read-only write policy, wraps EXPLAIN, tracks pending worktree execution, and dispatches ExecuteSql"
+    )]
+    fn execute_sql_in_console_with_mode(
+        &mut self,
+        console_path: &Path,
+        sql: String,
+        explain: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
         let execution_id = self.next_sql_execution_id;
-        let cmd = {
-            let Some(console) = self.query_consoles.get_mut(console_path) else {
+        let active_worktree_id = self.active_worktree_id();
+        let (console_id, source_id, source_name, schema, tx_mode, console_dialect) = {
+            let Some(console) = self.query_consoles.get(console_path) else {
                 return;
             };
             let Some(source_id) = console.source_id.clone() else {
@@ -4229,38 +4280,110 @@ impl WorkspaceShell {
                 );
                 return;
             }
-            self.next_sql_execution_id = self.next_sql_execution_id.saturating_add(1);
-            console.apply_started(execution_id);
             let source_name = console
                 .source_name
                 .clone()
                 .unwrap_or_else(|| source_id.clone());
-            let schema = console.schema.clone();
-            let started_at_ms = u64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis()),
+            (
+                console.console_id,
+                source_id,
+                source_name,
+                console.schema.clone(),
+                console.tx_mode,
+                console.dialect,
             )
-            .unwrap_or(u64::MAX);
-            self.pending_sql_executions.insert(
-                execution_id,
-                PendingSqlExecution {
-                    console_path: console_path.to_path_buf(),
-                    source_id: source_id.clone(),
-                    source_name,
-                    schema: schema.clone(),
-                    sql: sql.clone(),
-                    started_at_ms,
-                },
-            );
-            DatabaseCommand::ExecuteSql {
-                console_id: console.console_id,
-                execution_id,
-                source_id: DataSourceId(source_id),
-                schema,
-                sql,
-                transaction_mode: console.tx_mode,
+        };
+
+        let source_cfg = self
+            .db_explorer
+            .source_entry(&DataSourceId(source_id.clone()))
+            .map(|e| e.summary.config.clone());
+        let engine = source_cfg.as_ref().map_or_else(
+            || crate::database::DbEngine::from(console_dialect),
+            |c| c.engine,
+        );
+        let environment = source_cfg
+            .as_ref()
+            .map_or(crate::database::EnvironmentTag::None, |c| c.environment);
+        let effective_read_only = source_cfg
+            .as_ref()
+            .is_some_and(DataSourceConfig::effective_read_only);
+
+        let effective_sql = if explain {
+            kova_tools::db::wrap_explain_sql(&sql, engine.to_dialect())
+        } else {
+            sql
+        };
+        let is_explain = explain || kova_tools::db::is_explain_sql(&effective_sql);
+
+        // Enforce KOVA-107 read-only / PROD write policy before dispatching to the host.
+        if let Err(err) = kova_tools::db::ensure_read_only_sql(effective_read_only, &effective_sql)
+        {
+            self.next_sql_execution_id = self.next_sql_execution_id.saturating_add(1);
+            let info = SqlErrorInfo::from_db_error(&err, effective_sql.clone(), 0);
+            if let Some(console) = self.query_consoles.get_mut(console_path) {
+                console.apply_failed(execution_id, 0, info.message.clone());
             }
+            self.db_results.apply_event(DatabaseEvent::QueryStarted {
+                query_id: execution_id,
+                console_id: Some(console_id),
+                worktree_id: active_worktree_id,
+                tab_title: if is_explain {
+                    format!("EXPLAIN #{execution_id}")
+                } else {
+                    format!("Query #{execution_id}")
+                },
+                source_id: DataSourceId(source_id),
+                source_name,
+                engine,
+                environment,
+                sql: effective_sql,
+                editable_target: None,
+                is_explain,
+            });
+            self.db_results.apply_event(DatabaseEvent::QueryFailed {
+                query_id: execution_id,
+                console_id: Some(console_id),
+                error: info.clone(),
+            });
+            self.dock_layout.bottom_open = Some(DockToolId::DatabaseResults);
+            self.set_notice(StatusKind::Error, info.message, cx);
+            cx.notify();
+            return;
+        }
+
+        self.next_sql_execution_id = self.next_sql_execution_id.saturating_add(1);
+        if let Some(console) = self.query_consoles.get_mut(console_path) {
+            console.apply_started(execution_id);
+        }
+        let started_at_ms = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis()),
+        )
+        .unwrap_or(u64::MAX);
+        self.pending_sql_executions.insert(
+            execution_id,
+            PendingSqlExecution {
+                console_path: console_path.to_path_buf(),
+                worktree_id: active_worktree_id.clone(),
+                source_id: source_id.clone(),
+                source_name,
+                schema: schema.clone(),
+                sql: effective_sql.clone(),
+                started_at_ms,
+            },
+        );
+        let cmd = DatabaseCommand::ExecuteSql {
+            console_id,
+            execution_id,
+            worktree_id: active_worktree_id,
+            source_id: DataSourceId(source_id),
+            schema,
+            sql: effective_sql,
+            transaction_mode: tx_mode,
+            max_rows: DEFAULT_PREVIEW_ROW_LIMIT,
+            is_explain,
         };
         self.send_database_command(cmd);
         cx.notify();
@@ -4377,6 +4500,10 @@ impl WorkspaceShell {
             }
             ConsoleHeaderAction::Run => {
                 self.execute_sql_at_caret_or_selection(cx);
+                return;
+            }
+            ConsoleHeaderAction::Explain => {
+                self.execute_active_sql_explain(cx);
                 return;
             }
             ConsoleHeaderAction::Stop => {
@@ -4608,6 +4735,67 @@ impl WorkspaceShell {
         self.ddl_agent_sink = Some(sink);
     }
 
+    /// Installs the host callback routing DB Results / EXPLAIN payloads to the active worktree's agent (`KOVA-109`).
+    pub fn set_db_result_agent_sink(&mut self, sink: DbResultAgentSink) {
+        self.db_result_agent_sink = Some(sink);
+    }
+
+    /// Packages the active DB Results or `EXPLAIN` tab (redacting secrets in SQL values,
+    /// source config, and output) and routes it directly to the active worktree's agent (`KOVA-109`).
+    ///
+    /// Does not require typing an `@db` mention. On error, preserves DB Results state intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns an actionable error string when there is no active worktree, no active DB result tab,
+    /// or the configured agent sink rejects/fails delivery.
+    pub fn trigger_send_active_db_result_to_agent(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<DbResultAgentPayload, String> {
+        let Some(ctx) = self.active_worktree.clone() else {
+            let msg = "No active worktree to route DB Results to agent".to_owned();
+            self.set_notice(StatusKind::Error, msg.clone(), cx);
+            return Err(msg);
+        };
+        let Some(tab) = self.db_results.active_tab().cloned() else {
+            let msg = "No active DB Results or EXPLAIN tab to send to agent".to_owned();
+            self.set_notice(StatusKind::Info, msg.clone(), cx);
+            return Err(msg);
+        };
+        let source_cfg = self
+            .db_explorer
+            .source_entry(&tab.source_id)
+            .map(|e| &e.summary.config);
+        let payload =
+            build_db_result_agent_payload(ctx.project_id, ctx.worktree_id, &tab, source_cfg);
+        let kind_title = payload.kind.title();
+        let outcome = match self.db_result_agent_sink.as_ref() {
+            Some(sink) => sink(payload.clone()),
+            None => Err("no active worktree agent connected".to_owned()),
+        };
+        match outcome {
+            Ok(()) => {
+                self.set_notice(
+                    StatusKind::Info,
+                    format!("Sent {kind_title} to active worktree agent"),
+                    cx,
+                );
+                cx.notify();
+                Ok(payload)
+            }
+            Err(err) => {
+                self.set_notice(
+                    StatusKind::Error,
+                    format!("Failed to send {kind_title} to agent: {err}"),
+                    cx,
+                );
+                cx.notify();
+                Err(err)
+            }
+        }
+    }
+
     /// Triggers `"Send DDL to Agent"` for the currently selected schema/table/object in the
     /// Database Explorer, capturing `(ProjectId, WorktreeId)` at invocation time (`KOVA-107`).
     ///
@@ -4789,8 +4977,11 @@ impl WorkspaceShell {
             | DatabaseEvent::QueryFailed { .. }
             | DatabaseEvent::QueryCancelled { .. }
             | DatabaseEvent::DmlBatchFinished { .. } => {
-                self.record_query_event_for_console(&event);
+                // Apply DB results first while `pending_sql_executions` still holds worktree ownership,
+                // then update console state & history.
+                let cloned = event.clone();
                 self.apply_db_results_event(event, window, cx);
+                self.record_query_event_for_console(&cloned);
             }
             other => {
                 self.db_explorer.apply_event(other);
@@ -4803,15 +4994,24 @@ impl WorkspaceShell {
         match event {
             DatabaseEvent::QueryStarted {
                 query_id,
-                console_id,
+                console_id: Some(cid),
+                worktree_id,
                 ..
             } => {
-                if let Some(cid) = *console_id
-                    && let Some(console) = self
-                        .query_consoles
-                        .values_mut()
-                        .find(|c| c.console_id == cid)
+                let console = if let Some(wt) = worktree_id.as_ref()
+                    && !self.matches_active_worktree(Some(wt))
                 {
+                    self.snapshot_for_worktree_mut(wt).and_then(|snap| {
+                        snap.query_consoles
+                            .values_mut()
+                            .find(|c| c.console_id == *cid)
+                    })
+                } else {
+                    self.query_consoles
+                        .values_mut()
+                        .find(|c| c.console_id == *cid)
+                };
+                if let Some(console) = console {
                     console.apply_started(*query_id);
                 }
             }

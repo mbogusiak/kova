@@ -10,6 +10,7 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+use crate::WorktreeId;
 use crate::completion::{
     CompletionProposal, CompletionProposalKind, CompletionSource, CompletionTriggerKind,
 };
@@ -185,6 +186,8 @@ pub struct QueryConsoleState {
     pub active_dropdown: Option<ConsoleDropdownKind>,
     /// `true` when attached to a workspace `.sql` file rather than a virtual console tab.
     pub is_attached_file: bool,
+    /// Owning worktree identifier for per-worktree SQL console isolation (`KOVA-109`).
+    pub worktree_id: Option<WorktreeId>,
 }
 
 impl QueryConsoleState {
@@ -209,7 +212,20 @@ impl QueryConsoleState {
             execution_state: ExecutionState::Idle,
             active_dropdown: None,
             is_attached_file: false,
+            worktree_id: None,
         }
+    }
+
+    /// Attaches the owning [`WorktreeId`] to this console state (`KOVA-109`).
+    #[must_use]
+    pub fn with_worktree_id(mut self, worktree_id: Option<WorktreeId>) -> Self {
+        self.worktree_id = worktree_id;
+        self
+    }
+
+    /// Updates the owning [`WorktreeId`] bound to this console tab (`KOVA-109`).
+    pub fn set_worktree_id(&mut self, worktree_id: Option<WorktreeId>) {
+        self.worktree_id = worktree_id;
     }
 
     /// Returns `true` when a data source is selected and no query is currently running.

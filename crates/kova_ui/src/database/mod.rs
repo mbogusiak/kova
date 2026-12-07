@@ -9,6 +9,7 @@ pub mod console;
 pub mod explorer;
 pub mod export;
 pub mod grid;
+pub mod handoff;
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -44,6 +45,10 @@ pub use grid::{
     InspectorMode, PAGE_SIZE_OPTIONS, PendingChanges, QueryOutcome, ResultTabState,
     SqlErrorSnippet, SqlSnippetLine, ValueInspectorState, build_dml_batch, extract_error_snippet,
     format_hex_dump, format_preview_sql, minify_json, pretty_print_json,
+};
+pub use handoff::{
+    DEFAULT_PREVIEW_ROW_LIMIT, DbResultAgentKind, DbResultAgentPayload, DbResultAgentSink,
+    build_db_result_agent_payload, redact_db_value_for_column, redact_sql_values,
 };
 
 /// Unique identifier for a configured data source (`UUID` v4 or stable slug).
@@ -1159,12 +1164,17 @@ impl ResultSetPage {
                 }
             })
             .collect();
-        let rows: Vec<Vec<DbValue>> = result
+        let effective_page_size = page_size.max(1);
+        let mut rows: Vec<Vec<DbValue>> = result
             .rows
             .into_iter()
             .map(|r| r.into_iter().map(DbValue::from).collect())
             .collect();
-        let has_more = result.truncated;
+        let trimmed_by_page_size = rows.len() > effective_page_size;
+        if trimmed_by_page_size {
+            rows.truncate(effective_page_size);
+        }
+        let has_more = result.truncated || trimmed_by_page_size;
         let total_rows = if !has_more && page <= 1 {
             Some(rows.len() as u64)
         } else {
@@ -1177,7 +1187,7 @@ impl ResultSetPage {
             total_is_estimate: false,
             has_more,
             page: page.max(1),
-            page_size: page_size.max(1),
+            page_size: effective_page_size,
             execution_ms: result.execution_time_ms,
             fetch_ms,
             editability,
@@ -1790,12 +1800,14 @@ pub enum DatabaseCommand {
         /// Optional default schema preselected for the console.
         default_schema: Option<String>,
     },
-    /// Execute a SQL query or statement batch from a Query Console (`KOVA-068`).
+    /// Execute a SQL query or statement batch from a Query Console (`KOVA-068`, `KOVA-109`).
     ExecuteSql {
         /// Owning Query Console identifier.
         console_id: QueryConsoleId,
         /// Monotonic execution identifier used to correlate events and cancel requests.
         execution_id: u64,
+        /// Owning worktree identifier captured at invocation time (`KOVA-109`).
+        worktree_id: Option<WorktreeId>,
         /// Target data source ID.
         source_id: DataSourceId,
         /// Active schema/database name at execution time.
@@ -1804,6 +1816,10 @@ pub enum DatabaseCommand {
         sql: String,
         /// Active transaction commit policy.
         transaction_mode: TransactionMode,
+        /// Maximum preview rows requested (`DEFAULT_PREVIEW_ROW_LIMIT = 100` by default).
+        max_rows: usize,
+        /// `true` when executed as an `EXPLAIN` query plan.
+        is_explain: bool,
     },
     /// Switch the transaction mode of a pinned Query Console session (`KOVA-068`).
     SetTransactionMode {
@@ -1976,6 +1992,8 @@ pub enum DatabaseEvent {
         query_id: u64,
         /// Optional originating Query Console tab (`KOVA-068`).
         console_id: Option<QueryConsoleId>,
+        /// Owning worktree identifier for per-worktree result routing (`KOVA-109`).
+        worktree_id: Option<WorktreeId>,
         /// Display title for the result tab (e.g. `public.orders` or `Query #1`).
         tab_title: String,
         /// Data source ID.
@@ -1990,6 +2008,8 @@ pub enum DatabaseEvent {
         sql: String,
         /// Editable table metadata when the query targets a single table with PK.
         editable_target: Option<EditableTableRef>,
+        /// `true` when this result tab represents `EXPLAIN` output (`KOVA-109`).
+        is_explain: bool,
     },
     /// Query returned a result set page.
     QuerySucceeded {
