@@ -8,6 +8,7 @@
 pub mod ddl;
 pub mod discovery;
 pub mod error;
+pub mod hibernation;
 #[cfg(feature = "db-drivers")]
 pub mod introspect;
 pub mod memory_probe;
@@ -28,6 +29,10 @@ pub use discovery::{
     DiscoveredProfile, discover_project_databases, discover_project_databases_for_project,
 };
 pub use error::DbError;
+pub use hibernation::{
+    DbBackendFuture, DbConnectionStateSnapshot, DbHibernationBackend, DbSessionPhase, DbWakeResult,
+    ProjectDbHibernationManager, SavedSqlTab, SupervisorDbHibernationBackend,
+};
 pub use kova_config::{
     ConnectionProfile, ConnectionScope, DatabaseDialect, DatabasesDocument, DbDriverIsolationMode,
     DbDriverLifecyclePolicy, EnvironmentTag, KovaPaths, PasswordStorage, PoolConfig, SshAuthMethod,

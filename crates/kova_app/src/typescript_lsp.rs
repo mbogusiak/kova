@@ -10,19 +10,23 @@ use kova_lsp_dap::lsp::features::{CompletionTrigger, completion};
 use kova_lsp_dap::lsp::{
     ClientRuntimeConfig, LanguageServerClient, LanguageServerKind, LspEvent, path_to_lsp_uri,
 };
+use kova_lsp_dap::manager::DEFAULT_SHUTDOWN_TIMEOUT;
 use kova_ui::diagnostics::LspDiagnosticInput;
 use kova_ui::{CompletionOutcome, CompletionRequest, DefinitionOutcome, DefinitionRequest};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::AppEvent;
 
 type SessionKey = (PathBuf, LanguageServerKind);
 type SessionMap = HashMap<SessionKey, Arc<LanguageSession>>;
+type WakeOutcome = Option<Result<Arc<LanguageSession>, String>>;
+type InFlightWakes = HashMap<SessionKey, watch::Receiver<WakeOutcome>>;
 
 #[derive(Clone)]
 /// Shared production service for JavaScript, TypeScript, and Dart project LSP sessions.
 pub struct TypeScriptLanguageService {
     sessions: Arc<Mutex<SessionMap>>,
+    in_flight: Arc<Mutex<InFlightWakes>>,
     unavailable_notices: Arc<Mutex<HashSet<(PathBuf, LanguageServerKind)>>>,
     events: mpsc::UnboundedSender<AppEvent>,
 }
@@ -44,9 +48,52 @@ impl TypeScriptLanguageService {
     pub(crate) fn new(events: mpsc::UnboundedSender<AppEvent>) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
             unavailable_notices: Arc::new(Mutex::new(HashSet::new())),
             events,
         }
+    }
+
+    /// Gracefully hibernates all active TypeScript/Dart language server sessions for
+    /// `project_root`, returning the number of sessions shut down.
+    ///
+    /// Subsequent [`Self::synchronize`] calls wake single-flight and replay all open documents.
+    pub async fn hibernate_project(&self, project_root: &Path) -> usize {
+        let removed: Vec<Arc<LanguageSession>> = {
+            let mut sessions = self.sessions.lock().await;
+            let keys: Vec<SessionKey> = sessions
+                .keys()
+                .filter(|(root, _)| root == project_root)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| sessions.remove(&key))
+                .collect()
+        };
+        let count = removed.len();
+        for session in removed {
+            drop(
+                session
+                    .client
+                    .shutdown_graceful(DEFAULT_SHUTDOWN_TIMEOUT)
+                    .await,
+            );
+        }
+        count
+    }
+
+    /// Returns the active `(LanguageServerKind, Option<pid>)` pairs for `project_root`
+    /// for isolated RAM accounting.
+    pub async fn active_session_pids(
+        &self,
+        project_root: &Path,
+    ) -> Vec<(LanguageServerKind, Option<u32>)> {
+        let sessions = self.sessions.lock().await;
+        sessions
+            .iter()
+            .filter(|((root, _), _)| root == project_root)
+            .map(|((_, kind), session)| (*kind, session.client.child_pid()))
+            .collect()
     }
 
     /// Starts the selected server and keeps the editor's open snapshots synchronized.
@@ -165,31 +212,67 @@ impl TypeScriptLanguageService {
         project_root: &Path,
         kind: LanguageServerKind,
     ) -> Result<Arc<LanguageSession>, String> {
-        let mut sessions = self.sessions.lock().await;
         let key = (project_root.to_path_buf(), kind);
-        if let Some(session) = sessions.get(&key) {
-            return Ok(Arc::clone(session));
+        if let Some(session) = self.sessions.lock().await.get(&key).cloned() {
+            return Ok(session);
         }
-        let command = kind.command(project_root)?;
-        let client = LanguageServerClient::start_with_command(
-            Path::new(&command.program),
-            &command.args,
-            ClientRuntimeConfig::new(project_root),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-        let client = Arc::new(client);
-        let session = Arc::new(LanguageSession {
-            client: Arc::clone(&client),
-            documents: Mutex::new(HashMap::new()),
-        });
-        self.forward_diagnostics(client.subscribe_events());
-        sessions.insert(key, Arc::clone(&session));
-        self.unavailable_notices
-            .lock()
-            .await
-            .remove(&(project_root.to_path_buf(), kind));
-        Ok(session)
+
+        // Single-flight wake: concurrent callers for the same `(project_root, kind)` await
+        // one launch task so cancelling a caller never strands others.
+        let mut rx = {
+            let mut in_flight = self.in_flight.lock().await;
+            if let Some(existing) = in_flight.get(&key) {
+                existing.clone()
+            } else {
+                let (tx, rx) = watch::channel(None);
+                in_flight.insert(key.clone(), rx.clone());
+                let service = self.clone();
+                let root = project_root.to_path_buf();
+                let key_for_task = key.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let command = kind.command(&root)?;
+                        let client = LanguageServerClient::start_with_command(
+                            Path::new(&command.program),
+                            &command.args,
+                            ClientRuntimeConfig::new(&root),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                        let client = Arc::new(client);
+                        let session = Arc::new(LanguageSession {
+                            client: Arc::clone(&client),
+                            documents: Mutex::new(HashMap::new()),
+                        });
+                        service.forward_diagnostics(client.subscribe_events());
+                        service
+                            .sessions
+                            .lock()
+                            .await
+                            .insert(key_for_task.clone(), Arc::clone(&session));
+                        service
+                            .unavailable_notices
+                            .lock()
+                            .await
+                            .remove(&key_for_task);
+                        Ok(session)
+                    }
+                    .await;
+                    service.in_flight.lock().await.remove(&key_for_task);
+                    drop(tx.send(Some(result)));
+                });
+                rx
+            }
+        };
+
+        loop {
+            if let Some(result) = rx.borrow().clone() {
+                return result;
+            }
+            if rx.changed().await.is_err() {
+                return Err("language server wake task terminated unexpectedly".to_owned());
+            }
+        }
     }
 
     fn forward_diagnostics(&self, mut events_rx: tokio::sync::broadcast::Receiver<LspEvent>) {

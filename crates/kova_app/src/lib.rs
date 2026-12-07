@@ -19,6 +19,7 @@ pub mod hover_doc;
 pub mod io;
 pub mod menus;
 pub mod parameter_info;
+pub mod project_lifecycle;
 pub mod quick_fix;
 pub mod test_runs;
 pub mod theme_watch;

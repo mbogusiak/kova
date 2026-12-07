@@ -266,6 +266,31 @@ impl ProjectRailModel {
         self.entries.iter().find(|entry| entry.is_active)
     }
 
+    /// Returns the number of projects currently hibernated in the rail (`KOVA-112`).
+    #[must_use]
+    pub fn sleeping_project_count(&self) -> usize {
+        self.entries.iter().filter(|entry| entry.hibernated).count()
+    }
+
+    /// Applies live hibernation state, RAM accounting (MiB), and health status for `root`.
+    ///
+    /// Returns `true` when a matching rail entry was updated.
+    pub fn apply_project_lifecycle(
+        &mut self,
+        root: &Path,
+        hibernated: bool,
+        ram_mb: Option<u32>,
+        status: ProjectHealthStatus,
+    ) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|entry| entry.root == root) else {
+            return false;
+        };
+        entry.hibernated = hibernated;
+        entry.ram_mb = ram_mb;
+        entry.status = status;
+        true
+    }
+
     /// Synchronizes rail entries from the active workspace root, active branch/worktree,
     /// recent projects list, and whether any run/build process is currently active.
     pub fn sync_projects(

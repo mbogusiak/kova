@@ -9,6 +9,7 @@
 //!   processes.
 
 pub mod adapter;
+pub mod hibernation;
 pub mod manager;
 pub mod model;
 pub mod policy;
@@ -16,6 +17,11 @@ pub mod protocol;
 pub mod transport;
 
 pub use adapter::HerdrAdapter;
+pub use hibernation::{
+    ExplicitSuspendConfirmation, InteractiveHibernationOutcome, InteractiveSessionGuard,
+    InteractiveSessionKind, InteractiveSessionPolicyConfig, InteractiveSessionState,
+    InteractiveSuspendPolicy, TrackedInteractiveSession,
+};
 pub use manager::{HerdrSessionManager, LABEL_PROJECT_ID, LABEL_SESSION_KIND, LABEL_WORKTREE_ID};
 pub use model::{
     AgentProviderKind, AgentProviderSpec, BlockedKind, CoreAvailability, CoreCapabilities,

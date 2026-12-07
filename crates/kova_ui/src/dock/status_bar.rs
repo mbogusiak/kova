@@ -140,6 +140,8 @@ pub struct StatusBarState {
     pub language_label: String,
     /// Refresh rate label (`"● 120 FPS"`).
     pub fps_label: String,
+    /// Number of background projects currently hibernated (`KOVA-112`).
+    pub sleeping_projects: usize,
 }
 
 impl Default for StatusBarState {
@@ -156,6 +158,7 @@ impl Default for StatusBarState {
             indent_label: "Spaces: 4 · UTF-8".to_owned(),
             language_label: "Java".to_owned(),
             fps_label: "● 120 FPS".to_owned(),
+            sleeping_projects: 0,
         }
     }
 }
@@ -172,6 +175,12 @@ impl StatusBarState {
         } else {
             format!("Ln {}, Col {}", self.cursor_line, self.cursor_col)
         }
+    }
+
+    /// Formats the sleeping-project indicator for the status bar (`None` when `0`).
+    #[must_use]
+    pub fn format_sleeping_projects_label(&self) -> Option<String> {
+        (self.sleeping_projects > 0).then(|| format!("{} sleeping", self.sleeping_projects))
     }
 }
 
@@ -194,6 +203,12 @@ mod tests {
         assert_eq!(status.vim_mode.label(), "VISUAL");
         assert_eq!(status.format_cursor_position(), "Ln 8, Col 14 · 3 cursors");
         assert_eq!(status.vim_mode.variant(), BadgeVariant::Warning);
+        assert_eq!(status.format_sleeping_projects_label(), None);
+        status.sleeping_projects = 2;
+        assert_eq!(
+            status.format_sleeping_projects_label().as_deref(),
+            Some("2 sleeping")
+        );
     }
 
     #[test]
