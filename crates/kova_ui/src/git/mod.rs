@@ -62,7 +62,7 @@ pub const BRANCHES_POPUP_KEY_CONTEXT: &str = "KovaBranchesPopup";
 gpui::actions!(
     kova_git,
     [
-        /// Opens or closes the commit panel (`git.commit`, `Cmd+K` / `Ctrl+K`).
+        /// Opens or closes the commit panel (`git.commit`, `Cmd+Shift+K` / `Ctrl+Shift+K`).
         ToggleCommitPanel,
         /// Closes the commit panel.
         CloseCommitPanel,
@@ -94,8 +94,8 @@ pub fn commit_panel_keystroke(platform: Platform) -> String {
         .chord_for_action(ids::GIT_COMMIT)
         .and_then(gpui_keystroke)
         .unwrap_or_else(|| match platform {
-            Platform::MacOs => "cmd-k".to_owned(),
-            Platform::Linux => "ctrl-k".to_owned(),
+            Platform::MacOs => "shift-cmd-k".to_owned(),
+            Platform::Linux => "ctrl-shift-k".to_owned(),
         })
 }
 
@@ -154,8 +154,8 @@ mod tests {
 
     #[test]
     fn commit_panel_shortcut_mirrors_kova_core_preset() {
-        assert_eq!(commit_panel_keystroke(Platform::MacOs), "cmd-k");
-        assert_eq!(commit_panel_keystroke(Platform::Linux), "ctrl-k");
+        assert_eq!(commit_panel_keystroke(Platform::MacOs), "shift-cmd-k");
+        assert_eq!(commit_panel_keystroke(Platform::Linux), "ctrl-shift-k");
         assert_eq!(branches_popup_keystroke(Platform::MacOs), "ctrl-v");
         assert_eq!(branches_popup_keystroke(Platform::Linux), "alt-`");
     }

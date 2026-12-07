@@ -406,8 +406,9 @@ impl WorkspaceShell {
 
     /// Intercepts capture-phase keys while the Commit modal is open.
     ///
-    /// Returns `true` when `handle_key_capture` should stop here (either consuming `Cmd+K`
-    /// to toggle closed, or letting the focused [`CommitPanel`] receive the key unhindered).
+    /// Returns `true` when `handle_key_capture` should stop here (either consuming `Cmd+Shift+K`
+    /// / `Ctrl+Shift+K` to toggle closed, or letting the focused [`CommitPanel`] receive the key
+    /// unhindered).
     pub(super) fn handle_commit_panel_key(
         &mut self,
         keystroke: &gpui::Keystroke,
@@ -423,7 +424,7 @@ impl WorkspaceShell {
         } else {
             mods.control && !mods.platform && !mods.alt
         };
-        if primary && keystroke.key == "k" && !mods.shift {
+        if primary && keystroke.key == "k" && mods.shift {
             self.close_commit_panel(window, cx);
             cx.stop_propagation();
             return true;
@@ -699,7 +700,8 @@ impl WorkspaceShell {
         }));
     }
 
-    /// Renders the left *Commit* dock (`Alt+0`) with live `gix` status and a `Commit… (⌘K)`
+    /// Renders the left *Commit* dock (`⌘9` / `Alt+9`) with live `gix` status and a
+    /// `Commit… (⌘⇧K)` / `Commit… (Ctrl+Shift+K)` button.
     /// button.
     pub(super) fn render_commit_dock(
         &self,
@@ -752,9 +754,9 @@ impl WorkspaceShell {
         }
 
         let open_label = if cfg!(target_os = "macos") {
-            "Commit… (⌘K)"
+            "Commit… (⌘⇧K)"
         } else {
-            "Commit… (Ctrl+K)"
+            "Commit… (Ctrl+Shift+K)"
         };
 
         let (staged_count, can_commit, ai_generating, msg_preview) = self

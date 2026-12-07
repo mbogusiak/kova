@@ -43,6 +43,8 @@ gpui::actions!(
         CheckForUpdates,
         /// Opens *Search Everywhere* (double `Shift`).
         SearchEverywhere,
+        /// Opens the explicit *Command Palette* (`⌘K` / `Ctrl+K`, `KOVA-115`).
+        CommandPalette,
         /// Shows or hides the *Project* tool window.
         ToggleProjectTree,
         /// Shows or hides the *Terminal* tool window.
@@ -120,6 +122,7 @@ pub fn app_menus(recent: &[RecentProject]) -> Vec<Menu> {
         Menu {
             name: "View".into(),
             items: vec![
+                MenuItem::action("Command Palette…", CommandPalette),
                 MenuItem::action("Search Everywhere (⇧⇧)", SearchEverywhere),
                 MenuItem::separator(),
                 MenuItem::action("Toggle Project Tree", ToggleProjectTree),
@@ -217,7 +220,8 @@ fn preset_keystroke(platform: Platform, action: &str, fallback: &str) -> String 
 ///
 /// View commands reuse the `JetBrains` preset chords (so the menu shows the same shortcut the
 /// keymap runs) and apply inside the workspace. Open Project / Open File / Quit are global so
-/// they work with no window focused. `Cmd+K` stays with the Git Commit panel (`KOVA-043`).
+/// they work with no window focused. `Cmd+K` / `Ctrl+K` opens the explicit Command Palette
+/// (`KOVA-115`) while Git Commit is remapped to `Cmd+Shift+K` / `Ctrl+Shift+K`.
 #[must_use]
 pub fn menu_key_bindings(platform: Platform) -> Vec<KeyBinding> {
     let workspace = Some(WORKSPACE_KEY_CONTEXT);
@@ -268,8 +272,21 @@ pub fn menu_key_bindings(platform: Platform) -> Vec<KeyBinding> {
             BuildProject,
             workspace,
         ),
-        KeyBinding::new(&format!("{primary}-n"), NewTaskWorktree, workspace),
-        KeyBinding::new(&format!("{primary}-j"), OpenBlockedQueue, workspace),
+        KeyBinding::new(
+            &key(ids::NAVIGATION_COMMAND_PALETTE, &format!("{primary}-k")),
+            CommandPalette,
+            workspace,
+        ),
+        KeyBinding::new(
+            &key(ids::WORKTREE_NEW_TASK, &format!("{primary}-n")),
+            NewTaskWorktree,
+            workspace,
+        ),
+        KeyBinding::new(
+            &key(ids::WORKTREE_OPEN_BLOCKED_QUEUE, &format!("{primary}-j")),
+            OpenBlockedQueue,
+            workspace,
+        ),
     ]);
     bindings
 }
@@ -348,6 +365,7 @@ mod tests {
         assert_eq!(
             labels(&menus[3].items),
             [
+                "Command Palette…",
                 "Search Everywhere (⇧⇧)",
                 "-",
                 "Toggle Project Tree",
@@ -445,7 +463,7 @@ mod tests {
         assert_eq!(find(&mac, "kova_menu::CloseTab"), "cmd-w");
         assert_eq!(find(&mac, "kova_menu::ToggleProjectTree"), "cmd-1");
         assert_eq!(find(&mac, "kova_menu::ToggleTerminal"), "alt-f12");
-        assert!(mac.iter().all(|(_, key)| key != "cmd-k"));
+        assert_eq!(find(&mac, "kova_menu::CommandPalette"), "cmd-k");
 
         assert_eq!(find(&mac, "kova_menu::ToggleGit"), "cmd-9");
         assert_eq!(find(&mac, "kova_menu::ToggleFocusMode"), "ctrl-alt-z");
@@ -454,6 +472,7 @@ mod tests {
         assert_eq!(find(&mac, "kova_menu::OpenBlockedQueue"), "cmd-j");
 
         let linux = keys(Platform::Linux);
+        assert_eq!(find(&linux, "kova_menu::CommandPalette"), "ctrl-k");
         assert_eq!(find(&linux, "kova_menu::CloseTab"), "ctrl-f4");
         assert_eq!(find(&linux, "kova_menu::BuildProject"), "ctrl-f9");
         assert_eq!(find(&linux, "kova_menu::NewTaskWorktree"), "ctrl-n");

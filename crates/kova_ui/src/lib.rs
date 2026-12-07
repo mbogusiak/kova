@@ -129,8 +129,8 @@ pub use shell::{
     UpdateUiState, WorkspaceShell, WorktreeAccentSlot, WorktreeAgentStatus, WorktreeBarItem,
     WorktreeBarLayoutMetrics, WorktreeBarSnapshot, WorktreeHostCommand, WorktreeHostSink,
     WorktreeItemMenuAction, WorktreeTopBarModel, canonicalize_or_raw, create_project_item_on_disk,
-    format_bytes, inspect_project_preview, open_build_tools_in_center_tabs, paths_match,
-    render_add_project_modal, stack_display_label,
+    format_bytes, inspect_project_preview, is_run_debug_handoff_eligible,
+    open_build_tools_in_center_tabs, paths_match, render_add_project_modal, stack_display_label,
 };
 pub use terminal::{TerminalDock, TerminalLaunch, TerminalView};
 pub use test_runner::{TestRunRequest, TestRunSink, TestRunnerAction, TestRunnerModel};
