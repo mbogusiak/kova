@@ -398,13 +398,18 @@ pub fn classify_driver_symbol(symbol: &str) -> Option<DriverFamily> {
     {
         return Some(DriverFamily::Mysql);
     }
-    if trimmed.contains("mongoc_") || trimmed.contains("7mongodb") || trimmed.contains("mongodb::")
+    if trimmed.contains("mongoc_")
+        || trimmed.contains("7mongodb")
+        || trimmed.contains("mongodb::")
+        || trimmed.contains("MongoDbConnection")
     {
         return Some(DriverFamily::MongoDb);
     }
     if trimmed.contains("hiredis")
         || trimmed.contains("redis_async")
         || trimmed.contains("redis::cmd")
+        || trimmed.contains("driver5redis")
+        || trimmed.contains("RedisConnection")
     {
         return Some(DriverFamily::Redis);
     }

@@ -3079,4 +3079,24 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn mongodb_and_redis_engines_set_default_ports_and_build_valid_configs() {
+        let mut modal = AddDataSourceModal::new_create();
+        modal.select_engine(DbEngine::MongoDb);
+        assert_eq!(modal.engine(), DbEngine::MongoDb);
+        assert_eq!(modal.port_text(), "27017");
+        modal.environment = EnvironmentTag::Prod;
+        let cfg = modal.build_draft_config(DataSourceId("mongo-prod".to_owned()));
+        assert_eq!(cfg.engine, DbEngine::MongoDb);
+        assert_eq!(cfg.port, Some(27_017));
+        assert_eq!(cfg.environment, EnvironmentTag::Prod);
+
+        modal.select_engine(DbEngine::Redis);
+        assert_eq!(modal.engine(), DbEngine::Redis);
+        assert_eq!(modal.port_text(), "6379");
+        let redis_cfg = modal.build_draft_config(DataSourceId("redis-prod".to_owned()));
+        assert_eq!(redis_cfg.engine, DbEngine::Redis);
+        assert_eq!(redis_cfg.port, Some(6379));
+    }
 }

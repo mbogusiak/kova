@@ -1,9 +1,13 @@
 //! Asynchronous database driver abstraction and dialect implementations.
 
 #[cfg(feature = "db-drivers")]
+pub(crate) mod mongodb;
+#[cfg(feature = "db-drivers")]
 pub(crate) mod mysql;
 #[cfg(feature = "db-drivers")]
 pub(crate) mod postgres;
+#[cfg(feature = "db-drivers")]
+pub(crate) mod redis;
 #[cfg(feature = "db-drivers")]
 pub(crate) mod sqlite;
 
@@ -17,12 +21,13 @@ use std::pin::Pin;
 use std::time::Duration;
 
 #[cfg(feature = "db-drivers")]
-use kova_config::{ConnectionProfile, DatabaseDialect};
+use kova_config::ConnectionProfile;
+use kova_config::DatabaseDialect;
 
 use crate::db::error::DbError;
 #[cfg(feature = "db-drivers")]
 use crate::db::model::{CellValue, QueryCancelHandle, QueryResultSet};
-#[cfg(feature = "db-drivers")]
+#[cfg(any(feature = "db-drivers", test))]
 use crate::db::secrets::ConnectionSecrets;
 
 /// Boxed future returned by [`DbConnection`] driver methods.
@@ -102,6 +107,17 @@ pub(crate) async fn open_connection(
                 .await?;
             Ok(Box::new(conn))
         }
+        DatabaseDialect::MongoDb => {
+            let conn =
+                mongodb::MongoDbConnection::connect(profile, secrets, endpoint_override, cancel)
+                    .await?;
+            Ok(Box::new(conn))
+        }
+        DatabaseDialect::Redis => {
+            let conn = redis::RedisConnection::connect(profile, secrets, endpoint_override, cancel)
+                .await?;
+            Ok(Box::new(conn))
+        }
     }
 }
 
@@ -141,6 +157,267 @@ where
             }
         }
     }
+}
+
+/// Dispatches read-only / destructive command enforcement according to `dialect`.
+pub(crate) fn ensure_read_only_for_dialect(
+    dialect: DatabaseDialect,
+    read_only: bool,
+    command: &str,
+) -> Result<(), DbError> {
+    match dialect {
+        DatabaseDialect::Postgres
+        | DatabaseDialect::MySql
+        | DatabaseDialect::MariaDb
+        | DatabaseDialect::Sqlite => ensure_read_only_sql(read_only, command),
+        DatabaseDialect::MongoDb => ensure_read_only_mongodb(read_only, command),
+        DatabaseDialect::Redis => ensure_read_only_redis(read_only, command),
+    }
+}
+
+/// Blocks mutating or destructive `MongoDB` commands when `read_only` is `true`
+/// (including every `EnvironmentTag::Prod` profile).
+pub(crate) fn ensure_read_only_mongodb(read_only: bool, command: &str) -> Result<(), DbError> {
+    if !read_only {
+        return Ok(());
+    }
+    let trimmed = command.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    // Allow explicit read-only shell shortcuts and Explorer preview SELECTs.
+    if lower == "show dbs"
+        || lower == "show databases"
+        || lower == "show collections"
+        || lower.starts_with("select ")
+        || lower.starts_with("find ")
+    {
+        return Ok(());
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("db.") {
+        let method = rest
+            .split_once('.')
+            .and_then(|(_, after)| after.split('(').next())
+            .map(str::trim)
+            .unwrap_or_default();
+        let allowed = matches!(
+            method,
+            "find"
+                | "findOne"
+                | "count"
+                | "countDocuments"
+                | "estimatedDocumentCount"
+                | "distinct"
+                | "getIndexes"
+                | "stats"
+                | "explain"
+        ) || (method == "aggregate"
+            && !lower.contains("\"$out\"")
+            && !lower.contains("\"$merge\""));
+        if allowed {
+            return Ok(());
+        }
+        let label = if method.is_empty() {
+            "<unknown>"
+        } else {
+            method
+        };
+        return Err(DbError::ReadOnlyViolation(format!(
+            "MongoDB operation `{label}` is blocked on a read-only/PROD connection"
+        )));
+    }
+
+    if trimmed.starts_with('{') {
+        let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(|_| {
+            DbError::ReadOnlyViolation(
+                "malformed MongoDB JSON command is blocked on a read-only/PROD connection"
+                    .to_owned(),
+            )
+        })?;
+        let Some(obj) = parsed.as_object() else {
+            return Err(DbError::ReadOnlyViolation(
+                "non-object MongoDB command is blocked on a read-only/PROD connection".to_owned(),
+            ));
+        };
+        let cmd_key = obj
+            .keys()
+            .find(|k| !k.starts_with('$'))
+            .map_or("<unknown>", String::as_str);
+        let allowed = matches!(
+            cmd_key,
+            "find"
+                | "count"
+                | "distinct"
+                | "listDatabases"
+                | "listCollections"
+                | "listIndexes"
+                | "collStats"
+                | "dbStats"
+                | "ping"
+                | "hello"
+                | "isMaster"
+                | "ismaster"
+                | "buildInfo"
+                | "serverStatus"
+                | "explain"
+        ) || (cmd_key == "aggregate"
+            && !lower.contains("\"$out\"")
+            && !lower.contains("\"$merge\""));
+        if allowed {
+            return Ok(());
+        }
+        return Err(DbError::ReadOnlyViolation(format!(
+            "MongoDB command `{cmd_key}` is blocked on a read-only/PROD connection"
+        )));
+    }
+
+    Err(DbError::ReadOnlyViolation(
+        "MongoDB command is blocked on a read-only/PROD connection".to_owned(),
+    ))
+}
+
+/// Blocks mutating or destructive `Redis` commands when `read_only` is `true`
+/// (including every `EnvironmentTag::Prod` profile).
+pub(crate) fn ensure_read_only_redis(read_only: bool, command: &str) -> Result<(), DbError> {
+    if !read_only {
+        return Ok(());
+    }
+    let trimmed = command.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    // Allow Database Explorer's `SELECT * FROM "<db>"."<key>"` preview syntax.
+    if trimmed.to_ascii_uppercase().starts_with("SELECT * FROM ") {
+        return Ok(());
+    }
+
+    let tokens = tokenize_redis_command(trimmed)?;
+    let Some(first) = tokens.first() else {
+        return Ok(());
+    };
+    let verb = first.to_ascii_uppercase();
+    let second = tokens.get(1).map(|s| s.to_ascii_uppercase());
+
+    let allowed = match verb.as_str() {
+        "PING" | "ECHO" | "INFO" | "DBSIZE" | "SELECT" | "SCAN" | "KEYS" | "TYPE" | "TTL"
+        | "PTTL" | "EXPIRETIME" | "PEXPIRETIME" | "EXISTS" | "GET" | "MGET" | "STRLEN"
+        | "GETRANGE" | "HGET" | "HGETALL" | "HKEYS" | "HVALS" | "HLEN" | "HEXISTS" | "HMGET"
+        | "HSCAN" | "LRANGE" | "LLEN" | "LINDEX" | "SMEMBERS" | "SCARD" | "SISMEMBER" | "SSCAN"
+        | "ZRANGE" | "ZCARD" | "ZSCORE" | "ZCOUNT" | "ZSCAN" | "XLEN" | "XRANGE" | "XREVRANGE"
+        | "XINFO" | "TIME" | "ROLE" | "KEYSPACE" => true,
+        "CONFIG" => matches!(second.as_deref(), Some("GET")),
+        "CLIENT" => matches!(second.as_deref(), Some("LIST" | "INFO" | "ID" | "GETNAME")),
+        "ACL" => matches!(second.as_deref(), Some("WHOAMI" | "LIST" | "USERS")),
+        "CLUSTER" => matches!(second.as_deref(), Some("INFO" | "NODES" | "SLOTS")),
+        "MEMORY" => matches!(second.as_deref(), Some("USAGE" | "STATS" | "DOCTOR")),
+        "OBJECT" => matches!(
+            second.as_deref(),
+            Some("ENCODING" | "FREQ" | "IDLETIME" | "REFCOUNT")
+        ),
+        _ => false,
+    };
+
+    if !allowed {
+        return Err(DbError::ReadOnlyViolation(format!(
+            "Redis command `{verb}` is blocked on a read-only/PROD connection"
+        )));
+    }
+    Ok(())
+}
+
+/// Tokenizes a single Redis CLI command line, supporting single/double quoted arguments.
+pub(crate) fn tokenize_redis_command(input: &str) -> Result<Vec<String>, DbError> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut chars = input.chars().peekable();
+    let mut in_token = false;
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            c if c.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            '"' | '\'' => {
+                in_token = true;
+                let quote = ch;
+                let mut closed = false;
+                while let Some(inner) = chars.next() {
+                    if inner == '\\'
+                        && quote == '"'
+                        && let Some(escaped) = chars.next()
+                    {
+                        match escaped {
+                            'n' => current.push('\n'),
+                            'r' => current.push('\r'),
+                            't' => current.push('\t'),
+                            other => current.push(other),
+                        }
+                        continue;
+                    }
+                    if inner == quote {
+                        closed = true;
+                        break;
+                    }
+                    current.push(inner);
+                }
+                if !closed {
+                    return Err(DbError::Validation(
+                        "unterminated quoted string in Redis command".to_owned(),
+                    ));
+                }
+            }
+            other => {
+                in_token = true;
+                current.push(other);
+            }
+        }
+    }
+
+    if in_token {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+/// Redacts any known secret values and URL/AUTH credential patterns from `text`
+/// before returning errors or writing diagnostics.
+#[cfg(any(feature = "db-drivers", test))]
+#[must_use]
+pub(crate) fn redact_secrets_in_text(text: &str, secrets: &ConnectionSecrets) -> String {
+    let mut out = text.to_owned();
+    for secret in [
+        secrets.db_password.as_deref(),
+        secrets.ssh_password.as_deref(),
+        secrets.ssh_passphrase.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !secret.is_empty() {
+            out = out.replace(secret, "[REDACTED]");
+        }
+    }
+    // Redact `scheme://user:password@host` URL userinfo if echoed by any driver or server.
+    for scheme in ["mongodb://", "mongodb+srv://", "redis://", "rediss://"] {
+        if let Some(start) = out.find(scheme) {
+            let after = start + scheme.len();
+            if let Some(at_rel) = out[after..].find('@') {
+                let auth_slice = &out[after..after + at_rel];
+                if let Some(colon_rel) = auth_slice.find(':') {
+                    let pass_start = after + colon_rel + 1;
+                    let pass_end = after + at_rel;
+                    out.replace_range(pass_start..pass_end, "[REDACTED]");
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Validates that `sql` contains only read-only statements when `read_only` is `true`.
@@ -391,8 +668,14 @@ fn contains_unquoted_read_write(sql: &str) -> bool {
     reason = "unit tests assert invariants directly"
 )]
 mod tests {
-    use super::{ensure_read_only_sql, split_sql_statements};
+    use kova_config::DatabaseDialect;
+
+    use super::{
+        ensure_read_only_for_dialect, ensure_read_only_sql, redact_secrets_in_text,
+        split_sql_statements,
+    };
     use crate::db::error::DbError;
+    use crate::db::secrets::ConnectionSecrets;
 
     #[test]
     fn read_only_guard_allows_queries_and_blocks_mutations() {
@@ -425,5 +708,57 @@ mod tests {
         assert_eq!(stmts.len(), 2);
         assert!(stmts[0].contains("'a;b'"));
         assert!(stmts[1].contains("INSERT INTO t"));
+    }
+
+    #[test]
+    fn dialect_read_only_guard_blocks_mongodb_and_redis_mutations() {
+        ensure_read_only_for_dialect(DatabaseDialect::MongoDb, true, r#"{"find": "orders"}"#)
+            .expect("mongo find allowed");
+        ensure_read_only_for_dialect(DatabaseDialect::MongoDb, true, "show collections")
+            .expect("mongo show collections allowed");
+        for bad_mongo in [
+            r#"{"insert": "orders", "documents": [{"a": 1}]}"#,
+            r#"{"delete": "orders", "deletes": []}"#,
+            r#"{"drop": "orders"}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$out": "other"}]}"#,
+        ] {
+            let err = ensure_read_only_for_dialect(DatabaseDialect::MongoDb, true, bad_mongo)
+                .expect_err("must block mongo mutation");
+            assert!(matches!(err, DbError::ReadOnlyViolation(_)), "got {err:?}");
+        }
+
+        ensure_read_only_for_dialect(DatabaseDialect::Redis, true, "GET user:1")
+            .expect("redis GET allowed");
+        ensure_read_only_for_dialect(DatabaseDialect::Redis, true, "TTL user:1")
+            .expect("redis TTL allowed");
+        for bad_redis in [
+            "SET user:1 val",
+            "DEL user:1",
+            "FLUSHDB",
+            "FLUSHALL",
+            "EVAL \"return 1\" 0",
+        ] {
+            let err = ensure_read_only_for_dialect(DatabaseDialect::Redis, true, bad_redis)
+                .expect_err("must block redis mutation");
+            assert!(matches!(err, DbError::ReadOnlyViolation(_)), "got {err:?}");
+        }
+    }
+
+    #[test]
+    fn redact_secrets_in_text_strips_passwords_and_url_userinfo() {
+        let secrets = ConnectionSecrets {
+            db_password: Some("s3cr3t-pass!".to_owned().into()),
+            ssh_password: None,
+            ssh_passphrase: None,
+        };
+        let raw = "auth failed for mongodb://admin:s3cr3t-pass!@db.internal:27017/orders (pw=s3cr3t-pass!)";
+        let clean = redact_secrets_in_text(raw, &secrets);
+        assert!(!clean.contains("s3cr3t-pass!"));
+        assert!(clean.contains("[REDACTED]"));
+
+        let url_only = "cannot dial redis://default:other_secret@cache.internal:6379/0";
+        let clean_url = redact_secrets_in_text(url_only, &ConnectionSecrets::default());
+        assert!(!clean_url.contains("other_secret"));
+        assert!(clean_url.contains("redis://default:[REDACTED]@cache.internal:6379/0"));
     }
 }

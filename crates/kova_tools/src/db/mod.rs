@@ -421,7 +421,7 @@ impl DatabaseEngine {
         let (profile, secrets) = self
             .load_profile_and_secrets(profile_id, secrets_override)
             .await?;
-        driver::ensure_read_only_sql(profile.effective_read_only(), sql)?;
+        driver::ensure_read_only_for_dialect(profile.dialect, profile.effective_read_only(), sql)?;
         let reply = self
             .supervisor
             .request(
@@ -461,7 +461,11 @@ impl DatabaseEngine {
         let (profile, secrets) = self
             .load_profile_and_secrets(profile_id, secrets_override)
             .await?;
-        driver::ensure_read_only_sql(profile.effective_read_only(), &stmt.sql)?;
+        driver::ensure_read_only_for_dialect(
+            profile.dialect,
+            profile.effective_read_only(),
+            &stmt.sql,
+        )?;
         let reply = self
             .supervisor
             .request(

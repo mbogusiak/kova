@@ -1751,7 +1751,7 @@ fn append_insert_statements(
         }
         let sql = if cols_sql.is_empty() {
             match engine {
-                DbEngine::PostgreSql | DbEngine::Sqlite => {
+                DbEngine::PostgreSql | DbEngine::Sqlite | DbEngine::MongoDb | DbEngine::Redis => {
                     format!("INSERT INTO {qualified_table} DEFAULT VALUES;")
                 }
                 DbEngine::MySql | DbEngine::MariaDb => {

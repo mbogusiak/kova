@@ -622,7 +622,11 @@ fn extract_compose_profiles(
                     .or_else(|| env.get("MYSQL_USER"))
                     .cloned(),
             ),
-            DatabaseDialect::Sqlite => (None, None),
+            DatabaseDialect::MongoDb => (
+                env.get("MONGO_INITDB_DATABASE").cloned(),
+                env.get("MONGO_INITDB_ROOT_USERNAME").cloned(),
+            ),
+            DatabaseDialect::Redis | DatabaseDialect::Sqlite => (None, None),
         };
 
         let id = unique_profile_id(seen_ids, "compose", service_name);
@@ -676,17 +680,34 @@ fn dialect_from_docker_image(image: &str) -> Option<DatabaseDialect> {
     if repo_name == "mysql" || repo_name.starts_with("mysql-") || repo_name == "percona" {
         return Some(DatabaseDialect::MySql);
     }
+    if repo_name == "mongo"
+        || repo_name == "mongodb"
+        || repo_name == "mongodb-community-server"
+        || repo_name == "percona-server-mongodb"
+    {
+        return Some(DatabaseDialect::MongoDb);
+    }
+    if repo_name == "redis"
+        || repo_name == "redis-stack"
+        || repo_name == "redis-stack-server"
+        || repo_name == "valkey"
+        || repo_name == "dragonfly"
+    {
+        return Some(DatabaseDialect::Redis);
+    }
     None
 }
 
 fn extract_safe_compose_env(node: Option<&YamlNode>) -> BTreeMap<String, String> {
-    const SAFE_ENV_KEYS: [&str; 6] = [
+    const SAFE_ENV_KEYS: [&str; 8] = [
         "POSTGRES_DB",
         "POSTGRES_USER",
         "MYSQL_DATABASE",
         "MYSQL_USER",
         "MARIADB_DATABASE",
         "MARIADB_USER",
+        "MONGO_INITDB_DATABASE",
+        "MONGO_INITDB_ROOT_USERNAME",
     ];
     let mut out = BTreeMap::new();
     let Some(node) = node else {
@@ -767,6 +788,10 @@ fn extract_compose_host_port(node: &YamlNode, dialect: DatabaseDialect) -> Optio
 // Spring application.yml extraction
 // ---------------------------------------------------------------------------
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass Spring YAML extraction handles datasource, mongodb, and redis blocks together"
+)]
 fn extract_spring_profiles(
     doc: &YamlNode,
     doc_idx: usize,
@@ -775,67 +800,196 @@ fn extract_spring_profiles(
     seen_ids: &mut HashSet<String>,
     out: &mut Vec<DiscoveredProfile>,
 ) {
-    let Some(datasource) = doc
-        .get_path(&["spring", "datasource"])
-        .and_then(YamlNode::as_map)
-    else {
-        return;
-    };
-    let Some(raw_url) = datasource.get("url").and_then(YamlNode::as_str) else {
-        return;
-    };
-    let Some(parsed) = parse_non_secret_database_url(raw_url) else {
-        return;
-    };
-
-    let explicit_user = datasource
-        .get("username")
-        .and_then(YamlNode::as_str)
-        .and_then(sanitize_non_secret_value);
-    let username = explicit_user.or(parsed.username);
-
     let spring_profile = detect_spring_profile_name(doc, rel_path, doc_idx);
     let environment = classify_spring_environment(&spring_profile);
     let read_only = environment == EnvironmentTag::Prod;
 
-    let service_label = if spring_profile.is_empty() {
-        "spring-datasource".to_owned()
-    } else {
-        format!("spring-{spring_profile}")
-    };
-    let display_name = if spring_profile.is_empty() {
-        "Spring Datasource".to_owned()
-    } else {
-        format!("Spring ({spring_profile})")
-    };
+    if let Some(datasource) = doc
+        .get_path(&["spring", "datasource"])
+        .and_then(YamlNode::as_map)
+        && let Some(raw_url) = datasource.get("url").and_then(YamlNode::as_str)
+        && let Some(parsed) = parse_non_secret_database_url(raw_url)
+    {
+        let explicit_user = datasource
+            .get("username")
+            .and_then(YamlNode::as_str)
+            .and_then(sanitize_non_secret_value);
+        let username = explicit_user.or(parsed.username);
 
-    let id = unique_profile_id(seen_ids, "spring", &service_label);
-    let profile = ConnectionProfile {
-        id,
-        name: display_name,
-        dialect: parsed.dialect,
-        scope: ConnectionScope::Project {
-            project_id: project_id.to_owned(),
-        },
-        environment,
-        read_only,
-        host: parsed.host,
-        port: parsed.port,
-        database: parsed.database,
-        username,
-        file_path: parsed.file_path,
-        ssl: SslConfig::default(),
-        ssh: SshTunnelConfig::default(),
-        password_storage: PasswordStorage::Prompt,
-        pool: PoolConfig::default(),
-    };
+        let service_label = if spring_profile.is_empty() {
+            "spring-datasource".to_owned()
+        } else {
+            format!("spring-{spring_profile}")
+        };
+        let display_name = if spring_profile.is_empty() {
+            "Spring Datasource".to_owned()
+        } else {
+            format!("Spring ({spring_profile})")
+        };
 
-    if profile.validate().is_ok() {
-        out.push(DiscoveredProfile {
-            source_file: rel_path.to_path_buf(),
-            service: service_label,
-            profile,
-        });
+        let id = unique_profile_id(seen_ids, "spring", &service_label);
+        let profile = ConnectionProfile {
+            id,
+            name: display_name,
+            dialect: parsed.dialect,
+            scope: ConnectionScope::Project {
+                project_id: project_id.to_owned(),
+            },
+            environment,
+            read_only,
+            host: parsed.host,
+            port: parsed.port,
+            database: parsed.database,
+            username,
+            file_path: parsed.file_path,
+            ssl: SslConfig::default(),
+            ssh: SshTunnelConfig::default(),
+            password_storage: PasswordStorage::Prompt,
+            pool: PoolConfig::default(),
+        };
+
+        if profile.validate().is_ok() {
+            out.push(DiscoveredProfile {
+                source_file: rel_path.to_path_buf(),
+                service: service_label,
+                profile,
+            });
+        }
+    }
+
+    // Spring Data MongoDB (`spring.data.mongodb.{uri, host, port, database, username}`).
+    if let Some(mongo) = doc
+        .get_path(&["spring", "data", "mongodb"])
+        .and_then(YamlNode::as_map)
+    {
+        let parsed = mongo
+            .get("uri")
+            .and_then(YamlNode::as_str)
+            .and_then(parse_non_secret_database_url)
+            .filter(|p| p.dialect == DatabaseDialect::MongoDb);
+        let host = mongo
+            .get("host")
+            .and_then(YamlNode::as_str)
+            .and_then(sanitize_non_secret_value)
+            .or_else(|| parsed.as_ref().and_then(|p| p.host.clone()));
+        let port = mongo
+            .get("port")
+            .and_then(YamlNode::as_str)
+            .and_then(sanitize_non_secret_value)
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .or_else(|| parsed.as_ref().and_then(|p| p.port))
+            .or_else(|| DatabaseDialect::MongoDb.default_port());
+        let database = mongo
+            .get("database")
+            .and_then(YamlNode::as_str)
+            .and_then(sanitize_non_secret_value)
+            .or_else(|| parsed.as_ref().and_then(|p| p.database.clone()));
+        let username = mongo
+            .get("username")
+            .and_then(YamlNode::as_str)
+            .and_then(sanitize_non_secret_value)
+            .or_else(|| parsed.as_ref().and_then(|p| p.username.clone()));
+
+        if host.is_some() || database.is_some() {
+            let service_label = format!("spring-mongodb-{spring_profile}");
+            let display_name = format!("Spring MongoDB ({spring_profile})");
+            let id = unique_profile_id(seen_ids, "spring-mongo", &service_label);
+            let profile = ConnectionProfile {
+                id,
+                name: display_name,
+                dialect: DatabaseDialect::MongoDb,
+                scope: ConnectionScope::Project {
+                    project_id: project_id.to_owned(),
+                },
+                environment,
+                read_only,
+                host: Some(host.unwrap_or_else(|| "localhost".to_owned())),
+                port,
+                database,
+                username,
+                file_path: None,
+                ssl: SslConfig::default(),
+                ssh: SshTunnelConfig::default(),
+                password_storage: PasswordStorage::Prompt,
+                pool: PoolConfig::default(),
+            };
+            if profile.validate().is_ok() {
+                out.push(DiscoveredProfile {
+                    source_file: rel_path.to_path_buf(),
+                    service: service_label,
+                    profile,
+                });
+            }
+        }
+    }
+
+    // Spring Data Redis (`spring.data.redis.*` or legacy `spring.redis.*`).
+    let redis_map = doc
+        .get_path(&["spring", "data", "redis"])
+        .or_else(|| doc.get_path(&["spring", "redis"]))
+        .and_then(YamlNode::as_map);
+    if let Some(redis) = redis_map {
+        let parsed = redis
+            .get("url")
+            .and_then(YamlNode::as_str)
+            .and_then(parse_non_secret_database_url)
+            .filter(|p| p.dialect == DatabaseDialect::Redis);
+        let host = redis
+            .get("host")
+            .and_then(YamlNode::as_str)
+            .and_then(sanitize_non_secret_value)
+            .or_else(|| parsed.as_ref().and_then(|p| p.host.clone()));
+        let port = redis
+            .get("port")
+            .and_then(YamlNode::as_str)
+            .and_then(sanitize_non_secret_value)
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .or_else(|| parsed.as_ref().and_then(|p| p.port))
+            .or_else(|| DatabaseDialect::Redis.default_port());
+        let database = redis
+            .get("database")
+            .and_then(YamlNode::as_str)
+            .and_then(sanitize_non_secret_value)
+            .or_else(|| parsed.as_ref().and_then(|p| p.database.clone()));
+        let username = redis
+            .get("username")
+            .and_then(YamlNode::as_str)
+            .and_then(sanitize_non_secret_value)
+            .or_else(|| parsed.as_ref().and_then(|p| p.username.clone()));
+
+        if host.is_some() || parsed.is_some() || database.is_some() {
+            let service_label = format!("spring-redis-{spring_profile}");
+            let display_name = format!("Spring Redis ({spring_profile})");
+            let id = unique_profile_id(seen_ids, "spring-redis", &service_label);
+            let profile = ConnectionProfile {
+                id,
+                name: display_name,
+                dialect: DatabaseDialect::Redis,
+                scope: ConnectionScope::Project {
+                    project_id: project_id.to_owned(),
+                },
+                environment,
+                read_only,
+                host: Some(host.unwrap_or_else(|| "localhost".to_owned())),
+                port,
+                database,
+                username,
+                file_path: None,
+                ssl: SslConfig::default(),
+                ssh: SshTunnelConfig::default(),
+                password_storage: PasswordStorage::Prompt,
+                pool: PoolConfig::default(),
+            };
+            if profile.validate().is_ok() {
+                out.push(DiscoveredProfile {
+                    source_file: rel_path.to_path_buf(),
+                    service: service_label,
+                    profile,
+                });
+            }
+        }
     }
 }
 
@@ -909,6 +1063,8 @@ fn parse_non_secret_database_url(raw: &str) -> Option<ParsedUrl> {
         "postgresql" | "postgres" => DatabaseDialect::Postgres,
         "mysql" => DatabaseDialect::MySql,
         "mariadb" => DatabaseDialect::MariaDb,
+        "mongodb" | "mongodb+srv" => DatabaseDialect::MongoDb,
+        "redis" | "rediss" => DatabaseDialect::Redis,
         _ => return None,
     };
 
@@ -1093,13 +1249,15 @@ services:
       - MARIADB_ROOT_PASSWORD={SECRET_SENTINEL}
   redis:
     image: redis:7
+  nginx:
+    image: nginx:alpine
 "#
         );
         std::fs::write(dir.path().join("docker-compose.yml"), compose).expect("write compose");
 
         let found = discover_project_databases_for_project(dir.path(), "proj-orders")
             .expect("discover must succeed");
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.len(), 3);
 
         let debug_dump = format!("{found:#?}");
         assert!(
@@ -1131,6 +1289,13 @@ services:
         assert_eq!(maria.profile.port, Some(3307));
         assert_eq!(maria.profile.database.as_deref(), Some("billing"));
         assert_eq!(maria.profile.username.as_deref(), Some("billing_user"));
+
+        let redis = found
+            .iter()
+            .find(|d| d.service == "redis")
+            .expect("compose redis");
+        assert_eq!(redis.profile.dialect, DatabaseDialect::Redis);
+        assert_eq!(redis.profile.port, Some(6379));
     }
 
     #[test]
