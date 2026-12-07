@@ -8687,6 +8687,7 @@ impl WorkspaceShell {
         status.focused_region = self.dock_layout.focused;
         status.active_file = file;
         status.language_label = language;
+        status.sleeping_projects = self.project_rail.sleeping_project_count();
         if let Some(editor) = self.active_editor() {
             let editor = editor.read(cx);
             let (line, col) = editor.primary_cursor_position();
@@ -8894,6 +8895,16 @@ impl WorkspaceShell {
                             .text_color(p.text_secondary)
                             .child(status.language_label.clone()),
                     )
+                    .children(status.format_sleeping_projects_label().map(|label| {
+                        div()
+                            .id("statusbar-sleeping-projects")
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(p.hover)
+                            .text_color(p.text_muted)
+                            .child(label)
+                    }))
                     .child(
                         div()
                             .text_color(start_color)
