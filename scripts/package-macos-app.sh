@@ -2,17 +2,19 @@
 # Package a Kova release binary into a native macOS .app bundle (KOVA-062).
 #
 # Usage:
-#   ./scripts/package-macos-app.sh [BINARY_PATH] [APP_BUNDLE_PATH]
+#   ./scripts/package-macos-app.sh [BINARY_PATH] [APP_BUNDLE_PATH] [WORKER_BINARY_PATH]
 #
 # Defaults:
-#   BINARY_PATH     = ${CARGO_TARGET_DIR:-./target}/release/kova
-#   APP_BUNDLE_PATH = $HOME/Applications/Kova.app
+#   BINARY_PATH        = ${CARGO_TARGET_DIR:-./target}/release/kova
+#   APP_BUNDLE_PATH    = $HOME/Applications/Kova.app
+#   WORKER_BINARY_PATH = $(dirname BINARY_PATH)/kova-db-worker
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEFAULT_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 BINARY_PATH="${1:-$DEFAULT_TARGET_DIR/release/kova}"
 APP_BUNDLE_PATH="${2:-$HOME/Applications/Kova.app}"
+WORKER_BINARY_PATH="${3:-$(dirname "$BINARY_PATH")/kova-db-worker}"
 ICON_SOURCE="$REPO_ROOT/assets/icons/AppIcon.icns"
 
 if [ ! -f "$BINARY_PATH" ]; then
@@ -42,6 +44,15 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$BINARY_PATH" "$MACOS_DIR/kova"
 chmod 755 "$MACOS_DIR/kova"
+
+if [ -f "$WORKER_BINARY_PATH" ]; then
+  cp "$WORKER_BINARY_PATH" "$MACOS_DIR/kova-db-worker"
+  chmod 755 "$MACOS_DIR/kova-db-worker"
+else
+  echo "warning: kova-db-worker not found at '$WORKER_BINARY_PATH' (Database panel requires it)" >&2
+  echo "hint: build isolated DB worker with:" >&2
+  echo "  cargo build --release -p kova_tools --features db-drivers --bin kova-db-worker" >&2
+fi
 
 cp "$ICON_SOURCE" "$RESOURCES_DIR/AppIcon.icns"
 chmod 644 "$RESOURCES_DIR/AppIcon.icns"

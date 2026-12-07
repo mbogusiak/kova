@@ -1,24 +1,36 @@
 //! Asynchronous database driver abstraction and dialect implementations.
 
+#[cfg(feature = "db-drivers")]
 pub(crate) mod mysql;
+#[cfg(feature = "db-drivers")]
 pub(crate) mod postgres;
+#[cfg(feature = "db-drivers")]
 pub(crate) mod sqlite;
 
+#[cfg(feature = "db-drivers")]
 use std::fmt;
+#[cfg(feature = "db-drivers")]
 use std::future::Future;
+#[cfg(feature = "db-drivers")]
 use std::pin::Pin;
+#[cfg(feature = "db-drivers")]
 use std::time::Duration;
 
+#[cfg(feature = "db-drivers")]
 use kova_config::{ConnectionProfile, DatabaseDialect};
 
 use crate::db::error::DbError;
+#[cfg(feature = "db-drivers")]
 use crate::db::model::{CellValue, QueryCancelHandle, QueryResultSet};
+#[cfg(feature = "db-drivers")]
 use crate::db::secrets::ConnectionSecrets;
 
 /// Boxed future returned by [`DbConnection`] driver methods.
+#[cfg(feature = "db-drivers")]
 pub(crate) type DbFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, DbError>> + Send + 'a>>;
 
 /// Unified asynchronous connection contract implemented by every dialect driver.
+#[cfg(feature = "db-drivers")]
 pub(crate) trait DbConnection: Send + Sync + fmt::Debug {
     /// Dialect of this connection.
     fn dialect(&self) -> DatabaseDialect;
@@ -63,6 +75,7 @@ pub(crate) trait DbConnection: Send + Sync + fmt::Debug {
 }
 
 /// Opens a direct (or SSH-tunneled endpoint) connection for `profile`.
+#[cfg(feature = "db-drivers")]
 pub(crate) async fn open_connection(
     profile: &ConnectionProfile,
     secrets: &ConnectionSecrets,
@@ -93,6 +106,7 @@ pub(crate) async fn open_connection(
 }
 
 /// Runs `fut` with optional `timeout` and `cancel` racing.
+#[cfg(feature = "db-drivers")]
 pub(crate) async fn await_with_cancel_and_timeout<T, F>(
     fut: F,
     timeout: Option<Duration>,

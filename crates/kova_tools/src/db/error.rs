@@ -1,10 +1,11 @@
 //! Error types for the database connection engine (`kova_tools::db`).
 
 use kova_config::ConfigError;
+use serde::{Deserialize, Serialize};
 
 /// Unified error type returned by database configuration, secret storage,
 /// SSH tunneling, connection pooling, query execution, and schema introspection.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum DbError {
     /// Failed to read, parse, or write `databases.toml` configuration.
     #[error("database configuration error: {0}")]
@@ -68,6 +69,27 @@ pub enum DbError {
     /// OS secret store (macOS Keychain or Linux Secret Service) is unavailable or failed.
     #[error("secret store unavailable: {0}")]
     SecretStoreUnavailable(String),
+
+    /// Isolated `kova-db-worker` binary is missing, non-executable, or failed to spawn.
+    #[error("database driver worker unavailable: {0}")]
+    WorkerUnavailable(String),
+
+    /// Isolated `kova-db-worker` reported an incompatible IPC protocol version.
+    #[error("incompatible database driver worker protocol (expected v{expected}, got v{actual})")]
+    IncompatibleWorker {
+        /// Protocol version required by this Kova host process.
+        expected: u32,
+        /// Protocol version reported by the helper process.
+        actual: u32,
+    },
+
+    /// Isolated `kova-db-worker` failed to complete startup handshake within `startup_timeout_ms`.
+    #[error("database driver worker startup timed out: {0}")]
+    StartupTimeout(String),
+
+    /// Isolated `kova-db-worker` exited unexpectedly or closed IPC mid-operation.
+    #[error("database driver worker crashed: {0}")]
+    WorkerCrashed(String),
 }
 
 impl DbError {

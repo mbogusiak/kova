@@ -2,15 +2,16 @@
 # Package a Kova Linux release binary into a tarball (KOVA-070).
 #
 # Usage:
-#   ./scripts/package-linux-tarball.sh [VERSION] [BINARY_PATH] [OUTPUT_DIR]
+#   ./scripts/package-linux-tarball.sh [VERSION] [BINARY_PATH] [OUTPUT_DIR] [WORKER_BINARY_PATH]
 #
 # Defaults:
-#   VERSION     = [workspace.package] version from Cargo.toml
-#   BINARY_PATH = ${CARGO_TARGET_DIR:-./target}/release/kova
-#   OUTPUT_DIR  = ./dist
+#   VERSION            = [workspace.package] version from Cargo.toml
+#   BINARY_PATH        = ${CARGO_TARGET_DIR:-./target}/release/kova
+#   OUTPUT_DIR         = ./dist
+#   WORKER_BINARY_PATH = $(dirname BINARY_PATH)/kova-db-worker
 #
 # Produces: OUTPUT_DIR/kova-<version>-linux-x86_64.tar.gz containing
-#   kova-<version>-linux-x86_64/{kova, kova.desktop, kova.svg, kova-512.png}
+#   kova-<version>-linux-x86_64/{kova, kova-db-worker, kova.desktop, kova.svg, kova-512.png}
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,6 +24,7 @@ VERSION="${VERSION#v}"
 DEFAULT_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 BINARY_PATH="${2:-$DEFAULT_TARGET_DIR/release/kova}"
 OUTPUT_DIR="${3:-$REPO_ROOT/dist}"
+WORKER_BINARY_PATH="${4:-$(dirname "$BINARY_PATH")/kova-db-worker}"
 
 DESKTOP_FILE="$REPO_ROOT/assets/linux/kova.desktop"
 ICON_SVG="$REPO_ROOT/assets/icons/kova.svg"
@@ -49,6 +51,13 @@ PACKAGE_DIR="$STAGING_DIR/$PACKAGE_NAME"
 mkdir -p "$PACKAGE_DIR" "$OUTPUT_DIR"
 
 install -m 755 "$BINARY_PATH" "$PACKAGE_DIR/kova"
+if [ -f "$WORKER_BINARY_PATH" ]; then
+  install -m 755 "$WORKER_BINARY_PATH" "$PACKAGE_DIR/kova-db-worker"
+else
+  echo "warning: kova-db-worker not found at '$WORKER_BINARY_PATH' (Database panel requires it)" >&2
+  echo "hint: build isolated DB worker with:" >&2
+  echo "  cargo build --release -p kova_tools --features db-drivers --bin kova-db-worker" >&2
+fi
 install -m 644 "$DESKTOP_FILE" "$PACKAGE_DIR/kova.desktop"
 install -m 644 "$ICON_SVG" "$PACKAGE_DIR/kova.svg"
 install -m 644 "$ICON_PNG" "$PACKAGE_DIR/kova-512.png"
