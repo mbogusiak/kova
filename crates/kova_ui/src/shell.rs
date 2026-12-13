@@ -181,7 +181,7 @@ use crate::search::modal::render_search_row;
 use crate::search::{
     FindInFilesKeyOutcome, FindInFilesModal, FindInFilesState, SearchEntry, SearchEntryKind,
     SearchEverywhereModal, SearchEverywhereState, SearchKeyOutcome, SearchScope, SearchTarget,
-    search_text_in_buffers_and_paths,
+    append_structure_search_entries, index_js_ts_project_symbols, search_text_in_buffers_and_paths,
 };
 use crate::settings::view::{SettingsClick, SettingsKey};
 use crate::settings::{
@@ -861,6 +861,8 @@ pub struct WorkspaceShell {
     branch_reload_task: Option<Task<()>>,
     /// *Search Everywhere* (`Shift+Shift`) modal overlay (`KOVA-050`).
     search_everywhere: SearchEverywhereModal,
+    /// In-flight background JS/TS/TSX symbol indexer for *Search Everywhere* (`KOVA-132`).
+    search_symbol_index_task: Option<Task<()>>,
     /// *Find in Files* (`Cmd+Shift+F` / `Ctrl+Shift+F`) modal overlay (`KOVA-053`).
     find_in_files: FindInFilesModal,
     /// In-flight background search task for *Find in Files*.
@@ -1149,6 +1151,7 @@ impl WorkspaceShell {
             commit_dock_tab: CommitDockTab::default(),
             branch_reload_task: None,
             search_everywhere: SearchEverywhereModal::new(cx.focus_handle()),
+            search_symbol_index_task: None,
             find_in_files: FindInFilesModal::new(cx.focus_handle()),
             find_in_files_task: None,
             recent_files: vec![welcome_path],
@@ -6021,6 +6024,7 @@ impl WorkspaceShell {
         self.chord_hint = None;
         let entries = self.collect_search_entries();
         self.search_everywhere.open(entries, return_focus);
+        self.schedule_search_symbol_indexing(cx);
         window.focus(self.search_everywhere.focus_handle());
         cx.notify();
     }
@@ -6057,6 +6061,7 @@ impl WorkspaceShell {
         let entries = self.collect_search_entries();
         self.search_everywhere
             .open_with_scope(entries, scope, return_focus);
+        self.schedule_search_symbol_indexing(cx);
         window.focus(self.search_everywhere.focus_handle());
         cx.notify();
     }
@@ -6070,6 +6075,7 @@ impl WorkspaceShell {
         self.ex_line = None;
         self.keymap.reset();
         self.chord_hint = None;
+        self.search_symbol_index_task = None;
         let entries = self.collect_recent_file_entries();
         self.search_everywhere
             .open_recent_files(entries, return_focus);
@@ -6313,6 +6319,7 @@ impl WorkspaceShell {
         if !self.search_everywhere.is_open() {
             return;
         }
+        self.search_symbol_index_task = None;
         let return_focus = self.search_everywhere.close();
         if restore_focus {
             if let Some(handle) = return_focus {
@@ -6363,6 +6370,7 @@ impl WorkspaceShell {
         let Some(hit) = self.search_everywhere.hit(index).cloned() else {
             return;
         };
+        self.search_symbol_index_task = None;
         let return_focus = self.search_everywhere.close();
         match hit.entry.target {
             SearchTarget::File { path, line } => {
@@ -6402,48 +6410,61 @@ impl WorkspaceShell {
         entries
     }
 
+    fn schedule_search_symbol_indexing(&mut self, cx: &mut Context<'_, Self>) {
+        let mut skip_paths: HashSet<PathBuf> = HashSet::new();
+        if !self.structure.items().is_empty()
+            && let Some(active_key) = self.active_document_key()
+        {
+            skip_paths.insert(active_key);
+        }
+        let open_buffers: Vec<(PathBuf, String)> = self
+            .documents
+            .iter()
+            .map(|(path, buf)| (path.clone(), buf.snapshot().text()))
+            .collect();
+        let project_root = self.project.root_owned();
+        let workspace_files: Vec<PathBuf> = self
+            .project_tree
+            .file_paths()
+            .map(Path::to_path_buf)
+            .collect();
+        let engine = self.syntax_engine.clone();
+
+        let index_job = cx.background_executor().spawn(async move {
+            index_js_ts_project_symbols(
+                &open_buffers,
+                project_root.as_deref(),
+                &workspace_files,
+                &skip_paths,
+                engine,
+            )
+        });
+        self.search_symbol_index_task = Some(cx.spawn(async move |this, cx| {
+            let entries = index_job.await;
+            this.update(cx, |this, cx| {
+                if this.search_everywhere.is_open()
+                    && !this.search_everywhere.state().is_recent_files_mode()
+                {
+                    this.search_everywhere.append_entries(entries);
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
     fn collect_structure_search_entries(
         &self,
         entries: &mut Vec<SearchEntry>,
     ) -> HashSet<(String, Option<PathBuf>)> {
         let active_key = self.active_document_key();
-        let active_name = active_key
-            .as_deref()
-            .map_or_else(|| "Current File".to_owned(), file_title);
         let mut seen_classes: HashSet<(String, Option<PathBuf>)> = HashSet::new();
-        for item in self.structure.items() {
-            let subtitle = format!("{} · {active_name}:{}", item.kind_label, item.line);
-            let target = SearchTarget::Symbol {
-                path: active_key.clone(),
-                line: item.line,
-                col: item.col,
-            };
-            let is_type = matches!(
-                item.kind_label,
-                "Class" | "Interface" | "Enum" | "Record" | "Object" | "Annotation"
-            );
-            if is_type {
-                seen_classes.insert((item.name.clone(), active_key.clone()));
-                entries.push(SearchEntry {
-                    kind: SearchEntryKind::Class,
-                    title: item.name.clone(),
-                    subtitle: subtitle.clone(),
-                    match_text: item.name.clone(),
-                    icon: kind_icon(item.kind_label),
-                    shortcut_hint: None,
-                    target: target.clone(),
-                });
-            }
-            entries.push(SearchEntry {
-                kind: SearchEntryKind::Symbol,
-                title: item.name.clone(),
-                subtitle,
-                match_text: item.name.clone(),
-                icon: kind_icon(item.kind_label),
-                shortcut_hint: None,
-                target,
-            });
-        }
+        append_structure_search_entries(
+            active_key.as_deref(),
+            self.structure.items(),
+            &mut seen_classes,
+            entries,
+        );
         seen_classes
     }
 

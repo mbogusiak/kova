@@ -42,6 +42,12 @@ pub enum StructureSymbolKind {
     Property,
     /// Enum constant / entry.
     EnumConstant,
+    /// TypeScript type alias declaration.
+    TypeAlias,
+    /// React component declaration (function, arrow, `memo`, `forwardRef`).
+    Component,
+    /// React custom hook declaration (`use*`).
+    Hook,
     /// TOML table section, HTTP request, or Gradle DSL block.
     Section,
 }
@@ -168,11 +174,12 @@ pub fn extract_structure(tree: &SyntaxTree, snapshot: &BufferSnapshot) -> Struct
         SyntaxLanguage::Http => extract_http_roots(root, snapshot),
         SyntaxLanguage::Toml => extract_toml_roots(root, snapshot),
         SyntaxLanguage::Json => extract_json_roots(root, snapshot),
+        SyntaxLanguage::JavaScript | SyntaxLanguage::TypeScript => {
+            extract_js_ts_roots(root, snapshot)
+        }
         SyntaxLanguage::Yaml
         | SyntaxLanguage::Xml
         | SyntaxLanguage::Groovy
-        | SyntaxLanguage::JavaScript
-        | SyntaxLanguage::TypeScript
         | SyntaxLanguage::Sql
         | SyntaxLanguage::Dart
         | SyntaxLanguage::Css
@@ -912,6 +919,707 @@ fn extract_json_pair(
         false,
         node,
         key_node,
+        children,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// JavaScript / JSX / TypeScript / TSX
+// ---------------------------------------------------------------------------
+
+const MAX_JSX_SCAN_NODES: usize = 2048;
+
+fn extract_js_ts_roots(root: Node<'_>, snapshot: &BufferSnapshot) -> Vec<StructureNode> {
+    let mut roots = Vec::new();
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        extract_js_ts_statement(child, snapshot, false, 0, &mut roots);
+    }
+    roots
+}
+
+fn is_react_hook_name(name: &str) -> bool {
+    name.strip_prefix("use")
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|ch| ch.is_ascii_uppercase())
+}
+
+fn is_react_component_name(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_uppercase())
+}
+
+fn subtree_contains_jsx(root: Node<'_>) -> bool {
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        if matches!(
+            node.kind(),
+            "jsx_element" | "jsx_self_closing_element" | "jsx_fragment"
+        ) {
+            return true;
+        }
+        visited += 1;
+        if visited >= MAX_JSX_SCAN_NODES {
+            return false;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    false
+}
+
+fn unwrap_js_ts_expression(mut node: Node<'_>) -> Node<'_> {
+    for _ in 0..8 {
+        match node.kind() {
+            "parenthesized_expression" => {
+                let mut cursor = node.walk();
+                if let Some(inner) = node.named_children(&mut cursor).next() {
+                    node = inner;
+                    continue;
+                }
+                break;
+            }
+            "as_expression" | "satisfies_expression" | "type_assertion" | "non_null_expression" => {
+                if let Some(inner) = node.child_by_field_name("expression").or_else(|| {
+                    let mut cursor = node.walk();
+                    node.named_children(&mut cursor).next()
+                }) {
+                    node = inner;
+                    continue;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    node
+}
+
+fn is_react_hoc_call(node: Node<'_>, snapshot: &BufferSnapshot) -> bool {
+    let expr = unwrap_js_ts_expression(node);
+    if expr.kind() != "call_expression" {
+        return false;
+    }
+    let Some(callee) = expr.child_by_field_name("function") else {
+        return false;
+    };
+    let callee_name = match callee.kind() {
+        "identifier" => read_node_text_compact(callee, snapshot, 64),
+        "member_expression" => callee
+            .child_by_field_name("property")
+            .map(|p| read_node_text_compact(p, snapshot, 64))
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    matches!(
+        callee_name.as_str(),
+        "memo" | "forwardRef" | "lazy" | "observer" | "styled"
+    )
+}
+
+fn format_js_ts_callable_detail(
+    callable: Node<'_>,
+    fallback_type: Option<Node<'_>>,
+    snapshot: &BufferSnapshot,
+) -> Option<String> {
+    if let Some(params) = callable
+        .child_by_field_name("parameters")
+        .or_else(|| callable.child_by_field_name("parameter"))
+    {
+        let p_text = read_node_text_compact(params, snapshot, 96);
+        let p_fmt = if p_text.starts_with('(') {
+            p_text
+        } else {
+            format!("({p_text})")
+        };
+        let ret = callable
+            .child_by_field_name("return_type")
+            .map(|r| read_node_text_compact(r, snapshot, 64));
+        return Some(match ret {
+            Some(r) if !r.is_empty() => format!("{p_fmt}{r}"),
+            _ => p_fmt,
+        });
+    }
+    fallback_type.map(|t| read_node_text_compact(t, snapshot, 64))
+}
+
+fn classify_js_ts_callable(name: &str, body_node: Node<'_>) -> StructureSymbolKind {
+    if is_react_hook_name(name) {
+        StructureSymbolKind::Hook
+    } else if is_react_component_name(name) || subtree_contains_jsx(body_node) {
+        StructureSymbolKind::Component
+    } else {
+        StructureSymbolKind::Function
+    }
+}
+
+fn extract_js_ts_statement(
+    node: Node<'_>,
+    snapshot: &BufferSnapshot,
+    is_exported: bool,
+    depth: usize,
+    out: &mut Vec<StructureNode>,
+) {
+    if depth >= MAX_STRUCTURE_DEPTH {
+        return;
+    }
+    match node.kind() {
+        "export_statement" => {
+            if let Some(decl) = node.child_by_field_name("declaration") {
+                extract_js_ts_statement(decl, snapshot, true, depth + 1, out);
+                return;
+            }
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                match child.kind() {
+                    "function_declaration"
+                    | "generator_function_declaration"
+                    | "function_signature"
+                    | "class_declaration"
+                    | "abstract_class_declaration"
+                    | "interface_declaration"
+                    | "type_alias_declaration"
+                    | "enum_declaration"
+                    | "lexical_declaration"
+                    | "variable_declaration"
+                    | "ambient_declaration"
+                    | "internal_module"
+                    | "module" => {
+                        extract_js_ts_statement(child, snapshot, true, depth + 1, out);
+                    }
+                    "function_expression" | "generator_function" | "class" => {
+                        if let Some(sym) =
+                            extract_js_ts_default_named(child, node, snapshot, depth + 1)
+                        {
+                            out.push(sym);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "ambient_declaration" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                extract_js_ts_statement(child, snapshot, is_exported, depth + 1, out);
+            }
+        }
+        "function_declaration" | "generator_function_declaration" | "function_signature" => {
+            if let Some(sym) = extract_js_ts_function(node, node, snapshot, is_exported) {
+                out.push(sym);
+            }
+        }
+        "lexical_declaration" | "variable_declaration" => {
+            extract_js_ts_variables(node, snapshot, is_exported, out);
+        }
+        "interface_declaration" => {
+            if let Some(sym) = extract_ts_interface(node, snapshot, is_exported, depth) {
+                out.push(sym);
+            }
+        }
+        "type_alias_declaration" => {
+            if let Some(sym) = extract_ts_type_alias(node, snapshot, is_exported) {
+                out.push(sym);
+            }
+        }
+        "enum_declaration" => {
+            if let Some(sym) = extract_ts_enum(node, snapshot, is_exported) {
+                out.push(sym);
+            }
+        }
+        "class_declaration" | "abstract_class_declaration" => {
+            if let Some(sym) = extract_js_ts_class(node, node, snapshot, is_exported, depth) {
+                out.push(sym);
+            }
+        }
+        "internal_module" | "module" => {
+            if let Some(sym) = extract_ts_namespace(node, snapshot, is_exported, depth) {
+                out.push(sym);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_js_ts_default_named(
+    node: Node<'_>,
+    full_node: Node<'_>,
+    snapshot: &BufferSnapshot,
+    depth: usize,
+) -> Option<StructureNode> {
+    match node.kind() {
+        "function_expression" | "generator_function" => {
+            extract_js_ts_function(node, full_node, snapshot, true)
+        }
+        "class" => extract_js_ts_class(node, full_node, snapshot, true, depth),
+        _ => None,
+    }
+}
+
+fn extract_js_ts_function(
+    node: Node<'_>,
+    full_node: Node<'_>,
+    snapshot: &BufferSnapshot,
+    is_exported: bool,
+) -> Option<StructureNode> {
+    let name_node = node.child_by_field_name("name")?;
+    let name = read_node_text_compact(name_node, snapshot, 128);
+    if name.is_empty() {
+        return None;
+    }
+    let detail = format_js_ts_callable_detail(node, None, snapshot);
+    let kind = classify_js_ts_callable(&name, node);
+    let visibility = if is_exported {
+        SymbolVisibility::Public
+    } else {
+        SymbolVisibility::Private
+    };
+    Some(make_node(
+        name,
+        detail,
+        kind,
+        visibility,
+        false,
+        false,
+        full_node,
+        name_node,
+        Vec::new(),
+    ))
+}
+
+fn extract_js_ts_variables(
+    decl: Node<'_>,
+    snapshot: &BufferSnapshot,
+    is_exported: bool,
+    out: &mut Vec<StructureNode>,
+) {
+    let visibility = if is_exported {
+        SymbolVisibility::Public
+    } else {
+        SymbolVisibility::Private
+    };
+    let mut cursor = decl.walk();
+    for child in decl.children(&mut cursor) {
+        if child.kind() != "variable_declarator" {
+            continue;
+        }
+        let Some(name_node) = child.child_by_field_name("name") else {
+            continue;
+        };
+        if name_node.kind() != "identifier" {
+            continue;
+        }
+        let name = read_node_text_compact(name_node, snapshot, 128);
+        if name.is_empty() {
+            continue;
+        }
+        let type_node = child.child_by_field_name("type");
+        let value_node = child.child_by_field_name("value");
+
+        let (kind, detail) = if let Some(val) = value_node {
+            let unwrapped = unwrap_js_ts_expression(val);
+            match unwrapped.kind() {
+                "arrow_function" | "function_expression" | "generator_function" => {
+                    let k = classify_js_ts_callable(&name, unwrapped);
+                    let d = format_js_ts_callable_detail(unwrapped, type_node, snapshot);
+                    (k, d)
+                }
+                _ if is_react_hoc_call(unwrapped, snapshot) => {
+                    let d = type_node.map(|t| read_node_text_compact(t, snapshot, 64));
+                    (StructureSymbolKind::Component, d)
+                }
+                _ if is_react_hook_name(&name) => {
+                    let d = type_node.map(|t| read_node_text_compact(t, snapshot, 64));
+                    (StructureSymbolKind::Hook, d)
+                }
+                _ if is_react_component_name(&name) && subtree_contains_jsx(unwrapped) => {
+                    let d = type_node.map(|t| read_node_text_compact(t, snapshot, 64));
+                    (StructureSymbolKind::Component, d)
+                }
+                _ if is_exported => {
+                    let d = type_node.map(|t| read_node_text_compact(t, snapshot, 64));
+                    (StructureSymbolKind::Property, d)
+                }
+                _ => continue,
+            }
+        } else if is_exported {
+            let d = type_node.map(|t| read_node_text_compact(t, snapshot, 64));
+            (StructureSymbolKind::Property, d)
+        } else {
+            continue;
+        };
+
+        out.push(make_node(
+            name,
+            detail,
+            kind,
+            visibility,
+            false,
+            false,
+            child,
+            name_node,
+            Vec::new(),
+        ));
+    }
+}
+
+fn extract_ts_interface(
+    node: Node<'_>,
+    snapshot: &BufferSnapshot,
+    is_exported: bool,
+    depth: usize,
+) -> Option<StructureNode> {
+    if depth >= MAX_STRUCTURE_DEPTH {
+        return None;
+    }
+    let name_node = node.child_by_field_name("name")?;
+    let name = read_node_text_compact(name_node, snapshot, 128);
+    if name.is_empty() {
+        return None;
+    }
+    let visibility = if is_exported {
+        SymbolVisibility::Public
+    } else {
+        SymbolVisibility::Private
+    };
+    let mut children = Vec::new();
+    if let Some(body) = node
+        .child_by_field_name("body")
+        .or_else(|| find_child_by_kind(node, "interface_body"))
+        .or_else(|| find_child_by_kind(node, "object_type"))
+    {
+        let mut cursor = body.walk();
+        for member in body.named_children(&mut cursor) {
+            match member.kind() {
+                "property_signature" => {
+                    if let Some(mname_node) = member.child_by_field_name("name") {
+                        let mname = read_node_text_compact(mname_node, snapshot, 128);
+                        if !mname.is_empty() {
+                            let detail = member
+                                .child_by_field_name("type")
+                                .map(|t| read_node_text_compact(t, snapshot, 64));
+                            children.push(make_node(
+                                mname,
+                                detail,
+                                StructureSymbolKind::Property,
+                                SymbolVisibility::Public,
+                                false,
+                                false,
+                                member,
+                                mname_node,
+                                Vec::new(),
+                            ));
+                        }
+                    }
+                }
+                "method_signature" => {
+                    if let Some(mname_node) = member.child_by_field_name("name") {
+                        let mname = read_node_text_compact(mname_node, snapshot, 128);
+                        if !mname.is_empty() {
+                            let detail = format_js_ts_callable_detail(member, None, snapshot);
+                            children.push(make_node(
+                                mname,
+                                detail,
+                                StructureSymbolKind::Method,
+                                SymbolVisibility::Public,
+                                false,
+                                false,
+                                member,
+                                mname_node,
+                                Vec::new(),
+                            ));
+                        }
+                    }
+                }
+                "construct_signature" => {
+                    let detail = format_js_ts_callable_detail(member, None, snapshot);
+                    children.push(make_node(
+                        "new".to_owned(),
+                        detail,
+                        StructureSymbolKind::Constructor,
+                        SymbolVisibility::Public,
+                        false,
+                        false,
+                        member,
+                        member,
+                        Vec::new(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(make_node(
+        name,
+        None,
+        StructureSymbolKind::Interface,
+        visibility,
+        false,
+        false,
+        node,
+        name_node,
+        children,
+    ))
+}
+
+fn extract_ts_type_alias(
+    node: Node<'_>,
+    snapshot: &BufferSnapshot,
+    is_exported: bool,
+) -> Option<StructureNode> {
+    let name_node = node.child_by_field_name("name")?;
+    let name = read_node_text_compact(name_node, snapshot, 128);
+    if name.is_empty() {
+        return None;
+    }
+    let detail = node
+        .child_by_field_name("value")
+        .map(|v| read_node_text_compact(v, snapshot, 64))
+        .filter(|s| !s.is_empty());
+    let visibility = if is_exported {
+        SymbolVisibility::Public
+    } else {
+        SymbolVisibility::Private
+    };
+    Some(make_node(
+        name,
+        detail,
+        StructureSymbolKind::TypeAlias,
+        visibility,
+        false,
+        false,
+        node,
+        name_node,
+        Vec::new(),
+    ))
+}
+
+fn extract_ts_enum(
+    node: Node<'_>,
+    snapshot: &BufferSnapshot,
+    is_exported: bool,
+) -> Option<StructureNode> {
+    let name_node = node.child_by_field_name("name")?;
+    let name = read_node_text_compact(name_node, snapshot, 128);
+    if name.is_empty() {
+        return None;
+    }
+    let visibility = if is_exported {
+        SymbolVisibility::Public
+    } else {
+        SymbolVisibility::Private
+    };
+    let mut children = Vec::new();
+    if let Some(body) = node
+        .child_by_field_name("body")
+        .or_else(|| find_child_by_kind(node, "enum_body"))
+    {
+        let mut cursor = body.walk();
+        for member in body.named_children(&mut cursor) {
+            let member_name_node = match member.kind() {
+                "property_identifier" | "string" => Some(member),
+                "enum_assignment" => member.child_by_field_name("name"),
+                _ => None,
+            };
+            if let Some(nnode) = member_name_node {
+                let mname = read_node_text_compact(nnode, snapshot, 128)
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .to_owned();
+                if !mname.is_empty() {
+                    children.push(make_node(
+                        mname,
+                        None,
+                        StructureSymbolKind::EnumConstant,
+                        SymbolVisibility::Public,
+                        true,
+                        false,
+                        member,
+                        nnode,
+                        Vec::new(),
+                    ));
+                }
+            }
+        }
+    }
+    Some(make_node(
+        name,
+        None,
+        StructureSymbolKind::Enum,
+        visibility,
+        false,
+        false,
+        node,
+        name_node,
+        children,
+    ))
+}
+
+fn parse_js_ts_member_modifiers(
+    node: Node<'_>,
+    snapshot: &BufferSnapshot,
+) -> (SymbolVisibility, bool, bool) {
+    let mut vis = SymbolVisibility::Public;
+    let mut is_static = false;
+    let mut is_abstract = node.kind() == "abstract_method_signature";
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "accessibility_modifier" => {
+                match read_node_text_compact(child, snapshot, 16).as_str() {
+                    "private" => vis = SymbolVisibility::Private,
+                    "protected" => vis = SymbolVisibility::Protected,
+                    "public" => vis = SymbolVisibility::Public,
+                    _ => {}
+                }
+            }
+            "static" => is_static = true,
+            "abstract" => is_abstract = true,
+            _ => {}
+        }
+    }
+    (vis, is_static, is_abstract)
+}
+
+fn extract_js_ts_class(
+    node: Node<'_>,
+    full_node: Node<'_>,
+    snapshot: &BufferSnapshot,
+    is_exported: bool,
+    depth: usize,
+) -> Option<StructureNode> {
+    if depth >= MAX_STRUCTURE_DEPTH {
+        return None;
+    }
+    let name_node = node.child_by_field_name("name")?;
+    let name = read_node_text_compact(name_node, snapshot, 128);
+    if name.is_empty() {
+        return None;
+    }
+    let is_abstract = node.kind() == "abstract_class_declaration";
+    let visibility = if is_exported {
+        SymbolVisibility::Public
+    } else {
+        SymbolVisibility::Private
+    };
+    let mut children = Vec::new();
+    if let Some(body) = node
+        .child_by_field_name("body")
+        .or_else(|| find_child_by_kind(node, "class_body"))
+    {
+        let mut cursor = body.walk();
+        for member in body.named_children(&mut cursor) {
+            match member.kind() {
+                "method_definition" | "abstract_method_signature" | "method_signature" => {
+                    if let Some(mname_node) = member.child_by_field_name("name") {
+                        let mname = read_node_text_compact(mname_node, snapshot, 128);
+                        if !mname.is_empty() {
+                            let kind = if mname == "constructor" {
+                                StructureSymbolKind::Constructor
+                            } else {
+                                StructureSymbolKind::Method
+                            };
+                            let (mvis, is_static, mabstract) =
+                                parse_js_ts_member_modifiers(member, snapshot);
+                            let detail = format_js_ts_callable_detail(member, None, snapshot);
+                            children.push(make_node(
+                                mname,
+                                detail,
+                                kind,
+                                mvis,
+                                is_static,
+                                mabstract,
+                                member,
+                                mname_node,
+                                Vec::new(),
+                            ));
+                        }
+                    }
+                }
+                "public_field_definition" | "field_definition" => {
+                    if let Some(mname_node) = member
+                        .child_by_field_name("name")
+                        .or_else(|| member.child_by_field_name("property"))
+                    {
+                        let mname = read_node_text_compact(mname_node, snapshot, 128);
+                        if !mname.is_empty() {
+                            let (mvis, is_static, mabstract) =
+                                parse_js_ts_member_modifiers(member, snapshot);
+                            let detail = member
+                                .child_by_field_name("type")
+                                .map(|t| read_node_text_compact(t, snapshot, 64));
+                            children.push(make_node(
+                                mname,
+                                detail,
+                                StructureSymbolKind::Field,
+                                mvis,
+                                is_static,
+                                mabstract,
+                                member,
+                                mname_node,
+                                Vec::new(),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(make_node(
+        name,
+        None,
+        StructureSymbolKind::Class,
+        visibility,
+        false,
+        is_abstract,
+        full_node,
+        name_node,
+        children,
+    ))
+}
+
+fn extract_ts_namespace(
+    node: Node<'_>,
+    snapshot: &BufferSnapshot,
+    is_exported: bool,
+    depth: usize,
+) -> Option<StructureNode> {
+    if depth >= MAX_STRUCTURE_DEPTH {
+        return None;
+    }
+    let name_node = node.child_by_field_name("name")?;
+    let name = read_node_text_compact(name_node, snapshot, 128);
+    if name.is_empty() {
+        return None;
+    }
+    let visibility = if is_exported {
+        SymbolVisibility::Public
+    } else {
+        SymbolVisibility::Private
+    };
+    let mut children = Vec::new();
+    if let Some(body) = node
+        .child_by_field_name("body")
+        .or_else(|| find_child_by_kind(node, "statement_block"))
+    {
+        let mut cursor = body.walk();
+        for child in body.children(&mut cursor) {
+            extract_js_ts_statement(child, snapshot, false, depth + 1, &mut children);
+        }
+    }
+    Some(make_node(
+        name,
+        None,
+        StructureSymbolKind::Section,
+        visibility,
+        false,
+        false,
+        node,
+        name_node,
         children,
     ))
 }

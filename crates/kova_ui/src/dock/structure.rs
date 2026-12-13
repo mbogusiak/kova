@@ -24,6 +24,9 @@ pub const fn kind_label(kind: StructureSymbolKind) -> &'static str {
         StructureSymbolKind::Field => "Field",
         StructureSymbolKind::Property => "Property",
         StructureSymbolKind::EnumConstant => "Constant",
+        StructureSymbolKind::TypeAlias => "Type",
+        StructureSymbolKind::Component => "Component",
+        StructureSymbolKind::Hook => "Hook",
         StructureSymbolKind::Section => "Section",
     }
 }
@@ -32,8 +35,10 @@ pub const fn kind_label(kind: StructureSymbolKind) -> &'static str {
 #[must_use]
 pub fn kind_icon(label: &str) -> &'static str {
     match label {
-        "Class" | "Record" | "Object" => "C",
+        "Class" | "Record" | "Object" | "Component" => "C",
         "Interface" => "I",
+        "Type" => "T",
+        "Hook" => "h",
         "Enum" => "E",
         "Annotation" => "@",
         "Method" | "Function" | "Constructor" => "m",
