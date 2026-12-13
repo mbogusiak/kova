@@ -4,6 +4,7 @@
 //! This module lives in `kova_core` with zero UI, GPU, or async-runtime dependencies.
 
 pub mod resolver;
+pub mod tsconfig;
 
 use std::path::PathBuf;
 
@@ -11,6 +12,10 @@ pub use resolver::{
     ExternalTargetCandidates, ImportEntry, ResolvedLocation, SourceLanguageKind, SymbolQuery,
     extract_symbol_query, navigable_identifier_at_byte, resolve_external_fqcn_candidates,
     resolve_local_definition,
+};
+pub use tsconfig::{
+    TsConfigPaths, TsImportTarget, extract_ts_import_at_cursor, load_tsconfig_paths,
+    parse_tsconfig_str, resolve_ts_import_path, strip_jsonc,
 };
 
 /// Default maximum number of entries kept in [`NavigationHistory`] `back` / `forward` stacks.

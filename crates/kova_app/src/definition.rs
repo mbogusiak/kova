@@ -18,7 +18,8 @@ use kova_buffer::{Buffer, Utf16Point};
 use kova_config::{EffectiveConfig, JvmSettings, KovaPaths, KovaSettings};
 use kova_core::navigation::{
     ExternalTargetCandidates, SourceLanguageKind, SymbolQuery, extract_symbol_query,
-    resolve_external_fqcn_candidates, resolve_local_definition,
+    extract_ts_import_at_cursor, resolve_external_fqcn_candidates, resolve_local_definition,
+    resolve_ts_import_path,
 };
 use kova_jvm_index::{
     BytecodeScanOptions, DependencyArchiveConfig, DependencyArchiveIndex, ExternalClassLocator,
@@ -276,7 +277,12 @@ pub fn definition_sink_with_typescript(
         runtime.spawn(async move {
             let request_id = request.request_id;
             let outcome = if LanguageServerKind::for_path(&request.source_path).is_some() {
-                typescript.definition(&request).await
+                let lsp_outcome = typescript.definition(&request).await;
+                if matches!(lsp_outcome, DefinitionOutcome::Found { .. }) {
+                    lsp_outcome
+                } else {
+                    resolve_ts_local_definition(&request).unwrap_or(lsp_outcome)
+                }
             } else {
                 resolve_definition_request(request, Some(&fallback)).await
             };
@@ -288,12 +294,88 @@ pub fn definition_sink_with_typescript(
     })
 }
 
+/// Resolves a TypeScript/JavaScript import specifier or imported symbol locally via
+/// `tsconfig.json` / `jsconfig.json` path aliases and relative paths (`KOVA-130`).
+///
+/// Used as a fast local fallback alongside `typescript-language-server`.
+#[must_use]
+pub fn resolve_ts_local_definition(request: &DefinitionRequest) -> Option<DefinitionOutcome> {
+    let project_root = request.project_root.as_deref()?;
+    let import_target = extract_ts_import_at_cursor(&request.source_text, request.cursor_byte)?;
+    let resolved_path =
+        resolve_ts_import_path(project_root, &request.source_path, &import_target.specifier)?;
+
+    let (line, column) = import_target
+        .symbol_name
+        .as_deref()
+        .and_then(|sym| find_ts_symbol_in_file(&resolved_path, sym))
+        .unwrap_or((1, 1));
+
+    let symbol_name = import_target.symbol_name.unwrap_or(import_target.specifier);
+
+    let target = resolved_path.strip_prefix(project_root).ok().map_or_else(
+        || {
+            let read_only = kova_ui::is_read_only_tree_path(&resolved_path);
+            DefinitionTargetKind::ExternalFile {
+                path: resolved_path.clone(),
+                read_only,
+            }
+        },
+        |rel| DefinitionTargetKind::WorkspaceFile {
+            rel_path: rel.to_path_buf(),
+        },
+    );
+
+    Some(DefinitionOutcome::Found {
+        target,
+        line,
+        column,
+        symbol_name,
+    })
+}
+
+fn find_ts_symbol_in_file(path: &Path, symbol: &str) -> Option<(usize, usize)> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let patterns = [
+        format!("function {symbol}"),
+        format!("class {symbol}"),
+        format!("interface {symbol}"),
+        format!("type {symbol}"),
+        format!("enum {symbol}"),
+        format!("const {symbol}"),
+        format!("let {symbol}"),
+        format!("var {symbol}"),
+    ];
+    for (idx, raw_line) in content.lines().enumerate() {
+        for pat in &patterns {
+            if let Some(pos) = raw_line.find(pat.as_str()) {
+                let after_idx = pos + pat.len();
+                let boundary_ok = raw_line[after_idx..]
+                    .bytes()
+                    .next()
+                    .is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$'));
+                if boundary_ok {
+                    let sym_col = pos + pat.len() - symbol.len() + 1;
+                    return Some((idx + 1, sym_col));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Resolves one [`DefinitionRequest`] using Level 1 first, optional Level 2 (`jdt.ls`) when
 /// connected, and Level-1.5 direct JDK/dependency bytecode decompilation as an immediate fallback.
 pub async fn resolve_definition_request(
     request: DefinitionRequest,
     backend: Option<&LspDefinitionBackend>,
 ) -> DefinitionOutcome {
+    if LanguageServerKind::for_path(&request.source_path).is_some()
+        && let Some(outcome) = resolve_ts_local_definition(&request)
+    {
+        return outcome;
+    }
+
     let source_path = request.source_path.clone();
     let source_text = request.source_text.clone();
     let cursor_byte = request.cursor_byte;
@@ -1671,5 +1753,61 @@ public class App {
         );
         assert!(fb_cache.starts_with(fail_cache_root.join("bytecode")));
         assert!(fb_src.contains("/* compiled code */"));
+    }
+
+    #[test]
+    fn ts_local_definition_resolves_tsconfig_path_alias() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let root = dir.path();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{
+                // JSONC comment
+                "compilerOptions": {
+                    "baseUrl": ".",
+                    "paths": {
+                        "@/*": ["src/*"],
+                    }
+                }
+            }"#,
+        )
+        .expect("write tsconfig");
+        std::fs::create_dir_all(root.join("src/components/Button")).expect("mkdir Button");
+        std::fs::create_dir_all(root.join("src/pages")).expect("mkdir pages");
+        std::fs::write(
+            root.join("src/components/Button/index.tsx"),
+            "import React from 'react';\nexport function Button() {\n  return <button />;\n}\n",
+        )
+        .expect("write Button");
+        let source = "import { Button } from '@/components/Button';\nexport const Page = () => <Button />;\n";
+        let cursor_byte = source.find("<Button").expect("jsx tag") + 2;
+
+        let req = DefinitionRequest {
+            request_id: 1,
+            project_root: Some(root.to_path_buf()),
+            source_path: PathBuf::from("src/pages/Home.tsx"),
+            source_text: source.to_owned(),
+            cursor_byte,
+            line: 2,
+            column: 28,
+            open_buffers: Vec::new(),
+            workspace_files: Vec::new(),
+        };
+
+        let outcome = resolve_ts_local_definition(&req).expect("resolved via tsconfig");
+        match outcome {
+            DefinitionOutcome::Found {
+                target: DefinitionTargetKind::WorkspaceFile { rel_path },
+                line,
+                column,
+                symbol_name,
+            } => {
+                assert_eq!(rel_path, PathBuf::from("src/components/Button/index.tsx"));
+                assert_eq!(line, 2);
+                assert_eq!(column, 17);
+                assert_eq!(symbol_name, "Button");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
     }
 }

@@ -488,14 +488,17 @@ impl TypeScriptLanguageService {
         let target = request
             .project_root
             .as_deref()
-            .and_then(|root| target_path.strip_prefix(root).ok())
-            .map(|relative| kova_ui::DefinitionTargetKind::WorkspaceFile {
-                rel_path: relative.to_path_buf(),
-            })
-            .unwrap_or(kova_ui::DefinitionTargetKind::ExternalFile {
-                path: target_path,
-                read_only: false,
-            });
+            .and_then(|root| target_path.strip_prefix(root).ok().map(Path::to_path_buf))
+            .map_or_else(
+                || {
+                    let read_only = kova_ui::is_read_only_tree_path(&target_path);
+                    kova_ui::DefinitionTargetKind::ExternalFile {
+                        path: target_path,
+                        read_only,
+                    }
+                },
+                |rel_path| kova_ui::DefinitionTargetKind::WorkspaceFile { rel_path },
+            );
         DefinitionOutcome::Found {
             target,
             line: usize::try_from(location.range.start.line)

@@ -44,7 +44,7 @@ pub use project_rail::{
 pub use project_tree::{
     FileIconKind, PinnedChangedFilesModel, ProjectNode, ProjectNodeKind, ProjectTreeModel,
     ReadOnlyTreeRootKind, TreeActivation, file_icon_kind_for, format_tilde_path,
-    is_read_only_tree_path, read_only_root_kind,
+    is_node_modules_dts_path, is_read_only_tree_path, read_only_root_kind,
 };
 pub use split::{PaneId, PaneRect, SplitAxis, SplitTree};
 pub use status_bar::{

@@ -165,7 +165,9 @@ use crate::editor::quick_fix::QuickFixPopupState;
 use crate::editor::refactor::RefactorPopupState;
 use crate::editor::syntax::{EditorSyntax, RunEntryPointRequested};
 use crate::editor::vim::VimKeyResult;
-use crate::editor::{EditorEvent, EditorView, SharedBuffer, is_go_to_def_modifiers};
+use crate::editor::{
+    EditorEvent, EditorView, SharedBuffer, is_go_to_def_modifiers, supports_jsx_tags,
+};
 use crate::git::{
     BranchesPopup, CommitPanel, DiffViewerView, GitLogPanel, MergeResolverView, is_git_view_key,
 };
@@ -3250,6 +3252,9 @@ impl WorkspaceShell {
         self.close_context_menu(cx);
         let pane_id = self.active_pane;
         let doc_key = WorktreeDocumentKey::new(self.active_worktree_id(), rel_path);
+        if is_read_only_tree_path(rel_path) {
+            self.read_only_docs.insert(rel_path.to_path_buf());
+        }
         let existing = self
             .panes
             .get(&pane_id)
@@ -3263,11 +3268,9 @@ impl WorkspaceShell {
         } else {
             let vim_enabled = self.vim_enabled;
             let (font_family, font_size) = editor_font(&self.applied_settings);
-            if is_read_only_tree_path(rel_path) {
-                self.read_only_docs.insert(rel_path.to_path_buf());
-            }
             let is_read_only = self.read_only_docs.contains(rel_path);
             let lang_hint = SourceLanguageKind::from_path(rel_path);
+            let jsx_tags = supports_jsx_tags(rel_path);
             let initial_diagnostics = self.initial_editor_diagnostics(rel_path);
             let editor = cx.new(|cx| {
                 let mut editor = EditorView::with_shared_buffer(buffer.clone(), cx);
@@ -3277,6 +3280,7 @@ impl WorkspaceShell {
                 editor.set_vim_enabled(vim_enabled, cx);
                 editor.set_font(&font_family, font_size, cx);
                 editor.set_language_hint(lang_hint);
+                editor.set_jsx_tags_enabled(jsx_tags);
                 editor.refresh_sql_entry_points();
                 editor.set_read_only(is_read_only, cx);
                 editor
@@ -3343,12 +3347,14 @@ impl WorkspaceShell {
         {
             let is_read_only = self.read_only_docs.contains(rel_path);
             let lang_hint = SourceLanguageKind::from_path(rel_path);
+            let jsx_tags = supports_jsx_tags(rel_path);
             if let Some(pane) = self.panes.get_mut(&pane_id) {
                 pane.tabs.set_read_only(tab, is_read_only);
             }
             self.attach_editor_git(rel_path, &editor, cx);
             editor.update(cx, |editor, cx| {
                 editor.set_language_hint(lang_hint);
+                editor.set_jsx_tags_enabled(jsx_tags);
                 editor.set_read_only(is_read_only, cx);
                 if let Some((line, col)) = position {
                     editor.go_to_line_column(line, Some(col), cx);
@@ -5873,7 +5879,7 @@ impl WorkspaceShell {
                         self.open_path(&rel_path, Some((line, column)), window, cx);
                     }
                     DefinitionTargetKind::ExternalFile { path, read_only } => {
-                        if read_only {
+                        if read_only || is_read_only_tree_path(&path) {
                             self.open_external_read_only_file(path, line, column, window, cx);
                         } else {
                             self.open_path(&path, Some((line, column)), window, cx);
