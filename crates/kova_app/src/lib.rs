@@ -11,6 +11,7 @@
 pub mod agent_handoff;
 pub mod cli;
 pub mod completion;
+pub mod db_console;
 pub mod debug_sessions;
 pub mod definition;
 pub mod diagnostics;

@@ -48,13 +48,24 @@ impl WorkspaceShell {
         }
     }
 
-    /// Applies an asynchronous result/DML [`DatabaseEvent`] from the database host.
+    /// Applies an asynchronous result/DML [`DatabaseEvent`] from the database host,
+    /// routing to the owning worktree snapshot when the event targets an inactive worktree (`KOVA-109`).
     pub(super) fn apply_db_results_event(
         &mut self,
         event: DatabaseEvent,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if let Some(target_wt) = self.resolve_db_results_target_worktree(&event)
+            && !self.matches_active_worktree(Some(&target_wt))
+        {
+            if let Some(snapshot) = self.snapshot_for_worktree_mut(&target_wt) {
+                snapshot.db_results.apply_event(event);
+            }
+            cx.notify();
+            return;
+        }
+
         let should_open_panel = matches!(
             event,
             DatabaseEvent::QueryStarted { .. }
@@ -87,6 +98,38 @@ impl WorkspaceShell {
             }
         }
         cx.notify();
+    }
+
+    fn resolve_db_results_target_worktree(
+        &self,
+        event: &DatabaseEvent,
+    ) -> Option<kova_core::WorktreeId> {
+        match event {
+            DatabaseEvent::QueryStarted {
+                worktree_id: Some(wt),
+                ..
+            } => Some(wt.clone()),
+            DatabaseEvent::QueryStarted { query_id, .. }
+            | DatabaseEvent::QuerySucceeded { query_id, .. }
+            | DatabaseEvent::StatementExecuted { query_id, .. }
+            | DatabaseEvent::QueryFailed { query_id, .. }
+            | DatabaseEvent::QueryCancelled { query_id, .. }
+            | DatabaseEvent::DmlBatchFinished { query_id, .. } => {
+                if self.db_results.has_tab(*query_id) {
+                    return self.active_worktree_id();
+                }
+                if let Some(pending) = self.pending_sql_executions.get(query_id)
+                    && let Some(wt) = pending.worktree_id.as_ref()
+                {
+                    return Some(wt.clone());
+                }
+                self.worktree_snapshots
+                    .iter()
+                    .find(|(_, snap)| snap.db_results.has_tab(*query_id))
+                    .map(|(key, _)| key.worktree_id.clone())
+            }
+            _ => None,
+        }
     }
 
     fn sync_sql_error_to_problems(&mut self, error: &crate::database::SqlErrorInfo) {
@@ -498,6 +541,9 @@ impl WorkspaceShell {
                 if let Some(grid) = self.db_results.active_grid_mut() {
                     grid.dml_error = None;
                 }
+            }
+            DataGridAction::SendResultToAgent => {
+                drop(self.trigger_send_active_db_result_to_agent(cx));
             }
         }
         cx.notify();

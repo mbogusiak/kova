@@ -618,3 +618,106 @@ async fn engine_filters_profiles_by_project_and_persists_selection() {
     );
     assert_eq!(engine.selected_profile_for_project("proj-b").await, None);
 }
+
+#[tokio::test]
+async fn sqlite_preview_100_row_cap_explain_query_plan_and_prod_read_only_policy() {
+    let dir = TempDir::new().expect("temp dir");
+    let db_path = dir.path().join("kova109_preview.sqlite");
+    let engine = DatabaseEngine::in_memory();
+
+    let writable = sqlite_profile("dev-sqlite", db_path.clone(), false);
+    engine
+        .upsert_profile(&writable, None)
+        .await
+        .expect("upsert dev");
+
+    let cancel = QueryCancelHandle::new();
+    engine
+        .execute(
+            "dev-sqlite",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
+            10,
+            None,
+            None,
+            &cancel,
+        )
+        .await
+        .expect("create table");
+
+    let mut inserts = String::from("BEGIN;");
+    for i in 1..=150 {
+        let _ = std::fmt::Write::write_fmt(
+            &mut inserts,
+            format_args!("INSERT INTO items (id, label) VALUES ({i}, 'item-{i}');"),
+        );
+    }
+    inserts.push_str("COMMIT;");
+    engine
+        .execute("dev-sqlite", &inserts, 10, None, None, &cancel)
+        .await
+        .expect("seed 150 rows");
+
+    let mut prod = sqlite_profile("prod-sqlite", db_path, false);
+    prod.environment = EnvironmentTag::Prod;
+    engine
+        .upsert_profile(&prod, None)
+        .await
+        .expect("upsert prod");
+
+    // 100-row preview cap on 150-row table.
+    let preview = engine
+        .execute(
+            "prod-sqlite",
+            "SELECT id, label FROM items ORDER BY id",
+            kova_tools::db::DEFAULT_PREVIEW_ROW_LIMIT,
+            None,
+            None,
+            &cancel,
+        )
+        .await
+        .expect("preview select");
+    assert_eq!(
+        preview.rows.len(),
+        kova_tools::db::DEFAULT_PREVIEW_ROW_LIMIT
+    );
+    assert!(
+        preview.truncated,
+        "150 rows capped at 100 must set truncated"
+    );
+
+    // EXPLAIN QUERY PLAN allowed on PROD.
+    let explain_sql = kova_tools::db::wrap_explain_sql(
+        "SELECT id, label FROM items WHERE id = 42",
+        DatabaseDialect::Sqlite,
+    );
+    assert!(kova_tools::db::is_explain_sql(&explain_sql));
+    let explain = engine
+        .execute(
+            "prod-sqlite",
+            &explain_sql,
+            kova_tools::db::DEFAULT_PREVIEW_ROW_LIMIT,
+            None,
+            None,
+            &cancel,
+        )
+        .await
+        .expect("explain query plan on prod");
+    assert!(
+        !explain.rows.is_empty(),
+        "EXPLAIN QUERY PLAN must return plan rows"
+    );
+
+    // Mutating SQL blocked on PROD by KOVA-107 read-only policy.
+    let err = engine
+        .execute(
+            "prod-sqlite",
+            "DELETE FROM items WHERE id = 1",
+            kova_tools::db::DEFAULT_PREVIEW_ROW_LIMIT,
+            None,
+            None,
+            &cancel,
+        )
+        .await
+        .expect_err("PROD delete must be rejected");
+    assert!(matches!(err, DbError::ReadOnlyViolation { .. }));
+}

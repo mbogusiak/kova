@@ -1996,6 +1996,7 @@ mod tests {
         db_results.apply_event(DatabaseEvent::QueryStarted {
             query_id: 7,
             console_id: None,
+            worktree_id: None,
             tab_title: "Query #7".to_owned(),
             source_id: crate::database::DataSourceId("pg".to_owned()),
             source_name: "pg".to_owned(),
@@ -2003,6 +2004,7 @@ mod tests {
             environment: crate::database::EnvironmentTag::Dev,
             sql: "SELECT 1".to_owned(),
             editable_target: None,
+            is_explain: false,
         });
         assert_eq!(db_results.tabs.len(), 1);
         db_results = DatabaseResultsModel::new();

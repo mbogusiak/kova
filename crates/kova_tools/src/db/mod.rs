@@ -28,11 +28,15 @@ pub use ddl::{generate_ddl, generate_ddl_from_catalog};
 pub use discovery::{
     DiscoveredProfile, discover_project_databases, discover_project_databases_for_project,
 };
+pub use driver::{ensure_read_only_sql, is_explain_sql, wrap_explain_sql};
 pub use error::DbError;
 pub use hibernation::{
     DbBackendFuture, DbConnectionStateSnapshot, DbHibernationBackend, DbSessionPhase, DbWakeResult,
     ProjectDbHibernationManager, SavedSqlTab, SupervisorDbHibernationBackend,
 };
+
+/// Default maximum number of rows returned for SQL console / grid preview (`KOVA-109`).
+pub const DEFAULT_PREVIEW_ROW_LIMIT: usize = 100;
 pub use kova_config::{
     ConnectionProfile, ConnectionScope, DatabaseDialect, DatabasesDocument, DbDriverIsolationMode,
     DbDriverLifecyclePolicy, EnvironmentTag, KovaPaths, PasswordStorage, PoolConfig, SshAuthMethod,

@@ -424,7 +424,12 @@ pub(crate) fn redact_secrets_in_text(text: &str, secrets: &ConnectionSecrets) ->
 ///
 /// Inspects every semicolon-delimited statement (ignoring comments and quoted literals)
 /// so compound batches like `SELECT 1; DROP TABLE users` are rejected cleanly.
-pub(crate) fn ensure_read_only_sql(read_only: bool, sql: &str) -> Result<(), DbError> {
+///
+/// # Errors
+///
+/// Returns [`DbError::ReadOnlyViolation`] if `read_only` is `true` and any statement
+/// performs a mutating or non-read-only operation.
+pub fn ensure_read_only_sql(read_only: bool, sql: &str) -> Result<(), DbError> {
     if !read_only {
         return Ok(());
     }
@@ -456,6 +461,38 @@ pub(crate) fn ensure_read_only_sql(read_only: bool, sql: &str) -> Result<(), DbE
     }
 
     Ok(())
+}
+
+/// Returns `true` when the first non-comment SQL statement starts with `EXPLAIN`.
+#[must_use]
+pub fn is_explain_sql(sql: &str) -> bool {
+    for stmt in split_sql_statements(sql) {
+        let trimmed = strip_leading_sql_comments(stmt).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        return first_sql_keyword(trimmed).eq_ignore_ascii_case("EXPLAIN");
+    }
+    false
+}
+
+/// Wraps `sql` in a dialect-appropriate `EXPLAIN` statement unless it already starts with `EXPLAIN`.
+///
+/// - `PostgreSQL`, `MySQL`, `MariaDB`: `EXPLAIN <sql>`
+/// - `SQLite`: `EXPLAIN QUERY PLAN <sql>`
+#[must_use]
+pub fn wrap_explain_sql(sql: &str, dialect: DatabaseDialect) -> String {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() || is_explain_sql(trimmed) {
+        return trimmed.to_owned();
+    }
+    match dialect {
+        DatabaseDialect::Sqlite => format!("EXPLAIN QUERY PLAN {trimmed}"),
+        DatabaseDialect::Postgres | DatabaseDialect::MySql | DatabaseDialect::MariaDb => {
+            format!("EXPLAIN {trimmed}")
+        }
+        DatabaseDialect::MongoDb | DatabaseDialect::Redis => trimmed.to_owned(),
+    }
 }
 
 /// Splits a SQL script into individual statements on top-level `;` delimiters,

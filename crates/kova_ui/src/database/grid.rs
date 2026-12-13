@@ -17,6 +17,7 @@ use gpui::{
     MouseButton, MouseDownEvent, ParentElement as _, Point, ScrollWheelEvent, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
+use kova_core::WorktreeId;
 use kova_theme::PluginVariant;
 
 use crate::controls::{Badge, Button, ControlPalette, TextInput, TextInputState};
@@ -2009,6 +2010,8 @@ pub struct ResultTabState {
     pub query_id: u64,
     /// Optional originating Query Console tab (`KOVA-068`).
     pub console_id: Option<QueryConsoleId>,
+    /// Owning worktree identifier for per-worktree isolation (`KOVA-109`).
+    pub worktree_id: Option<WorktreeId>,
     /// Tab title (e.g. `public.orders` or `Query #1`).
     pub title: String,
     /// Pinned tabs are never overwritten by subsequent queries.
@@ -2025,6 +2028,8 @@ pub struct ResultTabState {
     pub sql: String,
     /// Optional editable table metadata.
     pub editable_target: Option<EditableTableRef>,
+    /// `true` when this tab holds an `EXPLAIN` query plan (`KOVA-109`).
+    pub is_explain: bool,
     /// Current query outcome.
     pub outcome: QueryOutcome,
 }
@@ -2082,6 +2087,7 @@ impl DatabaseResultsModel {
         self.upsert_started_tab(ResultTabState {
             query_id,
             console_id: None,
+            worktree_id: None,
             title,
             pinned: false,
             source_id,
@@ -2090,11 +2096,18 @@ impl DatabaseResultsModel {
             environment: EnvironmentTag::None,
             sql: format!("SELECT * FROM {table}"),
             editable_target: None,
+            is_explain: false,
             outcome: QueryOutcome::Loading {
                 started_at_ms: 0,
                 cancellable: false,
             },
         });
+    }
+
+    /// Returns `true` when this results model already tracks `query_id`.
+    #[must_use]
+    pub fn has_tab(&self, query_id: u64) -> bool {
+        self.tabs.iter().any(|t| t.query_id == query_id)
     }
 
     /// Applies an asynchronous [`DatabaseEvent`] from the host.
@@ -2103,6 +2116,7 @@ impl DatabaseResultsModel {
             DatabaseEvent::QueryStarted {
                 query_id,
                 console_id,
+                worktree_id,
                 tab_title,
                 source_id,
                 source_name,
@@ -2110,10 +2124,13 @@ impl DatabaseResultsModel {
                 environment,
                 sql,
                 editable_target,
+                is_explain,
             } => {
+                let effective_explain = is_explain || kova_tools::db::is_explain_sql(&sql);
                 self.upsert_started_tab(ResultTabState {
                     query_id,
                     console_id,
+                    worktree_id,
                     title: tab_title,
                     pinned: false,
                     source_id,
@@ -2122,6 +2139,7 @@ impl DatabaseResultsModel {
                     environment,
                     sql,
                     editable_target,
+                    is_explain: effective_explain,
                     outcome: QueryOutcome::Loading {
                         started_at_ms: 0,
                         cancellable: true,
@@ -2199,9 +2217,11 @@ impl DatabaseResultsModel {
             tab.outcome = QueryOutcome::Error(SqlErrorState::new(error));
             self.active_tab_id = Some(query_id);
         } else {
+            let is_explain = kova_tools::db::is_explain_sql(&error.source_sql);
             self.upsert_started_tab(ResultTabState {
                 query_id,
                 console_id,
+                worktree_id: None,
                 title: format!("Query #{query_id}"),
                 pinned: false,
                 source_id: DataSourceId(String::new()),
@@ -2210,6 +2230,7 @@ impl DatabaseResultsModel {
                 environment: EnvironmentTag::None,
                 sql: error.source_sql.clone(),
                 editable_target: None,
+                is_explain,
                 outcome: QueryOutcome::Error(SqlErrorState::new(error)),
             });
         }
@@ -2837,6 +2858,8 @@ pub enum DataGridAction {
     CopySqlError,
     /// Dismiss the DML error banner while keeping pending changes.
     DismissDmlError,
+    /// Package the active DB Results or `EXPLAIN` output and send to the active worktree's agent (`KOVA-109`).
+    SendResultToAgent,
 }
 
 /// Shared callback invoked by GPUI elements inside `Database Results`.
@@ -2900,13 +2923,21 @@ pub fn render_database_results_panel(
             affected_rows,
             execution_ms,
             message,
-        } => render_statement_ok_view(*affected_rows, *execution_ms, message, theme, &palette),
+        } => render_statement_ok_view(
+            *affected_rows,
+            *execution_ms,
+            message,
+            theme,
+            &palette,
+            on_action,
+        ),
         QueryOutcome::Cancelled { execution_ms } => render_cancelled_view(*execution_ms, &palette),
         QueryOutcome::Error(err_state) => {
             render_sql_error_view(err_state, theme, &palette, on_action)
         }
         QueryOutcome::Rows(grid) => render_grid_workspace(
             active_tab.query_id,
+            active_tab.is_explain,
             grid,
             export_menu_open,
             theme,
@@ -2930,6 +2961,10 @@ pub fn render_database_results_panel(
         .into_any_element()
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "renders the result tab strip with EXPLAIN/environment badges and pin/close actions"
+)]
 fn render_result_tab_strip(
     model: &DatabaseResultsModel,
     theme: &KovaTheme,
@@ -3000,6 +3035,10 @@ fn render_result_tab_strip(
         el = el
             .child(div().size(px(6.0)).rounded(px(3.0)).bg(dot_color))
             .child(tab.title.clone());
+
+        if tab.is_explain {
+            el = el.child(Badge::new("EXPLAIN", PluginVariant::Accent).render(p));
+        }
 
         if let Some(env_label) = tab.environment.badge_label() {
             let variant = match tab.environment {
@@ -3085,8 +3124,10 @@ fn render_statement_ok_view(
     message: &str,
     theme: &KovaTheme,
     p: &ControlPalette,
+    on_action: &DataGridActionHandler,
 ) -> AnyElement {
     let ok_color = hsla_from_rgba(theme.gutter().run_icon);
+    let on_send_agent = Rc::clone(on_action);
     let summary = if message.is_empty() {
         format!(
             "✓ {} row(s) affected in {}",
@@ -3106,6 +3147,7 @@ fn render_statement_ok_view(
         .p(px(16.0))
         .flex()
         .items_start()
+        .gap(px(10.0))
         .child(
             div()
                 .px(px(12.0))
@@ -3120,6 +3162,13 @@ fn render_statement_ok_view(
                 .text_size(px(12.5))
                 .text_color(ok_color)
                 .child(summary),
+        )
+        .child(
+            Button::new("Send to Agent", PluginVariant::Accent)
+                .render("db-stmt-send-agent", p)
+                .on_click(move |_, window, cx| {
+                    on_send_agent(DataGridAction::SendResultToAgent, window, cx);
+                }),
         )
         .into_any_element()
 }
@@ -3224,7 +3273,15 @@ fn render_sql_error_view(
                         .on_click(move |_, window, cx| {
                             on_copy(DataGridAction::CopySqlError, window, cx);
                         }),
-                ),
+                )
+                .child({
+                    let on_send_agent = Rc::clone(on_action);
+                    Button::new("Send to Agent", PluginVariant::Accent)
+                        .render("db-error-send-agent", p)
+                        .on_click(move |_, window, cx| {
+                            on_send_agent(DataGridAction::SendResultToAgent, window, cx);
+                        })
+                }),
         );
 
     let mut banner = div()
@@ -3358,6 +3415,7 @@ fn render_sql_error_view(
 )]
 fn render_grid_workspace(
     query_id: u64,
+    is_explain: bool,
     grid: &DataGridState,
     export_menu_open: bool,
     theme: &KovaTheme,
@@ -3368,7 +3426,15 @@ fn render_grid_workspace(
     let surface_editor = hsla_from_rgba(theme.surfaces().editor);
     let border_subtle = hsla_from_rgba(theme.borders().subtle);
 
-    let toolbar = render_grid_toolbar(query_id, grid, export_menu_open, theme, p, on_action);
+    let toolbar = render_grid_toolbar(
+        query_id,
+        is_explain,
+        grid,
+        export_menu_open,
+        theme,
+        p,
+        on_action,
+    );
 
     let mut col_root = div()
         .flex_1()
@@ -3642,11 +3708,13 @@ fn render_preview_sql_bar(
 }
 
 #[allow(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "single horizontal toolbar combining metrics, pagination, filter, DML actions, and Export dropdown"
+    reason = "single horizontal toolbar combining metrics, pagination, filter, DML actions, Send to Agent, and Export dropdown"
 )]
 fn render_grid_toolbar(
     _query_id: u64,
+    is_explain: bool,
     grid: &DataGridState,
     export_menu_open: bool,
     theme: &KovaTheme,
@@ -3959,6 +4027,19 @@ fn render_grid_toolbar(
                             on_insp(DataGridAction::ToggleInspector, window, cx);
                         }),
                 )
+                .child({
+                    let on_send_agent = Rc::clone(on_action);
+                    let label = if is_explain {
+                        "Send EXPLAIN to Agent"
+                    } else {
+                        "Send to Agent"
+                    };
+                    Button::new(label, PluginVariant::Accent)
+                        .render("db-send-agent-btn", p)
+                        .on_click(move |_, window, cx| {
+                            on_send_agent(DataGridAction::SendResultToAgent, window, cx);
+                        })
+                })
                 .child(export_wrap),
         )
 }
@@ -5276,6 +5357,7 @@ mod tests {
         model.apply_event(DatabaseEvent::QueryStarted {
             query_id: 1,
             console_id: None,
+            worktree_id: None,
             tab_title: "orders".to_owned(),
             source_id: DataSourceId("prod".to_owned()),
             source_name: "prod-pg".to_owned(),
@@ -5283,6 +5365,7 @@ mod tests {
             environment: EnvironmentTag::Prod,
             sql: "SELECT * FROM orders".to_owned(),
             editable_target: None,
+            is_explain: false,
         });
         model.apply_event(DatabaseEvent::QuerySucceeded {
             query_id: 1,
@@ -5302,6 +5385,7 @@ mod tests {
         model.apply_event(DatabaseEvent::QueryStarted {
             query_id: 2,
             console_id: None,
+            worktree_id: None,
             tab_title: "users".to_owned(),
             source_id: DataSourceId("prod".to_owned()),
             source_name: "prod-pg".to_owned(),
@@ -5309,6 +5393,7 @@ mod tests {
             environment: EnvironmentTag::Prod,
             sql: "SELECT * FROM users".to_owned(),
             editable_target: None,
+            is_explain: false,
         });
         assert_eq!(model.tabs.len(), 2);
         assert_eq!(model.active_tab_id, Some(2));
