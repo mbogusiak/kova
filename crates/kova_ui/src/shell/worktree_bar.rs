@@ -1344,7 +1344,7 @@ impl WorkspaceShell {
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(hsla_from_rgba(status.ready_running_connected_add))
-                    .child("+ Task"),
+                    .child("+ Worktree"),
             )
             .child(
                 div()
@@ -1812,7 +1812,7 @@ impl WorkspaceShell {
                     .text_size(px(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_primary)
-                    .child("New Task Worktree"),
+                    .child("New Worktree"),
             )
             .child(render_new_task_field(
                 NewTaskField::Branch,

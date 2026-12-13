@@ -105,7 +105,7 @@ pub fn app_menus(recent: &[RecentProject]) -> Vec<Menu> {
                 MenuItem::action("Save", Save),
                 MenuItem::action("Close Tab", CloseTab),
                 MenuItem::separator(),
-                MenuItem::action("New Task Worktree…", NewTaskWorktree),
+                MenuItem::action("New Worktree…", NewTaskWorktree),
             ],
         },
         Menu {
@@ -355,7 +355,7 @@ mod tests {
                 "Save",
                 "Close Tab",
                 "-",
-                "New Task Worktree…"
+                "New Worktree…"
             ]
         );
         assert_eq!(

@@ -777,9 +777,9 @@ impl WorkspaceShell {
             .unwrap_or("main");
         let empty_msg = format!("No local changes on {branch}");
         let new_task_shortcut = if cfg!(target_os = "macos") {
-            "+ New Task (⌘N)"
+            "+ New Worktree (⌘N)"
         } else {
-            "+ New Task (Ctrl+N)"
+            "+ New Worktree (Ctrl+N)"
         };
         div()
             .w_full()
