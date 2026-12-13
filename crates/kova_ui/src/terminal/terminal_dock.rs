@@ -2,12 +2,14 @@
 //! rename (double-click a tab).
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
+use kova_config::KovaSettings;
 
 use super::terminal_view::{TerminalLaunch, TerminalView, TerminalViewEvent};
 use crate::theme::{KovaTheme, hsla_from_rgba};
@@ -126,6 +128,90 @@ pub enum TerminalDockEvent {
     AllClosed,
 }
 
+/// Headless per-worktree terminal session store keyed by physical worktree root (`KOVA-120`).
+///
+/// Mirrors `WorkspaceShell`'s `worktree_terminals` isolation contract without spawning child PTY
+/// processes: each worktree root owns an independent [`TerminalLaunch`] (`cwd = Some(root)`) and
+/// [`TerminalTabs`] list, preserved across worktree and project switches until removed or all tabs
+/// are closed.
+#[derive(Debug, Default)]
+pub struct WorktreeTerminalSessions {
+    entries: HashMap<PathBuf, (TerminalLaunch, TerminalTabs)>,
+}
+
+impl WorktreeTerminalSessions {
+    /// Returns the terminal launch configuration and tab list for `worktree_root`, creating a new
+    /// single-tab entry with `cwd = Some(worktree_root)` on first access.
+    pub fn ensure(
+        &mut self,
+        worktree_root: &Path,
+        settings: &KovaSettings,
+    ) -> (&TerminalLaunch, &mut TerminalTabs) {
+        let entry = self
+            .entries
+            .entry(worktree_root.to_path_buf())
+            .or_insert_with(|| {
+                let launch =
+                    TerminalLaunch::from_settings(Some(worktree_root.to_path_buf()), settings);
+                let mut tabs = TerminalTabs::default();
+                tabs.add();
+                (launch, tabs)
+            });
+        (&entry.0, &mut entry.1)
+    }
+
+    /// Returns the existing launch configuration and tab list for `worktree_root`, if any.
+    #[must_use]
+    pub fn get(&self, worktree_root: &Path) -> Option<(&TerminalLaunch, &TerminalTabs)> {
+        self.entries
+            .get(worktree_root)
+            .map(|(launch, tabs)| (launch, tabs))
+    }
+
+    /// Closes tab `id` in `worktree_root`. If it was the last tab, removes the worktree's entry
+    /// (mirroring [`TerminalDockEvent::AllClosed`]) and returns `true`.
+    pub fn close_tab(&mut self, worktree_root: &Path, id: TerminalTabId) -> bool {
+        let all_closed = self
+            .entries
+            .get_mut(worktree_root)
+            .is_some_and(|(_, tabs)| tabs.close(id) && tabs.is_empty());
+        if all_closed {
+            self.entries.remove(worktree_root);
+        }
+        all_closed
+    }
+
+    /// Removes the terminal entry for a closed/deleted worktree without affecting other worktrees.
+    pub fn remove(&mut self, worktree_root: &Path) -> bool {
+        self.entries.remove(worktree_root).is_some()
+    }
+
+    /// Updates launch settings for every tracked worktree while preserving each worktree's `cwd`.
+    pub fn update_settings(&mut self, settings: &KovaSettings) {
+        for (root, (launch, _)) in &mut self.entries {
+            *launch = TerminalLaunch::from_settings(Some(root.clone()), settings);
+        }
+    }
+
+    /// Number of tracked worktree terminal docks.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no worktree terminal docks are open.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Whether a terminal dock exists for `worktree_root`.
+    #[must_use]
+    pub fn contains(&self, worktree_root: &Path) -> bool {
+        self.entries.contains_key(worktree_root)
+    }
+}
+
 /// Multi-tab terminal container shown in the bottom panel.
 pub struct TerminalDock {
     tabs: TerminalTabs,
@@ -175,6 +261,12 @@ impl TerminalDock {
     #[must_use]
     pub const fn tabs(&self) -> &TerminalTabs {
         &self.tabs
+    }
+
+    /// Launch options currently used for new tabs in this dock.
+    #[must_use]
+    pub const fn launch(&self) -> &TerminalLaunch {
+        &self.launch
     }
 
     /// View of the active tab.
@@ -322,6 +414,69 @@ impl TerminalDock {
         cx.stop_propagation();
         cx.notify();
     }
+    fn render_tab(
+        &self,
+        id: TerminalTabId,
+        active: Option<TerminalTabId>,
+        cx: &Context<'_, Self>,
+    ) -> impl IntoElement {
+        let theme = cx.global::<KovaTheme>();
+        let text_primary = hsla_from_rgba(theme.text().primary);
+        let text_muted = hsla_from_rgba(theme.text().muted);
+        let hover = hsla_from_rgba(theme.surfaces().hover);
+        let indicator = hsla_from_rgba(theme.borders().tab_indicator);
+        let input_bg = hsla_from_rgba(theme.surfaces().input);
+        let is_active = Some(id) == active;
+        let label = match &self.renaming {
+            Some((rid, buffer)) if *rid == id => format!("{buffer}▏"),
+            _ => self.tabs.title(id).unwrap_or_default(),
+        };
+        let renaming = self.renaming.as_ref().is_some_and(|(rid, _)| *rid == id);
+        let mut tab = div()
+            .id(SharedString::from(format!("terminal-tab-{}", id.0)))
+            .h_full()
+            .flex_none()
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .text_size(px(12.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(hover))
+            .on_click(cx.listener(move |dock, event: &ClickEvent, window, cx| {
+                if event.click_count() >= 2 {
+                    dock.start_rename(id, window, cx);
+                } else {
+                    dock.select_tab(id, window, cx);
+                }
+            }));
+        tab = if is_active {
+            tab.text_color(text_primary)
+                .font_weight(FontWeight::SEMIBOLD)
+                .border_b_2()
+                .border_color(indicator)
+        } else {
+            tab.text_color(text_muted)
+        };
+        if renaming {
+            tab = tab.bg(input_bg);
+        }
+        tab.child(label).child(
+            div()
+                .id(SharedString::from(format!("terminal-tab-close-{}", id.0)))
+                .px(px(3.0))
+                .rounded(px(3.0))
+                .text_color(text_muted)
+                .cursor_pointer()
+                .hover(|s| s.text_color(text_primary).bg(hover))
+                .on_click(cx.listener(move |dock, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    dock.close_tab(id, cx);
+                    dock.focus_active(window, cx);
+                }))
+                .child("×"),
+        )
+    }
 }
 
 impl Render for TerminalDock {
@@ -331,79 +486,39 @@ impl Render for TerminalDock {
         let text_muted = hsla_from_rgba(theme.text().muted);
         let hover = hsla_from_rgba(theme.surfaces().hover);
         let border = hsla_from_rgba(theme.borders().subtle);
-        let indicator = hsla_from_rgba(theme.borders().tab_indicator);
         let input_bg = hsla_from_rgba(theme.surfaces().input);
+        let island_bg = hsla_from_rgba(theme.surfaces().island);
         let active = self.tabs.active();
 
         let tabs: Vec<_> = self
             .tabs
             .ids()
-            .map(|id| {
-                let is_active = Some(id) == active;
-                let label = match &self.renaming {
-                    Some((rid, buffer)) if *rid == id => format!("{buffer}▏"),
-                    _ => self.tabs.title(id).unwrap_or_default(),
-                };
-                let renaming = self.renaming.as_ref().is_some_and(|(rid, _)| *rid == id);
-                let mut tab = div()
-                    .id(SharedString::from(format!("terminal-tab-{}", id.0)))
-                    .h_full()
-                    .px(px(8.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_size(px(12.0))
-                    .hover(|s| s.bg(hover))
-                    .on_click(cx.listener(move |dock, event: &ClickEvent, window, cx| {
-                        if event.click_count() >= 2 {
-                            dock.start_rename(id, window, cx);
-                        } else {
-                            dock.select_tab(id, window, cx);
-                        }
-                    }));
-                tab = if is_active {
-                    tab.text_color(text_primary)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .border_b_2()
-                        .border_color(indicator)
-                } else {
-                    tab.text_color(text_muted)
-                };
-                if renaming {
-                    tab = tab.bg(input_bg);
-                }
-                tab.child(label).child(
-                    div()
-                        .id(SharedString::from(format!("terminal-tab-close-{}", id.0)))
-                        .px(px(3.0))
-                        .rounded(px(3.0))
-                        .text_color(text_muted)
-                        .hover(|s| s.text_color(text_primary).bg(hover))
-                        .on_click(cx.listener(move |dock, _: &ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            dock.close_tab(id, cx);
-                            dock.focus_active(window, cx);
-                        }))
-                        .child("×"),
-                )
-            })
+            .map(|id| self.render_tab(id, active, cx))
             .collect();
 
         let new_tab = div()
             .id("terminal-new-tab")
+            .flex_none()
             .px(px(8.0))
             .h_full()
             .flex()
             .items_center()
             .text_size(px(14.0))
             .text_color(text_muted)
+            .cursor_pointer()
             .hover(|s| s.text_color(text_primary).bg(hover))
             .on_click(cx.listener(|dock, _: &ClickEvent, window, cx| dock.new_tab(window, cx)))
             .child("+");
 
-        let body = self
-            .active_view()
-            .map(|view| div().flex_1().min_h(px(0.0)).child(view.clone()));
+        let body = self.active_view().map(|view| {
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .bg(input_bg)
+                .child(view.clone())
+        });
 
         div()
             .id("terminal-dock")
@@ -412,6 +527,9 @@ impl Render for TerminalDock {
             .on_key_down(cx.listener(Self::handle_rename_key))
             .size_full()
             .min_h(px(0.0))
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .bg(input_bg)
             .flex()
             .flex_col()
             .child(
@@ -420,6 +538,8 @@ impl Render for TerminalDock {
                     .flex_none()
                     .flex()
                     .items_center()
+                    .overflow_hidden()
+                    .bg(island_bg)
                     .border_b_1()
                     .border_color(border)
                     .children(tabs)
@@ -477,5 +597,86 @@ mod tests {
         tabs.close(c);
         let d = tabs.add();
         assert_eq!(tabs.title(d).as_deref(), Some("Local"));
+    }
+
+    #[test]
+    fn worktree_sessions_isolate_cwd_and_tabs_across_worktree_switches() {
+        let settings = KovaSettings::default();
+        let wt_a = PathBuf::from("/workspace/repo");
+        let wt_b = PathBuf::from("/workspace/repo/.worktrees/feat-auth");
+        let mut sessions = WorktreeTerminalSessions::default();
+
+        // First access to worktree A creates one tab with cwd = wt_a.
+        let (launch_a, tabs_a) = sessions.ensure(&wt_a, &settings);
+        assert_eq!(launch_a.cwd.as_deref(), Some(wt_a.as_path()));
+        let tab_a1 = tabs_a.active().unwrap_or(TerminalTabId(0));
+        let tab_a2 = tabs_a.add();
+        tabs_a.rename(tab_a2, "cargo-watch");
+        assert_eq!(tabs_a.len(), 2);
+
+        // Switching to worktree B creates an isolated dock with cwd = wt_b and its own single tab.
+        let (launch_b, tabs_b) = sessions.ensure(&wt_b, &settings);
+        assert_eq!(launch_b.cwd.as_deref(), Some(wt_b.as_path()));
+        assert_eq!(tabs_b.len(), 1);
+        assert_eq!(
+            tabs_b.active().and_then(|id| tabs_b.title(id)).as_deref(),
+            Some("Local")
+        );
+
+        // Switching back to worktree A preserves A's 2 tabs, custom title, and active selection.
+        let (launch_a_again, tabs_a_again) = sessions.ensure(&wt_a, &settings);
+        assert_eq!(launch_a_again.cwd.as_deref(), Some(wt_a.as_path()));
+        assert_eq!(tabs_a_again.len(), 2);
+        assert_eq!(tabs_a_again.active(), Some(tab_a2));
+        assert_eq!(tabs_a_again.title(tab_a1).as_deref(), Some("Local"));
+        assert_eq!(tabs_a_again.title(tab_a2).as_deref(), Some("cargo-watch"));
+        assert_eq!(sessions.len(), 2);
+    }
+
+    #[test]
+    fn worktree_sessions_isolate_projects_and_cleanup_without_leaks() {
+        let mut settings = KovaSettings::default();
+        let proj1_main = PathBuf::from("/projects/alpha");
+        let proj2_main = PathBuf::from("/projects/beta");
+        let mut sessions = WorktreeTerminalSessions::default();
+
+        let (l1, t1) = sessions.ensure(&proj1_main, &settings);
+        assert_eq!(l1.cwd.as_deref(), Some(proj1_main.as_path()));
+        let p1_tab = t1.active().unwrap_or(TerminalTabId(0));
+
+        let (l2, t2) = sessions.ensure(&proj2_main, &settings);
+        assert_eq!(l2.cwd.as_deref(), Some(proj2_main.as_path()));
+        let p2_tab = t2.active().unwrap_or(TerminalTabId(0));
+        t2.add();
+        assert_eq!(sessions.len(), 2);
+
+        // Updating settings preserves each worktree's own cwd while updating font size.
+        settings.terminal.font_size = 14.0;
+        sessions.update_settings(&settings);
+        let Some((l1_updated, _)) = sessions.get(&proj1_main) else {
+            panic!("project 1 terminal should remain tracked");
+        };
+        let Some((l2_updated, _)) = sessions.get(&proj2_main) else {
+            panic!("project 2 terminal should remain tracked");
+        };
+        assert_eq!(l1_updated.cwd.as_deref(), Some(proj1_main.as_path()));
+        assert_eq!(l2_updated.cwd.as_deref(), Some(proj2_main.as_path()));
+        assert!((l1_updated.font_size - 14.0).abs() < f32::EPSILON);
+        assert!((l2_updated.font_size - 14.0).abs() < f32::EPSILON);
+
+        // Closing the last tab in project 1 removes its entry without touching project 2.
+        assert!(sessions.close_tab(&proj1_main, p1_tab));
+        assert!(!sessions.contains(&proj1_main));
+        assert!(sessions.contains(&proj2_main));
+        assert_eq!(sessions.len(), 1);
+
+        // Closing one of two tabs in project 2 keeps project 2 alive.
+        assert!(!sessions.close_tab(&proj2_main, p2_tab));
+        assert!(sessions.contains(&proj2_main));
+
+        // Explicit removal cleans up project 2 completely.
+        assert!(sessions.remove(&proj2_main));
+        assert!(sessions.is_empty());
+        assert!(!sessions.remove(&proj2_main));
     }
 }
