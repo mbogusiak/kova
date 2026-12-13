@@ -605,6 +605,31 @@ fn append_editor_run_debug_items(
                 });
                 items.push(ContextMenuItem::Separator);
             }
+            EntryPointKind::JsTestCase => {
+                let name = method.method_name.as_deref().unwrap_or(&method.label);
+                let name = truncate_menu_label(name, CONTEXT_MENU_MAX_NAME_CHARS);
+                items.push(ContextMenuItem::Action {
+                    id: "run-js-test",
+                    icon: ContextMenuIcon::Run,
+                    label: format!("Run '{name}'"),
+                    shortcut: None,
+                    enabled: true,
+                    action: ContextMenuAction::RunEntryPoint(method.clone()),
+                });
+                if let Some(suite) = class {
+                    let suite_raw = suite.class_name.as_deref().unwrap_or(&suite.label);
+                    let suite_name = truncate_menu_label(suite_raw, CONTEXT_MENU_MAX_NAME_CHARS);
+                    items.push(ContextMenuItem::Action {
+                        id: "run-js-suite",
+                        icon: ContextMenuIcon::Run,
+                        label: format!("Run '{suite_name}'"),
+                        shortcut: None,
+                        enabled: true,
+                        action: ContextMenuAction::RunEntryPoint(suite.clone()),
+                    });
+                }
+                items.push(ContextMenuItem::Separator);
+            }
             EntryPointKind::JavaMain | EntryPointKind::KotlinMain => {
                 let main_name = match method.class_name.as_deref().filter(|s| !s.is_empty()) {
                     Some(cls) => format!("{cls}.main()"),
@@ -657,7 +682,7 @@ fn append_editor_run_debug_items(
                 });
                 items.push(ContextMenuItem::Separator);
             }
-            EntryPointKind::JvmTestClass => {}
+            EntryPointKind::JvmTestClass | EntryPointKind::JsTestSuite => {}
         },
         (None, Some(cls)) => {
             let cls_raw = cls.class_name.as_deref().unwrap_or(&cls.label);
@@ -670,14 +695,16 @@ fn append_editor_run_debug_items(
                 enabled: true,
                 action: ContextMenuAction::RunEntryPoint(cls.clone()),
             });
-            items.push(ContextMenuItem::Action {
-                id: "debug-class",
-                icon: ContextMenuIcon::Debug,
-                label: format!("Debug '{cls_name}'"),
-                shortcut: None,
-                enabled: true,
-                action: ContextMenuAction::DebugEntryPoint(cls.clone()),
-            });
+            if cls.kind != EntryPointKind::JsTestSuite {
+                items.push(ContextMenuItem::Action {
+                    id: "debug-class",
+                    icon: ContextMenuIcon::Debug,
+                    label: format!("Debug '{cls_name}'"),
+                    shortcut: None,
+                    enabled: true,
+                    action: ContextMenuAction::DebugEntryPoint(cls.clone()),
+                });
+            }
             items.push(ContextMenuItem::Separator);
         }
         (None, None) => {}

@@ -36,21 +36,27 @@ impl StackFrame {
         simple.split('$').next().unwrap_or(simple)
     }
 
-    /// Whether the frame points at a `.java` / `.kt` / `.groovy` / `.scala` source with a line.
+    /// Whether the frame points at a navigable JVM or JS/TS source file with a line number.
     #[must_use]
     pub fn is_navigable(&self) -> bool {
         self.line.is_some()
             && self.file.as_deref().is_some_and(|file| {
-                [".java", ".kt", ".kts", ".groovy", ".scala"]
-                    .iter()
-                    .any(|ext| file.ends_with(ext))
+                [
+                    ".java", ".kt", ".kts", ".groovy", ".scala", ".ts", ".tsx", ".js", ".jsx",
+                    ".mjs", ".cjs",
+                ]
+                .iter()
+                .any(|ext| file.ends_with(ext))
             })
     }
 
-    /// Expected source path relative to a source root, e.g. `com/acme/Foo.java`.
+    /// Expected source path relative to a source root, e.g. `com/acme/Foo.java` or `src/App.test.tsx`.
     #[must_use]
     pub fn source_path_suffix(&self) -> Option<PathBuf> {
         let file = self.file.as_deref()?;
+        if file.contains('/') || file.contains('\\') {
+            return Some(PathBuf::from(file));
+        }
         let mut path = PathBuf::new();
         if let Some(pkg) = self.package() {
             for segment in pkg.split('.') {
@@ -64,9 +70,9 @@ impl StackFrame {
     /// Picks the project file this frame points to among `candidates` (project-relative or
     /// absolute paths).
     ///
-    /// A path ending with the package-qualified suffix (`com/acme/Foo.java`) wins; otherwise a
-    /// unique file with the same name is accepted (Kotlin files do not have to follow the
-    /// package layout). Returns `None` for JDK / library frames.
+    /// A path ending with the package-qualified suffix (`com/acme/Foo.java` or `src/App.test.tsx`)
+    /// wins; otherwise a unique file with the same name is accepted (Kotlin files do not have to
+    /// follow the package layout). Returns `None` for JDK / library frames.
     pub fn resolve_in<'a, I>(&self, candidates: I) -> Option<&'a Path>
     where
         I: IntoIterator<Item = &'a Path>,
@@ -76,13 +82,21 @@ impl StackFrame {
         }
         let suffix = self.source_path_suffix()?;
         let file = self.file.as_deref()?;
+        let file_path = Path::new(file);
+        let file_name = file_path.file_name();
         let mut by_name = None;
         let mut by_name_count = 0_usize;
         for candidate in candidates {
             if candidate.ends_with(&suffix) {
                 return Some(candidate);
             }
-            if candidate.file_name().and_then(|n| n.to_str()) == Some(file) {
+            if file_path.is_absolute()
+                && !candidate.as_os_str().is_empty()
+                && file_path.ends_with(candidate)
+            {
+                return Some(candidate);
+            }
+            if file_name.is_some() && candidate.file_name() == file_name {
                 by_name = Some(candidate);
                 by_name_count += 1;
             }
@@ -104,25 +118,38 @@ pub enum TraceLine {
     Text(String),
 }
 
-/// Parses one stack frame line such as `\tat com.acme.Foo.bar(Foo.java:42)`.
+/// Parses one stack frame line such as `\tat com.acme.Foo.bar(Foo.java:42)`,
+/// `at Object.<anonymous> (src/App.test.tsx:23:50)`, `at src/App.test.tsx:23:50`, or
+/// Vitest's `❯ src/App.test.tsx:24:20`.
 ///
-/// Accepts module prefixes (`java.base/java.lang.Thread.run(Thread.java:1583)`), class-loader
+/// Accepts JVM module prefixes (`java.base/java.lang.Thread.run(Thread.java:1583)`), class-loader
 /// prefixes (`app//com.acme.Foo.bar(Foo.java:3)`), `Native Method` and `Unknown Source`.
 #[must_use]
 pub fn parse_stack_frame(line: &str) -> Option<StackFrame> {
     let raw = line.trim();
+    if let Some(frame) = parse_jvm_stack_frame(raw) {
+        return Some(frame);
+    }
+    parse_js_stack_frame(raw)
+}
+
+fn parse_jvm_stack_frame(raw: &str) -> Option<StackFrame> {
     let body = raw.strip_prefix("at ")?.trim_start();
     let open = body.find('(')?;
     let close = body.rfind(')')?;
     if close < open {
         return None;
     }
-    let qualified = &body[..open];
+    let qualified = body[..open].trim();
     let location = &body[open + 1..close];
     // `app//com.acme.Foo.bar` or `java.base@21/java.lang.Thread.run`.
     let qualified = qualified.rsplit('/').next().unwrap_or(qualified);
     let (class_name, method) = qualified.rsplit_once('.')?;
     if class_name.is_empty() || method.is_empty() || class_name.contains(char::is_whitespace) {
+        return None;
+    }
+    // If location looks like a JS/TS `path:line:col`, delegate to JS parser.
+    if parse_js_location(location).is_some() {
         return None;
     }
     let (file, line_no) = match location.rsplit_once(':') {
@@ -142,6 +169,77 @@ pub fn parse_stack_frame(line: &str) -> Option<StackFrame> {
         line: line_no.filter(|n| *n > 0),
         raw: raw.to_owned(),
     })
+}
+
+fn parse_js_stack_frame(raw: &str) -> Option<StackFrame> {
+    if let Some(rest) = raw.strip_prefix('❯').or_else(|| raw.strip_prefix('>')) {
+        let loc = rest.trim();
+        let (file, line_no) = parse_js_location(loc)?;
+        return Some(StackFrame {
+            class_name: String::new(),
+            method: String::new(),
+            file: Some(file),
+            line: Some(line_no),
+            raw: raw.to_owned(),
+        });
+    }
+
+    let body = raw.strip_prefix("at ")?.trim_start();
+    if let Some(open) = body.rfind('(')
+        && let Some(close) = body.rfind(')')
+        && close > open
+    {
+        let fn_name = body[..open].trim();
+        let loc = body[open + 1..close].trim();
+        let (file, line_no) = parse_js_location(loc)?;
+        return Some(StackFrame {
+            class_name: String::new(),
+            method: fn_name.to_owned(),
+            file: Some(file),
+            line: Some(line_no),
+            raw: raw.to_owned(),
+        });
+    }
+
+    let (file, line_no) = parse_js_location(body)?;
+    Some(StackFrame {
+        class_name: String::new(),
+        method: String::new(),
+        file: Some(file),
+        line: Some(line_no),
+        raw: raw.to_owned(),
+    })
+}
+
+fn parse_js_location(location: &str) -> Option<(String, u32)> {
+    let loc = location
+        .trim()
+        .strip_prefix("file://")
+        .unwrap_or_else(|| location.trim());
+    let (prefix, last) = loc.rsplit_once(':')?;
+    let last_num = last.trim().parse::<u32>().ok()?;
+    if last_num == 0 {
+        return None;
+    }
+    // Check `path:line:col` first, then `path:line`.
+    if let Some((path_part, line_part)) = prefix.rsplit_once(':')
+        && let Ok(line_num) = line_part.trim().parse::<u32>()
+        && line_num > 0
+        && is_js_source_path(path_part.trim())
+    {
+        return Some((path_part.trim().to_owned(), line_num));
+    }
+    if is_js_source_path(prefix.trim()) {
+        return Some((prefix.trim().to_owned(), last_num));
+    }
+    None
+}
+
+fn is_js_source_path(path: &str) -> bool {
+    !path.is_empty()
+        && [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]
+            .iter()
+            .any(|ext| path.ends_with(ext))
 }
 
 /// Classifies every line of `text` (a stack trace, test failure output or console log).
@@ -271,5 +369,30 @@ Caused by: java.lang.IllegalStateException: boom
         let files = [PathBuf::from("a/Util.java"), PathBuf::from("b/Util.java")];
         let frame = parse_stack_frame("at x.y.Util.run(Util.java:3)").unwrap();
         assert_eq!(frame.resolve_in(files.iter().map(PathBuf::as_path)), None);
+    }
+
+    #[test]
+    fn parses_and_resolves_js_ts_vitest_jest_and_playwright_frames() {
+        let files = [
+            PathBuf::from("src/Button.test.tsx"),
+            PathBuf::from("e2e/login.spec.ts"),
+        ];
+        let paths: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+
+        let vitest = parse_stack_frame(" ❯ src/Button.test.tsx:24:20").unwrap();
+        assert!(vitest.is_navigable());
+        assert_eq!(vitest.line, Some(24));
+        assert_eq!(vitest.resolve_in(paths.iter().copied()), Some(paths[0]));
+
+        let jest = parse_stack_frame("    at Object.<anonymous> (/repo/src/Button.test.tsx:23:50)")
+            .unwrap();
+        assert!(jest.is_navigable());
+        assert_eq!(jest.line, Some(23));
+        assert_eq!(jest.resolve_in(paths.iter().copied()), Some(paths[0]));
+
+        let pw = parse_stack_frame("    at e2e/login.spec.ts:15:30").unwrap();
+        assert!(pw.is_navigable());
+        assert_eq!(pw.line, Some(15));
+        assert_eq!(pw.resolve_in(paths.iter().copied()), Some(paths[1]));
     }
 }

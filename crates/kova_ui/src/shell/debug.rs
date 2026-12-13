@@ -295,6 +295,14 @@ impl WorkspaceShell {
                 );
                 return;
             }
+            EntryPointKind::JsTestSuite | EntryPointKind::JsTestCase => {
+                self.set_notice(
+                    StatusKind::Info,
+                    "JS/TS test debugging is not yet available; use Run".to_owned(),
+                    cx,
+                );
+                return;
+            }
         };
         self.dock_layout.bottom_open = Some(DockToolId::Debug);
         self.send_debug([command]);

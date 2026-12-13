@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::Path;
 
 use kova_buffer::BufferSnapshot;
 use kova_theme::SyntaxLanguage;
@@ -27,6 +28,10 @@ pub enum EntryPointKind {
     JvmTestMethod,
     /// Dart `test()` or Flutter `testWidgets()` callback.
     DartTest,
+    /// JS/TS test suite (`describe()`, `describe.only()`, `describe.each()`, `test.describe()`).
+    JsTestSuite,
+    /// Single JS/TS test case (`it()`, `test()`, `it.only()`, `test.only()`, `it.each()`, `test.each()`).
+    JsTestCase,
     /// REST request in an `.http` file.
     HttpRequest,
     /// Executable SQL statement in a Query Console or `.sql` file (`KOVA-068`).
@@ -104,6 +109,18 @@ impl EntryPoint {
                 }
             }
             EntryPointKind::DartTest => self.method_name.clone().unwrap_or_else(|| self.id.clone()),
+            EntryPointKind::JsTestSuite => {
+                self.class_name.clone().unwrap_or_else(|| self.id.clone())
+            }
+            EntryPointKind::JsTestCase => {
+                match (self.class_name.as_deref(), self.method_name.as_deref()) {
+                    (Some(suite), Some(case)) if !suite.is_empty() && !case.is_empty() => {
+                        format!("{suite} {case}")
+                    }
+                    (_, Some(case)) if !case.is_empty() => case.to_owned(),
+                    _ => self.id.clone(),
+                }
+            }
             EntryPointKind::HttpRequest | EntryPointKind::SqlStatement => self.id.clone(),
         }
     }
@@ -123,12 +140,13 @@ pub fn detect_entry_points(tree: &SyntaxTree, snapshot: &BufferSnapshot) -> Vec<
         SyntaxLanguage::Kotlin => detect_kotlin_entry_points(tree, snapshot),
         SyntaxLanguage::Groovy => detect_groovy_entry_points(snapshot),
         SyntaxLanguage::Http => detect_http_entry_points(tree, snapshot),
+        SyntaxLanguage::JavaScript | SyntaxLanguage::TypeScript => {
+            detect_js_entry_points(tree, snapshot)
+        }
         SyntaxLanguage::Toml
         | SyntaxLanguage::Json
         | SyntaxLanguage::Yaml
         | SyntaxLanguage::Xml
-        | SyntaxLanguage::JavaScript
-        | SyntaxLanguage::TypeScript
         | SyntaxLanguage::Css
         | SyntaxLanguage::Html
         | SyntaxLanguage::Sql => return Vec::new(),
@@ -2377,4 +2395,339 @@ fn tokenize_groovy(source: &str) -> Vec<GroovyTok> {
     }
 
     tokens
+}
+
+// ---------------------------------------------------------------------------
+// JavaScript / TypeScript / TSX test detection (Vitest / Jest / Playwright)
+// ---------------------------------------------------------------------------
+
+const JS_TEST_EXTENSIONS: [&str; 6] = ["ts", "tsx", "js", "jsx", "mjs", "cjs"];
+
+/// Returns `true` when `path` follows standard JS/TS test file conventions:
+/// `*.test.{ts,tsx,js,jsx,mjs,cjs}`, `*.spec.{ts,tsx,js,jsx,mjs,cjs}`, or any JS/TS file
+/// located inside a `__tests__` directory.
+#[must_use]
+pub fn is_js_test_file_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    if !JS_TEST_EXTENSIONS
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+    {
+        return false;
+    }
+
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::Normal(name) if name == "__tests__"
+        )
+    }) {
+        return true;
+    }
+
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    Path::new(stem).extension().is_some_and(|marker| {
+        marker.eq_ignore_ascii_case("test") || marker.eq_ignore_ascii_case("spec")
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsTestCallKind {
+    Suite,
+    Case,
+}
+
+fn detect_js_entry_points(tree: &SyntaxTree, snapshot: &BufferSnapshot) -> Vec<EntryPoint> {
+    let Some(root) = tree.root_node() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut suite_stack = Vec::new();
+    walk_js_test_nodes(root, snapshot, &mut suite_stack, &mut out);
+    out
+}
+
+fn walk_js_test_nodes(
+    node: Node<'_>,
+    snapshot: &BufferSnapshot,
+    suite_stack: &mut Vec<String>,
+    out: &mut Vec<EntryPoint>,
+) {
+    if node.kind() == "call_expression"
+        && is_statement_level_call(node)
+        && let Some((kind, name)) = classify_js_test_call(node, snapshot)
+    {
+        let line = node.start_position().row;
+        let start_line = line;
+        let end_line = effective_end_line(node, line);
+        let byte_range = clamp_byte_range(node.byte_range(), snapshot.len_bytes());
+
+        match kind {
+            JsTestCallKind::Suite => {
+                let full_suite = if suite_stack.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{} {name}", suite_stack.join(" "))
+                };
+                out.push(EntryPoint {
+                    id: format!("js_suite#{full_suite}"),
+                    kind: EntryPointKind::JsTestSuite,
+                    icon_role: GutterIconRole::RunAll,
+                    label: format!("Run '{name}'"),
+                    line,
+                    start_line,
+                    end_line,
+                    byte_range,
+                    package_name: None,
+                    class_name: Some(full_suite),
+                    method_name: None,
+                    request_index: None,
+                    http_method: None,
+                    http_url: None,
+                });
+
+                suite_stack.push(name);
+                if let Some(args) = node.child_by_field_name("arguments") {
+                    walk_js_children(args, snapshot, suite_stack, out);
+                }
+                suite_stack.pop();
+                return;
+            }
+            JsTestCallKind::Case => {
+                let enclosing_suite = if suite_stack.is_empty() {
+                    None
+                } else {
+                    Some(suite_stack.join(" "))
+                };
+                let full_name = match &enclosing_suite {
+                    Some(suite) => format!("{suite} {name}"),
+                    None => name.clone(),
+                };
+                out.push(EntryPoint {
+                    id: format!("js_test#{full_name}"),
+                    kind: EntryPointKind::JsTestCase,
+                    icon_role: GutterIconRole::Run,
+                    label: format!("Run '{name}'"),
+                    line,
+                    start_line,
+                    end_line,
+                    byte_range,
+                    package_name: None,
+                    class_name: enclosing_suite,
+                    method_name: Some(name),
+                    request_index: None,
+                    http_method: None,
+                    http_url: None,
+                });
+                return;
+            }
+        }
+    }
+
+    walk_js_children(node, snapshot, suite_stack, out);
+}
+
+fn walk_js_children(
+    node: Node<'_>,
+    snapshot: &BufferSnapshot,
+    suite_stack: &mut Vec<String>,
+    out: &mut Vec<EntryPoint>,
+) {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        walk_js_test_nodes(child, snapshot, suite_stack, out);
+    }
+}
+
+fn is_statement_level_call(call_node: Node<'_>) -> bool {
+    let Some(parent) = call_node.parent() else {
+        return false;
+    };
+    if parent.kind() == "expression_statement" {
+        return true;
+    }
+    if parent.kind() == "await_expression"
+        && let Some(grandparent) = parent.parent()
+    {
+        return grandparent.kind() == "expression_statement";
+    }
+    false
+}
+
+fn classify_js_test_call(
+    call_node: Node<'_>,
+    snapshot: &BufferSnapshot,
+) -> Option<(JsTestCallKind, String)> {
+    let func_node = call_node.child_by_field_name("function")?;
+    let kind = classify_js_callee(func_node, snapshot)?;
+    let args_node = call_node.child_by_field_name("arguments")?;
+    if args_node.kind() != "arguments" {
+        return None;
+    }
+
+    let mut named_args = Vec::new();
+    let mut cursor = args_node.walk();
+    for child in args_node.named_children(&mut cursor) {
+        named_args.push(child);
+    }
+    if named_args.len() < 2 {
+        return None;
+    }
+
+    let name = extract_js_static_string(named_args[0], snapshot)?;
+    if name.is_empty() {
+        return None;
+    }
+
+    let has_callback = is_js_callback_node(named_args[1])
+        || (named_args[1].kind() == "object"
+            && named_args
+                .get(2)
+                .is_some_and(|node| is_js_callback_node(*node)));
+    if !has_callback {
+        return None;
+    }
+
+    Some((kind, name))
+}
+
+fn is_js_callback_node(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "arrow_function" | "function_expression" | "function" | "generator_function"
+    )
+}
+
+fn classify_js_callee(func_node: Node<'_>, snapshot: &BufferSnapshot) -> Option<JsTestCallKind> {
+    // Handle curried parameterized calls: `describe.each([...])("name", ...)`,
+    // `test.each`...`("name", ...)`, `it.for([...])("name", ...)`.
+    if func_node.kind() == "call_expression" {
+        let inner_func = func_node.child_by_field_name("function")?;
+        let parts = collect_js_member_chain(inner_func, snapshot)?;
+        if !matches!(parts.last().map(String::as_str), Some("each" | "for")) {
+            return None;
+        }
+        return classify_js_callee_parts(&parts[..parts.len() - 1]);
+    }
+
+    let parts = collect_js_member_chain(func_node, snapshot)?;
+    classify_js_callee_parts(&parts)
+}
+
+fn collect_js_member_chain(node: Node<'_>, snapshot: &BufferSnapshot) -> Option<Vec<String>> {
+    match node.kind() {
+        "identifier" => Some(vec![read_node_text(node, snapshot)]),
+        "member_expression" => {
+            let object = node.child_by_field_name("object")?;
+            let property = node.child_by_field_name("property")?;
+            if property.kind() != "property_identifier" {
+                return None;
+            }
+            let mut chain = collect_js_member_chain(object, snapshot)?;
+            chain.push(read_node_text(property, snapshot));
+            Some(chain)
+        }
+        _ => None,
+    }
+}
+
+fn classify_js_callee_parts(parts: &[String]) -> Option<JsTestCallKind> {
+    let first = parts.first()?.as_str();
+    let rest = &parts[1..];
+
+    match first {
+        "describe" => {
+            if rest.iter().all(|part| is_js_suite_modifier(part)) {
+                Some(JsTestCallKind::Suite)
+            } else {
+                None
+            }
+        }
+        "test" if rest.first().map(String::as_str) == Some("describe") => {
+            if rest[1..].iter().all(|part| is_js_suite_modifier(part)) {
+                Some(JsTestCallKind::Suite)
+            } else {
+                None
+            }
+        }
+        "it" | "test" => {
+            if rest.iter().all(|part| is_js_case_modifier(part)) {
+                Some(JsTestCallKind::Case)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_js_suite_modifier(name: &str) -> bool {
+    matches!(
+        name,
+        "only" | "skip" | "concurrent" | "sequential" | "shuffle" | "parallel" | "serial" | "fixme"
+    )
+}
+
+fn is_js_case_modifier(name: &str) -> bool {
+    matches!(
+        name,
+        "only" | "skip" | "concurrent" | "sequential" | "fails" | "fixme" | "slow"
+    )
+}
+
+fn extract_js_static_string(node: Node<'_>, snapshot: &BufferSnapshot) -> Option<String> {
+    match node.kind() {
+        "string" => {
+            let raw = read_node_text(node, snapshot);
+            let inner = strip_matching_quotes(&raw)?;
+            let unescaped = unescape_js_string(inner);
+            let trimmed = unescaped.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        "template_string" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if child.kind() == "template_substitution" {
+                    return None;
+                }
+            }
+            let raw = read_node_text(node, snapshot);
+            let inner = raw.strip_prefix('`')?.strip_suffix('`')?;
+            let unescaped = unescape_js_string(inner);
+            let trimmed = unescaped.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn strip_matching_quotes(raw: &str) -> Option<&str> {
+    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        Some(inner)
+    } else {
+        raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+    }
+}
+
+fn unescape_js_string(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(escaped) => out.push(escaped),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
