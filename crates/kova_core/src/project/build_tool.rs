@@ -382,31 +382,7 @@ fn parse_maven(root: &Path) -> BuildToolProject {
     .into_iter()
     .map(|goal| BuildTreeNode::item(goal, None, true))
     .collect();
-    let plugins = xml_blocks(&text, "plugin")
-        .into_iter()
-        .filter_map(|block| {
-            let artifact = xml_value(block, "artifactId")?;
-            let group = xml_value(block, "groupId")
-                .unwrap_or_else(|| "org.apache.maven.plugins".to_owned());
-            let version = xml_value(block, "version");
-            let name = format!("{artifact} ({group}:{artifact})");
-            let prefix = maven_plugin_prefix(&artifact);
-            Some(
-                BuildTreeNode::branch(
-                    &name,
-                    xml_blocks(block, "goal")
-                        .into_iter()
-                        .filter_map(|g| {
-                            strip_tags(g).map(|goal| {
-                                BuildTreeNode::item(format!("{prefix}:{goal}"), None, true)
-                            })
-                        })
-                        .collect(),
-                )
-                .with_detail(version),
-            )
-        })
-        .collect();
+    let plugins = maven_plugins(&text);
     let dependencies = xml_blocks(&text, "dependency")
         .into_iter()
         .filter_map(|block| {
@@ -421,7 +397,7 @@ fn parse_maven(root: &Path) -> BuildToolProject {
             ))
         })
         .collect();
-    let repositories = xml_blocks(&text, "repository")
+    let mut repositories: Vec<BuildTreeNode> = xml_blocks(&text, "repository")
         .into_iter()
         .filter_map(|block| {
             xml_value(block, "url").map(|url| {
@@ -433,6 +409,13 @@ fn parse_maven(root: &Path) -> BuildToolProject {
             })
         })
         .collect();
+    if repositories.is_empty() {
+        repositories.push(BuildTreeNode::item(
+            "central",
+            Some("https://repo.maven.apache.org/maven2".to_owned()),
+            false,
+        ));
+    }
     let modules = maven_modules(root, &text);
     let mut sections = vec![
         BuildTreeNode::branch(
@@ -477,6 +460,70 @@ fn maven_modules(root: &Path, text: &str) -> Vec<BuildTreeNode> {
         .collect::<Vec<_>>()
 }
 
+fn maven_plugins(text: &str) -> Vec<BuildTreeNode> {
+    let mut seen_plugins = std::collections::BTreeSet::new();
+    xml_blocks(text, "plugin")
+        .into_iter()
+        .filter_map(|block| {
+            let artifact = xml_value(block, "artifactId")?;
+            if !seen_plugins.insert(artifact.clone()) {
+                return None;
+            }
+            let group = xml_value(block, "groupId")
+                .unwrap_or_else(|| "org.apache.maven.plugins".to_owned());
+            let version = xml_value(block, "version");
+            let prefix = maven_plugin_prefix(&artifact);
+            let mut goals: Vec<String> = xml_blocks(block, "goal")
+                .into_iter()
+                .filter_map(|g| strip_tags(g).map(|goal| format!("{prefix}:{goal}")))
+                .collect();
+            for default_goal in default_maven_plugin_goals(&prefix) {
+                let qualified = format!("{prefix}:{default_goal}");
+                if !goals.contains(&qualified) {
+                    goals.push(qualified);
+                }
+            }
+            let goal_nodes = goals
+                .into_iter()
+                .map(|goal| BuildTreeNode::item(goal, None, true))
+                .collect();
+            let plugin_label = if prefix == artifact {
+                artifact
+            } else {
+                format!("{prefix} ({artifact})")
+            };
+            Some(
+                BuildTreeNode::branch(&plugin_label, goal_nodes)
+                    .with_detail(version.or(Some(group))),
+            )
+        })
+        .collect()
+}
+
+fn default_maven_plugin_goals(prefix: &str) -> &'static [&'static str] {
+    match prefix {
+        "spring-boot" => &["run", "repackage", "build-image", "start", "stop"],
+        "compiler" => &["compile", "testCompile"],
+        "surefire" => &["test"],
+        "failsafe" => &["integration-test", "verify"],
+        "clean" => &["clean"],
+        "jar" => &["jar", "test-jar"],
+        "war" => &["war", "exploded"],
+        "install" => &["install"],
+        "deploy" => &["deploy"],
+        "resources" => &["resources", "testResources"],
+        "dependency" => &["tree", "analyze", "resolve", "sources"],
+        "site" => &["site", "run"],
+        "flyway" => &["migrate", "info", "validate", "clean", "repair"],
+        "liquibase" => &["update", "status", "diff", "rollback"],
+        "spotless" => &["check", "apply"],
+        "checkstyle" => &["check", "checkstyle"],
+        "jacoco" => &["report", "check", "prepare-agent"],
+        "shade" => &["shade"],
+        _ => &[],
+    }
+}
+
 fn maven_plugin_prefix(artifact: &str) -> String {
     artifact
         .strip_prefix("maven-")
@@ -509,32 +556,13 @@ fn parse_gradle(root: &Path) -> BuildToolProject {
     let name = root
         .file_name()
         .map_or_else(|| "Gradle".to_owned(), |n| n.to_string_lossy().into_owned());
-    let mut tasks = ["build", "clean", "check", "test", "bootRun", "assemble"]
-        .into_iter()
-        .map(|t| BuildTreeNode::item(t, None, true))
-        .collect::<Vec<_>>();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(task) = trimmed
-            .strip_prefix("tasks.register(")
-            .or_else(|| trimmed.strip_prefix("task "))
-        {
-            let name = task
-                .trim_start_matches(['\'', '"'])
-                .split(['\'', '"', '(', ' ', ':'])
-                .next()
-                .unwrap_or_default();
-            if !name.is_empty() && !tasks.iter().any(|t| t.name == name) {
-                tasks.push(BuildTreeNode::item(name, None, true));
-            }
-        }
-    }
+    let task_groups = gradle_task_groups(&text);
     let dependencies = gradle_dependencies(&text);
     let repositories = gradle_repositories(&text);
     let plugins = gradle_plugins(&text);
     let modules = gradle_modules(root, &text);
     let mut sections = vec![
-        BuildTreeNode::branch("Tasks", tasks),
+        BuildTreeNode::branch("Tasks", task_groups),
         BuildTreeNode::branch("Plugins", plugins),
         BuildTreeNode::branch("Dependencies", dependencies),
         BuildTreeNode::branch("Repositories", repositories),
@@ -548,6 +576,81 @@ fn parse_gradle(root: &Path) -> BuildToolProject {
         profiles: Vec::new(),
         sections,
     }
+}
+
+fn gradle_task_groups(text: &str) -> Vec<BuildTreeNode> {
+    let has_spring_boot = text.contains("org.springframework.boot") || text.contains("bootRun");
+    let mut build_tasks = vec![
+        BuildTreeNode::item("assemble", None, true),
+        BuildTreeNode::item("build", None, true),
+        BuildTreeNode::item("clean", None, true),
+        BuildTreeNode::item("classes", None, true),
+        BuildTreeNode::item("jar", None, true),
+    ];
+    if has_spring_boot {
+        build_tasks.push(BuildTreeNode::item("bootJar", None, true));
+    }
+    let verification_tasks = vec![
+        BuildTreeNode::item("check", None, true),
+        BuildTreeNode::item("test", None, true),
+    ];
+    let mut application_tasks = Vec::new();
+    if has_spring_boot {
+        application_tasks.push(BuildTreeNode::item("bootRun", None, true));
+    }
+    if text.contains("application") || !has_spring_boot {
+        application_tasks.push(BuildTreeNode::item("run", None, true));
+    }
+    let help_tasks = vec![
+        BuildTreeNode::item("dependencies", None, true),
+        BuildTreeNode::item("projects", None, true),
+        BuildTreeNode::item("tasks", None, true),
+    ];
+    let known_names: [&str; 12] = [
+        "assemble",
+        "build",
+        "clean",
+        "classes",
+        "jar",
+        "bootJar",
+        "check",
+        "test",
+        "bootRun",
+        "run",
+        "dependencies",
+        "tasks",
+    ];
+    let mut other_tasks = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(task) = trimmed
+            .strip_prefix("tasks.register(")
+            .or_else(|| trimmed.strip_prefix("tasks.named("))
+            .or_else(|| trimmed.strip_prefix("task "))
+        {
+            let name = task
+                .trim_start_matches(['\'', '"'])
+                .split(['\'', '"', '(', ' ', ':'])
+                .next()
+                .unwrap_or_default();
+            if !name.is_empty()
+                && !known_names.contains(&name)
+                && !other_tasks.iter().any(|t: &BuildTreeNode| t.name == name)
+            {
+                other_tasks.push(BuildTreeNode::item(name, None, true));
+            }
+        }
+    }
+    let mut task_groups = vec![
+        BuildTreeNode::branch("build", build_tasks),
+        BuildTreeNode::branch("verification", verification_tasks),
+        BuildTreeNode::branch("application", application_tasks),
+        BuildTreeNode::branch("help", help_tasks),
+    ];
+    if !other_tasks.is_empty() {
+        task_groups.push(BuildTreeNode::branch("other", other_tasks));
+    }
+    task_groups
 }
 
 fn gradle_modules(root: &Path, build_file: &str) -> Vec<BuildTreeNode> {
@@ -882,12 +985,12 @@ mod tests {
         std::fs::write(root.join("app/build.gradle"), "").expect("write Gradle module build");
         let project = parse_build_tool_project(&root).expect("Gradle project");
         assert_eq!(project.tool, BuildToolKind::Gradle);
-        assert!(
-            project
-                .sections
-                .iter()
-                .any(|s| s.name == "Tasks" && s.children.iter().any(|n| n.name == "hello"))
-        );
+        assert!(project.sections.iter().any(|s| {
+            s.name == "Tasks"
+                && s.children
+                    .iter()
+                    .any(|group| group.children.iter().any(|n| n.name == "hello"))
+        }));
         assert!(project.sections.iter().any(|s| {
             s.name == "Plugins"
                 && s.children

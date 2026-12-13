@@ -81,8 +81,9 @@ pub use blocked_queue::{
     BlockedQueueItem, BlockedQueueKeyOutcome, BlockedQueueModel, BlockedQueueSnapshot,
 };
 pub use build_tools::{
-    BUILD_TOOLS_ACTION_TITLE, BUILD_TOOLS_TAB_KEY, BUILD_TOOLS_TAB_TITLE, BuildToolRow,
-    BuildToolsEntryPoint, BuildToolsState, open_build_tools_in_center_tabs,
+    BUILD_TOOLS_ACTION_TITLE, BUILD_TOOLS_TAB_KEY, BUILD_TOOLS_TAB_TITLE, BuildRowKind,
+    BuildToolRow, BuildToolsEntryPoint, BuildToolsState, open_build_tools_in_center_tabs,
+    render_build_tool_stripe_icon,
 };
 pub use finish_menu::{
     FinishActionKind, FinishActionState, FinishConfirmation, FinishMenuModel, FinishOutcome,
@@ -3878,7 +3879,7 @@ impl WorkspaceShell {
             return;
         }
         if tool == DockToolId::BuildTools {
-            self.open_build_tools_in_center_host(BuildToolsEntryPoint::FindAction, window, cx);
+            self.toggle_build_tools_left_dock(window, cx);
             return;
         }
         // An explicit tool window request leaves Focus Mode deterministically (FR-1.2).
@@ -7843,6 +7844,59 @@ impl WorkspaceShell {
                     item
                 });
 
+        let build_tool_button = self
+            .build_tools
+            .project()
+            .map(|m| m.tool)
+            .filter(|tool| {
+                matches!(
+                    tool,
+                    kova_core::BuildToolKind::Maven | kova_core::BuildToolKind::Gradle
+                )
+            })
+            .map(|kind| {
+                let is_active = self.dock_layout.left_open == Some(DockToolId::BuildTools);
+                let icon_color = if is_active {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                };
+                let mut item = div()
+                    .id("rail-mode-build-tools")
+                    .relative()
+                    .w(px(30.0))
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .tooltip(move |_window, cx| {
+                        let tooltip = ToolStripeTooltip::new(
+                            DockToolId::BuildTools,
+                            cx.global::<KovaTheme>(),
+                        );
+                        cx.new(|_| tooltip).into()
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.toggle_build_tools_left_dock(window, cx);
+                    }));
+                if is_active {
+                    item = item.bg(stripe_active_bg).child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(5.0))
+                            .w(px(STRIPE_INDICATOR_WIDTH_PX))
+                            .h(px(18.0))
+                            .rounded(px(1.25))
+                            .bg(stripe_active_bar),
+                    );
+                }
+                item.child(render_build_tool_stripe_icon(kind, icon_color))
+            });
+
         let tool_stripe_island = div()
             .w(px(38.0))
             .p(px(4.0))
@@ -7855,6 +7909,7 @@ impl WorkspaceShell {
             .items_center()
             .gap(px(2.0))
             .children(left_mode_buttons)
+            .children(build_tool_button)
             .child(div().w(px(22.0)).h(px(1.0)).my(px(3.0)).bg(island_border))
             .children(bottom_drawer_buttons);
 
@@ -7964,6 +8019,13 @@ impl WorkspaceShell {
         if tool == DockToolId::Database {
             return Some(
                 self.render_database_dock(island.id("left-dock-database"), p, cx)
+                    .into_any_element(),
+            );
+        }
+
+        if tool == DockToolId::BuildTools {
+            return Some(
+                self.render_build_tools_dock(island.id("left-dock-build-tools"), p, cx)
                     .into_any_element(),
             );
         }
@@ -9517,6 +9579,7 @@ impl WorkspaceShell {
             match self.dock_layout.left_open {
                 Some(DockToolId::Database) => "Focus: Database",
                 Some(DockToolId::Commit) => "Focus: Git",
+                Some(DockToolId::BuildTools) => "Focus: Maven / Gradle",
                 _ => region.label(),
             }
         } else {
