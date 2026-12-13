@@ -9942,12 +9942,27 @@ fn language_label(path: &Path) -> &'static str {
     if is_markdown_path(path) {
         return "Markdown";
     }
+    let ext = path.extension().and_then(|e| e.to_str());
     match detect_language(path) {
         Some(SyntaxLanguage::Java) => "Java",
         Some(SyntaxLanguage::Kotlin) => "Kotlin",
-        Some(SyntaxLanguage::JavaScript) => "JavaScript",
-        Some(SyntaxLanguage::TypeScript) => "TypeScript",
+        Some(SyntaxLanguage::JavaScript) => {
+            if ext.is_some_and(|e| e.eq_ignore_ascii_case("jsx")) {
+                "JSX"
+            } else {
+                "JavaScript"
+            }
+        }
+        Some(SyntaxLanguage::TypeScript) => {
+            if ext.is_some_and(|e| e.eq_ignore_ascii_case("tsx")) {
+                "TSX"
+            } else {
+                "TypeScript"
+            }
+        }
         Some(SyntaxLanguage::Dart) => "Dart",
+        Some(SyntaxLanguage::Css) => "CSS",
+        Some(SyntaxLanguage::Html) => "HTML",
         Some(SyntaxLanguage::Http) => "HTTP",
         Some(SyntaxLanguage::Toml) => "TOML",
         Some(SyntaxLanguage::Json) => "JSON",

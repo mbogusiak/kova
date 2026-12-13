@@ -1,12 +1,14 @@
-//! Lightweight, deterministic, single-pass syntax scanners for YAML, XML, Groovy, and SQL.
+//! Lightweight, deterministic, single-pass syntax scanners for YAML, XML, Groovy, SQL, Dart, CSS, and HTML.
 //!
 //! These languages do not ship external Tree-sitter C grammars in `Cargo.lock`, so `kova_syntax`
 //! parses them on the same `rayon` worker pool into a [`ScannedDocument`] containing normalized
 //! highlight spans, fold regions, hierarchical structure nodes, `Alt+Up` enclosing ranges, and
 //! bounded syntax diagnostics.
 
+pub(crate) mod css;
 pub(crate) mod dart;
 pub(crate) mod groovy;
+pub(crate) mod html;
 pub(crate) mod sql;
 pub(crate) mod xml;
 pub(crate) mod yaml;
@@ -471,6 +473,8 @@ pub(crate) fn parse_snapshot(
         SyntaxLanguage::Groovy => groovy::scan(&source, budget)?,
         SyntaxLanguage::Sql => sql::scan(&source, budget)?,
         SyntaxLanguage::Dart => dart::scan(&source, budget)?,
+        SyntaxLanguage::Css => css::scan(&source, budget)?,
+        SyntaxLanguage::Html => html::scan(&source, budget)?,
         SyntaxLanguage::Java
         | SyntaxLanguage::Kotlin
         | SyntaxLanguage::Http

@@ -129,6 +129,8 @@ pub fn detect_entry_points(tree: &SyntaxTree, snapshot: &BufferSnapshot) -> Vec<
         | SyntaxLanguage::Xml
         | SyntaxLanguage::JavaScript
         | SyntaxLanguage::TypeScript
+        | SyntaxLanguage::Css
+        | SyntaxLanguage::Html
         | SyntaxLanguage::Sql => return Vec::new(),
         SyntaxLanguage::Dart => detect_dart_entry_points(snapshot),
     };

@@ -15,6 +15,7 @@ const HTTP_HIGHLIGHTS_SCM: &str = include_str!("../queries/http/highlights.scm")
 const TOML_HIGHLIGHTS_SCM: &str = include_str!("../queries/toml/highlights.scm");
 const JSON_HIGHLIGHTS_SCM: &str = include_str!("../queries/json/highlights.scm");
 const JS_HIGHLIGHTS_SCM: &str = include_str!("../queries/javascript/highlights.scm");
+const TS_HIGHLIGHTS_SCM: &str = include_str!("../queries/typescript/highlights.scm");
 
 const JAVA_FOLDS_SCM: &str = include_str!("../queries/java/folds.scm");
 const KOTLIN_FOLDS_SCM: &str = include_str!("../queries/kotlin/folds.scm");
@@ -22,6 +23,7 @@ const HTTP_FOLDS_SCM: &str = include_str!("../queries/http/folds.scm");
 const TOML_FOLDS_SCM: &str = include_str!("../queries/toml/folds.scm");
 const JSON_FOLDS_SCM: &str = include_str!("../queries/json/folds.scm");
 const JS_FOLDS_SCM: &str = include_str!("../queries/javascript/folds.scm");
+const TS_FOLDS_SCM: &str = include_str!("../queries/typescript/folds.scm");
 
 const JAVA_ENTRY_POINTS_SCM: &str = include_str!("../queries/java/entry_points.scm");
 const KOTLIN_ENTRY_POINTS_SCM: &str = include_str!("../queries/kotlin/entry_points.scm");
@@ -297,8 +299,8 @@ impl LanguageRegistry {
         registry.register_with_all_queries(
             SyntaxLanguage::TypeScript,
             tree_sitter_typescript::LANGUAGE_TSX.into(),
-            JS_HIGHLIGHTS_SCM,
-            JS_FOLDS_SCM,
+            TS_HIGHLIGHTS_SCM,
+            TS_FOLDS_SCM,
             None,
         )?;
         registry.register_scanner(SyntaxLanguage::Yaml);
@@ -306,6 +308,8 @@ impl LanguageRegistry {
         registry.register_scanner(SyntaxLanguage::Groovy);
         registry.register_scanner(SyntaxLanguage::Sql);
         registry.register_scanner(SyntaxLanguage::Dart);
+        registry.register_scanner(SyntaxLanguage::Css);
+        registry.register_scanner(SyntaxLanguage::Html);
         Ok(registry)
     }
 
@@ -501,7 +505,8 @@ fn validate_language_abi(
 
 /// Detects the canonical [`SyntaxLanguage`] for a file path using ASCII case-insensitive extension matching.
 ///
-/// Recognizes `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.java`, `.kt`, `.kts` (including `.gradle.kts`), `.http`, `.toml` (including
+/// Recognizes `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.css`, `.scss`, `.sass`, `.less`,
+/// `.html`, `.htm`, `.svg`, `.java`, `.kt`, `.kts` (including `.gradle.kts`), `.http`, `.toml` (including
 /// `Cargo.toml`, `settings.toml`, `kova.toml`), `.json`, `.yaml`/`.yml`, `.xml`/`.pom`/`.xsd`,
 /// `.groovy`/`.gradle`, `.sql`/`.ddl`/`.psql`/`.hql`, and `.dart`.
 #[must_use]
@@ -544,6 +549,17 @@ pub fn detect_language(path: &Path) -> Option<SyntaxLanguage> {
         Some(SyntaxLanguage::Sql)
     } else if ext.eq_ignore_ascii_case("dart") {
         Some(SyntaxLanguage::Dart)
+    } else if ext.eq_ignore_ascii_case("css")
+        || ext.eq_ignore_ascii_case("scss")
+        || ext.eq_ignore_ascii_case("sass")
+        || ext.eq_ignore_ascii_case("less")
+    {
+        Some(SyntaxLanguage::Css)
+    } else if ext.eq_ignore_ascii_case("html")
+        || ext.eq_ignore_ascii_case("htm")
+        || ext.eq_ignore_ascii_case("svg")
+    {
+        Some(SyntaxLanguage::Html)
     } else {
         None
     }
@@ -669,6 +685,24 @@ mod tests {
     }
 
     #[test]
+    fn detect_language_handles_css_and_html_extensions_and_case() {
+        for file in ["styles.css", "theme.SCSS", "base.sass", "tokens.LESS"] {
+            assert_eq!(
+                detect_language(Path::new(file)),
+                Some(SyntaxLanguage::Css),
+                "expected Css for {file}"
+            );
+        }
+        for file in ["index.html", "page.HTM", "logo.SVG"] {
+            assert_eq!(
+                detect_language(Path::new(file)),
+                Some(SyntaxLanguage::Html),
+                "expected Html for {file}"
+            );
+        }
+    }
+
+    #[test]
     fn registry_registers_and_queries_json_grammar() {
         let mut registry = LanguageRegistry::new();
         assert!(registry.is_empty());
@@ -708,7 +742,7 @@ mod tests {
     #[test]
     fn builtin_registry_returns_all_languages() {
         let registry = LanguageRegistry::builtin().unwrap();
-        assert_eq!(registry.len(), 12);
+        assert_eq!(registry.len(), 14);
         for lang in [
             SyntaxLanguage::Java,
             SyntaxLanguage::Kotlin,
@@ -734,6 +768,8 @@ mod tests {
             SyntaxLanguage::Groovy,
             SyntaxLanguage::Sql,
             SyntaxLanguage::Dart,
+            SyntaxLanguage::Css,
+            SyntaxLanguage::Html,
         ] {
             let entry = registry.get(lang).unwrap();
             assert!(!entry.is_tree_sitter());

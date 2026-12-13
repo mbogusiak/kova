@@ -22,12 +22,14 @@ const TREE_SITTER_LANGUAGES: [SyntaxLanguage; 7] = [
     SyntaxLanguage::TypeScript,
 ];
 
-const SCANNER_LANGUAGES: [SyntaxLanguage; 5] = [
+const SCANNER_LANGUAGES: [SyntaxLanguage; 7] = [
     SyntaxLanguage::Yaml,
     SyntaxLanguage::Xml,
     SyntaxLanguage::Groovy,
     SyntaxLanguage::Sql,
     SyntaxLanguage::Dart,
+    SyntaxLanguage::Css,
+    SyntaxLanguage::Html,
 ];
 
 fn setup() -> (SyntaxEngine, Highlighter) {
@@ -116,7 +118,7 @@ fn assert_kinds(spans: &[HighlightSpan], expected: &[SyntaxTokenKind]) {
 #[test]
 fn all_default_grammars_and_queries_compile() {
     let registry = LanguageRegistry::with_defaults().expect("with_defaults succeeds");
-    assert_eq!(registry.len(), 12);
+    assert_eq!(registry.len(), 14);
     for lang in TREE_SITTER_LANGUAGES {
         assert!(registry.contains(lang), "missing {lang:?}");
         let entry = registry.get(lang).expect("entry exists");

@@ -174,7 +174,9 @@ pub fn extract_structure(tree: &SyntaxTree, snapshot: &BufferSnapshot) -> Struct
         | SyntaxLanguage::JavaScript
         | SyntaxLanguage::TypeScript
         | SyntaxLanguage::Sql
-        | SyntaxLanguage::Dart => Vec::new(),
+        | SyntaxLanguage::Dart
+        | SyntaxLanguage::Css
+        | SyntaxLanguage::Html => Vec::new(),
     };
 
     StructureOutline {
