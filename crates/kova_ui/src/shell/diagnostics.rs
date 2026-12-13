@@ -126,16 +126,25 @@ impl WorkspaceShell {
             SourceLanguageKind::from_path(key),
             SourceLanguageKind::Java | SourceLanguageKind::Kotlin
         );
-        let is_typescript = key
+        let is_js_or_dart = key
             .extension()
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| {
                 matches!(
                     extension.to_ascii_lowercase().as_str(),
-                    "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "dart"
+                    "js" | "jsx"
+                        | "ts"
+                        | "tsx"
+                        | "mjs"
+                        | "cjs"
+                        | "json"
+                        | "css"
+                        | "scss"
+                        | "html"
+                        | "dart"
                 )
             });
-        if !is_jvm && !is_typescript {
+        if !is_jvm && !is_js_or_dart {
             return;
         }
         let Some(sink) = self.local_analysis_sink.clone() else {

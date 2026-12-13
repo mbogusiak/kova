@@ -3584,7 +3584,7 @@ impl WorkspaceShell {
         result: Result<(), String>,
         cx: &mut Context<'_, Self>,
     ) {
-        self.finish_save_inner(ticket, result, None, cx);
+        self.finish_save_inner(ticket, result, None, None, cx);
     }
 
     /// Window-aware variant of [`Self::finish_save`] that also restores editor focus when a
@@ -3596,13 +3596,28 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.finish_save_inner(ticket, result, Some(window), cx);
+        self.finish_save_inner(ticket, result, None, Some(window), cx);
+    }
+
+    /// Window-aware variant of [`Self::finish_save`] that also synchronizes formatted text
+    /// produced by Format on Save (`KOVA-129`) back into the open buffer when the buffer was not
+    /// modified while the save was in flight.
+    pub fn finish_save_formatted_with_window(
+        &mut self,
+        ticket: SaveTicket,
+        result: Result<(), String>,
+        formatted_text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.finish_save_inner(ticket, result, formatted_text, Some(window), cx);
     }
 
     fn finish_save_inner(
         &mut self,
         ticket: SaveTicket,
         result: Result<(), String>,
+        formatted_text: Option<String>,
         window: Option<&mut Window>,
         cx: &mut Context<'_, Self>,
     ) {
@@ -3620,6 +3635,26 @@ impl WorkspaceShell {
             .doc_states
             .get_mut(&key)
             .is_some_and(|doc| doc.finish_save(ticket, result));
+        if saved
+            && !resave
+            && let Some(formatted) = formatted_text
+            && let Some(buffer) = self.documents.get(&key).cloned()
+            && buffer.version().as_u64() == ticket.revision
+        {
+            let len = buffer.snapshot().len_bytes();
+            if let Ok(new_version) = buffer.apply_edit(0..len, &formatted) {
+                if let Some(doc) = self.doc_states.get_mut(&key) {
+                    doc.mark_saved_revision(new_version.as_u64());
+                }
+                for state in self.panes.values() {
+                    for editor in state.editors.values() {
+                        if editor.read(cx).shared_buffer().same_document(&buffer) {
+                            editor.update(cx, |_, cx| cx.notify());
+                        }
+                    }
+                }
+            }
+        }
         if resave {
             // Edits happened while the previous save ran and another save was requested.
             self.dispatch_save(&key, cx);
@@ -3717,8 +3752,12 @@ impl WorkspaceShell {
         let Some(doc) = self.doc_states.get_mut(key) else {
             return;
         };
+        let project_root = self.project.root_owned();
+        let format_on_save = self.applied_settings.editor.format_on_save;
         match doc.begin_save(snapshot) {
-            SaveAction::Dispatch(request) => {
+            SaveAction::Dispatch(mut request) => {
+                request.project_root = project_root;
+                request.format_on_save = format_on_save;
                 if let Some(sink) = &self.save_sink {
                     sink(request);
                 } else {

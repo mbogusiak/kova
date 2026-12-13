@@ -9,9 +9,7 @@
 //!   [`JdtlsSessionManager`] into [`AppEvent::LspDiagnostics`].
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -27,6 +25,9 @@ use kova_jvm_index::{
 };
 use kova_lsp_dap::lsp::{DiagnosticEntry, DiagnosticsStore, lsp_uri_to_path};
 use kova_lsp_dap::manager::{JdtlsSessionManager, ProjectId, SessionEvent};
+use kova_tools::js_tools::{
+    JsLintDiagnostic, JsLintSeverity, is_js_tool_supported_path, lint_js_document,
+};
 use kova_ui::diagnostics::LspDiagnosticInput;
 use kova_ui::{LocalAnalysisRequest, LocalAnalysisSink};
 use tokio::runtime::Handle;
@@ -37,14 +38,14 @@ use crate::hover_doc::HoverDocBackend;
 
 /// Maximum supertype depth walked when looking for an inherited member.
 const MAX_SUPER_DEPTH: usize = 8;
-const ESLINT_DEBOUNCE: Duration = Duration::from_millis(180);
+const JS_LINT_DEBOUNCE: Duration = Duration::from_millis(180);
 
 #[derive(Clone, Default)]
-struct EslintScheduler {
+struct JsLintScheduler {
     latest: Arc<Mutex<HashMap<PathBuf, u64>>>,
 }
 
-impl EslintScheduler {
+impl JsLintScheduler {
     fn schedule(
         &self,
         runtime: &Handle,
@@ -59,17 +60,17 @@ impl EslintScheduler {
             .insert(key.clone(), request.request_id);
         let latest = Arc::clone(&self.latest);
         runtime.spawn(async move {
-            tokio::time::sleep(ESLINT_DEBOUNCE).await;
-            if !is_latest_eslint_request(&latest, &key, request.request_id) {
+            tokio::time::sleep(JS_LINT_DEBOUNCE).await;
+            if !is_latest_lint_request(&latest, &key, request.request_id) {
                 return;
             }
-            let project_root = request.project_root.clone();
-            let source_text = request.source_text.clone();
-            let diagnostics = tokio::task::spawn_blocking(move || {
-                run_eslint(project_root.as_deref(), &filename, &source_text)
-            })
-            .await
-            .unwrap_or_default();
+            let raw = lint_js_document(
+                request.project_root.as_deref(),
+                &filename,
+                &request.source_text,
+            )
+            .await;
+            let diagnostics = js_lint_diagnostics_to_editor(&request.source_text, &raw);
             let is_current = {
                 let mut requests = latest.lock().unwrap_or_else(PoisonError::into_inner);
                 if requests.get(&key) == Some(&request.request_id) {
@@ -91,7 +92,7 @@ impl EslintScheduler {
     }
 }
 
-fn is_latest_eslint_request(
+fn is_latest_lint_request(
     latest: &Mutex<HashMap<PathBuf, u64>>,
     path: &Path,
     request_id: u64,
@@ -115,133 +116,50 @@ fn absolute_source_path(request: &LocalAnalysisRequest) -> PathBuf {
     }
 }
 
-fn find_eslint(project_root: Option<&Path>) -> Option<PathBuf> {
-    if let Some(root) = project_root {
-        let local = root.join("node_modules/.bin/eslint");
-        if local.is_file() {
-            return Some(local);
-        }
-    }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join("eslint"))
-        .find(|candidate| candidate.is_file())
-}
-
-fn run_eslint(
-    project_root: Option<&Path>,
-    filename: &Path,
+/// Converts normalized Biome/`ESLint` [`JsLintDiagnostic`] entries into [`EditorDiagnostic`]s
+/// (`DiagnosticSource::LocalSemantic`) so they merge cleanly alongside TypeScript LSP diagnostics
+/// (`DiagnosticSource::Lsp`) without overwriting each other (`KOVA-129`).
+#[must_use]
+pub fn js_lint_diagnostics_to_editor(
     source_text: &str,
+    diagnostics: &[JsLintDiagnostic],
 ) -> Vec<EditorDiagnostic> {
-    let Some(program) = find_eslint(project_root) else {
-        return Vec::new();
-    };
-    let working_directory = project_root
-        .or_else(|| filename.parent())
-        .unwrap_or_else(|| Path::new("."));
-    let Ok(boundary) = kova_config::WorktreePathBoundary::new(working_directory, &[]) else {
-        return Vec::new();
-    };
-    let Ok(child_env) =
-        kova_config::ChildProcessEnvironment::from_process(&std::collections::BTreeMap::new())
-    else {
-        return Vec::new();
-    };
-    let Ok(mut child) = Command::new(program)
-        .args(["--format", "json", "--stdin", "--stdin-filename"])
-        .arg(filename)
-        .env_clear()
-        .envs(child_env.variables())
-        .current_dir(boundary.root())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return Vec::new();
-    };
-    let Some(mut stdin) = child.stdin.take() else {
-        return Vec::new();
-    };
-    if stdin.write_all(source_text.as_bytes()).is_err() {
-        drop(child.kill());
+    if diagnostics.is_empty() {
         return Vec::new();
     }
-    drop(stdin);
-    let Ok(output) = child.wait_with_output() else {
-        return Vec::new();
-    };
-    // ESLint exits with status 1 when it found lint errors; its JSON stdout is still authoritative.
-    eslint_json_to_diagnostics(source_text, &output.stdout)
-}
-
-fn eslint_json_to_diagnostics(source_text: &str, stdout: &[u8]) -> Vec<EditorDiagnostic> {
-    let Ok(files) = serde_json::from_slice::<serde_json::Value>(stdout) else {
-        return Vec::new();
-    };
-    let Some(files) = files.as_array() else {
-        return Vec::new();
-    };
     let snapshot = Buffer::from_text(source_text).snapshot();
-    files
+    diagnostics
         .iter()
-        .filter_map(serde_json::Value::as_object)
-        .filter_map(|file| file.get("messages").and_then(serde_json::Value::as_array))
-        .flat_map(|messages| messages.iter())
-        .filter_map(serde_json::Value::as_object)
-        .map(|message| {
-            let line = message
-                .get("line")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|value| usize::try_from(value).ok())
-                .unwrap_or(1);
-            let column = message
-                .get("column")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|value| usize::try_from(value).ok())
-                .unwrap_or(1);
-            let start = eslint_byte_offset(&snapshot, line, column);
-            let end_line = message
-                .get("endLine")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|value| usize::try_from(value).ok())
-                .unwrap_or(line);
-            let end_column = message
-                .get("endColumn")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|value| usize::try_from(value).ok())
-                .unwrap_or(column);
-            let end = eslint_byte_offset(&snapshot, end_line, end_column).max(start);
-            let severity = match message
-                .get("severity")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(1)
-            {
-                2 => DiagnosticSeverity::Error,
-                1 => DiagnosticSeverity::Warning,
-                _ => DiagnosticSeverity::Info,
+        .map(|entry| {
+            let (start, end) = if let Some(ref span) = entry.byte_range {
+                (span.start, span.end)
+            } else {
+                let start = lint_byte_offset(&snapshot, entry.line, entry.column);
+                let end_line = entry.end_line.unwrap_or(entry.line);
+                let end_column = entry.end_column.unwrap_or(entry.column);
+                let end = lint_byte_offset(&snapshot, end_line, end_column).max(start);
+                (start, end)
+            };
+            let severity = match entry.severity {
+                JsLintSeverity::Error => DiagnosticSeverity::Error,
+                JsLintSeverity::Warning => DiagnosticSeverity::Warning,
+                JsLintSeverity::Info => DiagnosticSeverity::Info,
             };
             EditorDiagnostic {
-                range: eslint_nonempty_range(source_text, start, end),
-                line,
-                col: column,
+                range: lint_nonempty_range(source_text, start, end),
+                line: entry.line,
+                col: entry.column,
                 severity,
                 kind: DiagnosticHighlightKind::SyntaxOrType,
                 source: DiagnosticSource::LocalSemantic,
-                code: message
-                    .get("ruleId")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned),
-                message: message
-                    .get("message")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("ESLint diagnostic")
-                    .to_owned(),
+                code: entry.rule_id.clone(),
+                message: entry.message.clone(),
             }
         })
         .collect()
 }
 
-fn eslint_byte_offset(
+fn lint_byte_offset(
     snapshot: &kova_buffer::snapshot::BufferSnapshot,
     line: usize,
     column: usize,
@@ -259,7 +177,7 @@ fn eslint_byte_offset(
         })
 }
 
-fn eslint_nonempty_range(source: &str, start: usize, end: usize) -> std::ops::Range<usize> {
+fn lint_nonempty_range(source: &str, start: usize, end: usize) -> std::ops::Range<usize> {
     let start = start.min(source.len());
     let end = end.min(source.len()).max(start);
     if end > start {
@@ -494,15 +412,15 @@ pub fn local_analysis_sink_with_typescript(
     backend: HoverDocBackend,
     typescript: Option<crate::typescript_lsp::TypeScriptLanguageService>,
 ) -> LocalAnalysisSink {
-    let eslint = EslintScheduler::default();
+    let js_linter = JsLintScheduler::default();
     Arc::new(move |request: LocalAnalysisRequest| {
         let events = events.clone();
         let backend = backend.clone();
         let typescript = typescript.clone();
         let server_kind = kova_lsp_dap::lsp::LanguageServerKind::for_path(&request.source_path);
-        let is_typescript = server_kind == Some(kova_lsp_dap::lsp::LanguageServerKind::TypeScript);
-        if is_typescript {
-            eslint.schedule(&runtime, events.clone(), request.clone());
+        let is_js_tool_file = is_js_tool_supported_path(&request.source_path);
+        if is_js_tool_file {
+            js_linter.schedule(&runtime, events.clone(), request.clone());
         }
         runtime.spawn(async move {
             if let Some(service) = typescript
@@ -518,6 +436,9 @@ pub fn local_analysis_sink_with_typescript(
                         )
                         .await,
                 );
+                return;
+            }
+            if is_js_tool_file {
                 return;
             }
             let result = tokio::task::spawn_blocking(move || {
@@ -734,7 +655,8 @@ class Demo {
     fn eslint_json_maps_rule_severity_and_utf16_range() {
         let source = "const rocket = '🚀';\nconsole.log(rocket);\n";
         let json = br#"[{"messages":[{"ruleId":"no-console","severity":2,"message":"Unexpected console statement.","line":2,"column":1,"endLine":2,"endColumn":12}]}]"#;
-        let diagnostics = eslint_json_to_diagnostics(source, json);
+        let parsed = kova_tools::js_tools::parse_eslint_json(json);
+        let diagnostics = js_lint_diagnostics_to_editor(source, &parsed);
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(
             diagnostics[0].range,
@@ -749,13 +671,58 @@ class Demo {
         assert_eq!(diagnostics[0].message, "Unexpected console statement.");
     }
 
-    #[cfg(unix)]
     #[test]
-    fn eslint_runs_project_binary_with_stdin_and_parses_exit_one_output() {
+    fn biome_json_maps_byte_span_and_merges_with_typescript_lsp_diagnostics() {
+        let source = "const rocket = '🚀';\ndebugger;\nconst n: number = 'bad';\n";
+        let start = source.find("debugger").expect("debugger");
+        let end = start + "debugger".len();
+        let json = format!(
+            r#"{{"diagnostics":[{{"category":"lint/suspicious/noDebugger","severity":"warning","description":"Unexpected debugger.","location":{{"span":[{start},{end}]}},"tags":["fixable"]}}]}}"#
+        );
+        let parsed = kova_tools::js_tools::parse_biome_json(source, json.as_bytes());
+        let lint_diags = js_lint_diagnostics_to_editor(source, &parsed);
+        assert_eq!(lint_diags.len(), 1);
+        assert_eq!(lint_diags[0].range, start..end);
+        assert_eq!(lint_diags[0].source, DiagnosticSource::LocalSemantic);
+        assert_eq!(
+            lint_diags[0].code.as_deref(),
+            Some("lint/suspicious/noDebugger")
+        );
+
+        let mut state = kova_ui::diagnostics::DocumentDiagnosticsState {
+            local_semantic: lint_diags,
+            lsp: vec![LspDiagnosticInput {
+                range: Utf16Range::new(Utf16Point::new(2, 6), Utf16Point::new(2, 7)),
+                severity: DiagnosticSeverity::Error,
+                code: Some("2322".to_owned()),
+                message: "Type 'string' is not assignable to type 'number'.".to_owned(),
+            }],
+            ..Default::default()
+        };
+        let merged = state.merged(source);
+        assert_eq!(
+            merged.len(),
+            2,
+            "Biome and TypeScript LSP diagnostics must coexist: {merged:?}"
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|d| d.source == DiagnosticSource::LocalSemantic)
+        );
+        assert!(merged.iter().any(|d| d.source == DiagnosticSource::Lsp));
+        state.local_semantic.clear();
+        assert_eq!(state.merged(source).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn eslint_runs_project_binary_with_stdin_and_parses_exit_one_output() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
+        std::fs::write(root.join("eslint.config.js"), "export default [];").expect("eslint config");
         let bin = root.join("node_modules/.bin");
         std::fs::create_dir_all(&bin).expect("bin directory");
         let executable = bin.join("eslint");
@@ -771,7 +738,8 @@ class Demo {
         std::fs::set_permissions(&executable, permissions).expect("make executable");
 
         let filename = root.join("src/file.js");
-        let diagnostics = run_eslint(Some(root), &filename, "const value = 1;");
+        let raw = lint_js_document(Some(root), &filename, "const value = 1;").await;
+        let diagnostics = js_lint_diagnostics_to_editor("const value = 1;", &raw);
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].range, 6..11);
         assert_eq!(diagnostics[0].severity, DiagnosticSeverity::Warning);
@@ -779,15 +747,17 @@ class Demo {
         assert_eq!(diagnostics[0].message, "value is unused");
     }
 
-    #[test]
-    fn missing_eslint_returns_empty_local_results() {
+    #[tokio::test]
+    async fn missing_eslint_returns_empty_local_results() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let raw = lint_js_document(
+            Some(dir.path()),
+            &dir.path().join("file.js"),
+            "const value = 1;",
+        )
+        .await;
         assert_eq!(
-            run_eslint(
-                Some(dir.path()),
-                &dir.path().join("file.js"),
-                "const value = 1;"
-            ),
+            js_lint_diagnostics_to_editor("const value = 1;", &raw),
             Vec::new()
         );
     }

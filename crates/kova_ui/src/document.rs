@@ -53,6 +53,10 @@ pub struct SaveRequest {
     pub snapshot: BufferSnapshot,
     /// Ticket identifying this save when the result comes back.
     pub ticket: SaveTicket,
+    /// Open workspace root directory, if any (used by Format on Save tool discovery).
+    pub project_root: Option<PathBuf>,
+    /// Whether `editor.format_on_save` is enabled for this save (`KOVA-129`).
+    pub format_on_save: bool,
 }
 
 /// Source of process-wide unique document generations, so a [`SaveTicket`] identifies the
@@ -597,7 +601,15 @@ impl DocumentState {
                 generation: self.generation,
                 revision,
             },
+            project_root: None,
+            format_on_save: false,
         })
+    }
+
+    /// Updates the recorded clean revision after a post-save buffer synchronization (e.g. Format
+    /// on Save applying formatted text back into the open buffer, `KOVA-129`).
+    pub const fn mark_saved_revision(&mut self, revision: u64) {
+        self.saved_revision = revision;
     }
 
     /// Applies the result of a background save.

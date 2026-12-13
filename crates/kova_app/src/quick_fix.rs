@@ -28,6 +28,7 @@ use kova_lsp_dap::lsp::{
     NormalizedWorkspaceEdit, apply_code_action, code_actions, path_to_lsp_uri,
 };
 use kova_toolchain::{JdkDiscoveryRoots, discover_jdks};
+use kova_tools::js_tools::{JsFixResult, fix_js_document, is_js_tool_supported_path};
 use kova_ui::{
     QuickFixExecuteOutcome, QuickFixExecuteRequest, QuickFixExecuteSink, QuickFixOutcome,
     QuickFixRequest, QuickFixSink,
@@ -318,6 +319,7 @@ async fn resolve_and_emit(
 ) {
     let request_id = request.request_id;
     let language = SourceLanguageKind::from_path(&request.source_path);
+    let is_js_tool_file = is_js_tool_supported_path(&request.source_path);
     if let Some(LanguageServerKind::Dart | LanguageServerKind::TypeScript) =
         LanguageServerKind::for_path(&request.source_path)
     {
@@ -325,6 +327,10 @@ async fn resolve_and_emit(
             resolve_lsp_quickfix(request, backend, events, service).await;
             return;
         }
+    }
+    if is_js_tool_file {
+        resolve_js_tool_quickfix(request, events).await;
+        return;
     }
     let lsp_client = (language == SourceLanguageKind::Java)
         .then(|| backend.current_lsp())
@@ -404,6 +410,65 @@ async fn resolve_and_emit(
     }));
 }
 
+async fn resolve_js_tool_quickfix(
+    request: QuickFixRequest,
+    events: mpsc::UnboundedSender<AppEvent>,
+) {
+    let request_id = request.request_id;
+    let abs_source = absolute_source(request.project_root.as_deref(), &request.source_path);
+    let snapshot = Buffer::from_text(&request.source_text).snapshot();
+    let cursor = request.cursor_byte.min(snapshot.len_bytes());
+    let items = fix_js_document(
+        request.project_root.as_deref(),
+        &abs_source,
+        &request.source_text,
+    )
+    .await
+    .map(|fix| vec![js_fix_result_to_quick_fix_item(&snapshot, &fix)])
+    .unwrap_or_default();
+    let outcome = if items.is_empty() {
+        QuickFixOutcome::Empty { is_final: true }
+    } else {
+        QuickFixOutcome::Ready {
+            anchor_byte: cursor,
+            items,
+            is_final: true,
+        }
+    };
+    drop(events.send(AppEvent::QuickFixResolved {
+        request_id,
+        outcome,
+    }));
+}
+
+/// Converts a Biome/`ESLint` auto-fix result into an inline full-document [`QuickFixItem`]
+/// (`KOVA-129`).
+#[must_use]
+pub fn js_fix_result_to_quick_fix_item(
+    snapshot: &BufferSnapshot,
+    fix: &JsFixResult,
+) -> QuickFixItem {
+    let end = utf16_point_at_byte(snapshot, snapshot.len_bytes());
+    QuickFixItem {
+        id: format!("js_fix:{}", fix.tool.binary_name()),
+        kind: QuickFixKind::LspCodeAction,
+        title: format!("Fix auto-fixable problems with {}", fix.tool.display_name()),
+        detail: Some(format!("quickfix.{}", fix.tool.binary_name())),
+        fqcn: None,
+        edits: vec![CompletionTextEdit {
+            start_utf16_line: 0,
+            start_utf16_col: 0,
+            end_utf16_line: end.row,
+            end_utf16_col: end.column,
+            new_text: fix.fixed_text.clone(),
+        }],
+        preview: None,
+        is_secondary: false,
+        shows_lightbulb: true,
+        lsp_action_index: None,
+    }
+}
+
 async fn resolve_lsp_quickfix(
     request: QuickFixRequest,
     backend: QuickFixBackend,
@@ -412,46 +477,58 @@ async fn resolve_lsp_quickfix(
 ) {
     let request_id = request.request_id;
     let abs_source = absolute_source(request.project_root.as_deref(), &request.source_path);
+    let snapshot = Buffer::from_text(&request.source_text).snapshot();
+    let cursor = request.cursor_byte.min(snapshot.len_bytes());
     drop(events.send(AppEvent::QuickFixResolved {
         request_id,
         outcome: QuickFixOutcome::Empty { is_final: false },
     }));
-    let Ok(client) = language_service
-        .synchronize(
-            request.project_root.as_deref(),
-            &request.source_path,
-            &request.source_text,
-            &request.open_buffers,
+
+    let is_js_tool_file = is_js_tool_supported_path(&request.source_path);
+    let js_fix_fut = async {
+        if is_js_tool_file {
+            fix_js_document(
+                request.project_root.as_deref(),
+                &abs_source,
+                &request.source_text,
+            )
+            .await
+        } else {
+            None
+        }
+    };
+
+    let lsp_fut = async {
+        let client = language_service
+            .synchronize(
+                request.project_root.as_deref(),
+                &request.source_path,
+                &request.source_text,
+                &request.open_buffers,
+            )
+            .await
+            .ok()?;
+        let uri = path_to_lsp_uri(&abs_source).ok()?;
+        let point = utf16_point_at_byte(&snapshot, cursor);
+        let range = Utf16Range::new(point, point);
+        let choices = tokio::time::timeout(
+            LSP_CODE_ACTION_TIMEOUT,
+            code_actions(&client, client.diagnostics(), uri.as_str(), range),
         )
         .await
-    else {
-        drop(events.send(AppEvent::QuickFixResolved {
-            request_id,
-            outcome: QuickFixOutcome::Empty { is_final: true },
-        }));
-        return;
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+        let items = lsp_choices_to_items(&choices, &abs_source, &[]);
+        backend.cache_choices(request_id, choices, Arc::clone(&client));
+        Some(items)
     };
-    let Ok(uri) = path_to_lsp_uri(&abs_source) else {
-        drop(events.send(AppEvent::QuickFixResolved {
-            request_id,
-            outcome: QuickFixOutcome::Empty { is_final: true },
-        }));
-        return;
-    };
-    let snapshot = Buffer::from_text(&request.source_text).snapshot();
-    let cursor = request.cursor_byte.min(snapshot.len_bytes());
-    let point = utf16_point_at_byte(&snapshot, cursor);
-    let range = Utf16Range::new(point, point);
-    let choices = tokio::time::timeout(
-        LSP_CODE_ACTION_TIMEOUT,
-        code_actions(&client, client.diagnostics(), uri.as_str(), range),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or_default();
-    let items = lsp_choices_to_items(&choices, &abs_source, &[]);
-    backend.cache_choices(request_id, choices, Arc::clone(&client));
+
+    let (lsp_items, js_fix) = tokio::join!(lsp_fut, js_fix_fut);
+    let mut items = lsp_items.unwrap_or_default();
+    if let Some(fix) = js_fix {
+        items.push(js_fix_result_to_quick_fix_item(&snapshot, &fix));
+    }
     let outcome = if items.is_empty() {
         QuickFixOutcome::Empty { is_final: true }
     } else {
@@ -888,5 +965,28 @@ mod tests {
         assert!(cache.get(0, 0).is_none());
         assert!(cache.get(MAX_CACHED_REQUESTS as u64, 0).is_some());
         assert!(cache.get(MAX_CACHED_REQUESTS as u64, 1).is_none());
+    }
+
+    #[test]
+    fn js_fix_result_builds_full_document_inline_quick_fix_item() {
+        let source = "var a = 1\nconsole.log(a)\n";
+        let snap = Buffer::from_text(source).snapshot();
+        let fix = JsFixResult {
+            tool: kova_toolchain::NodeJsToolKind::Eslint,
+            fixed_text: "const a = 1;\nconsole.log(a);\n".to_owned(),
+        };
+        let item = js_fix_result_to_quick_fix_item(&snap, &fix);
+        assert_eq!(item.id, "js_fix:eslint");
+        assert_eq!(item.title, "Fix auto-fixable problems with ESLint");
+        assert_eq!(item.detail.as_deref(), Some("quickfix.eslint"));
+        assert!(item.shows_lightbulb);
+        assert!(!item.is_secondary);
+        assert_eq!(item.lsp_action_index, None);
+        assert_eq!(item.edits.len(), 1);
+        assert_eq!(item.edits[0].start_utf16_line, 0);
+        assert_eq!(item.edits[0].start_utf16_col, 0);
+        assert_eq!(item.edits[0].end_utf16_line, 2);
+        assert_eq!(item.edits[0].end_utf16_col, 0);
+        assert_eq!(item.edits[0].new_text, fix.fixed_text);
     }
 }
