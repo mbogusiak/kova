@@ -24,7 +24,8 @@ use kova_lsp_dap::bsp::{
 use kova_lsp_dap::lsp::lsp_uri_to_path;
 use kova_toolchain::{ToolchainEnvOptions, resolve_executable, resolve_toolchain_env};
 use kova_tools::junit::{
-    BuildTool, CompilerOutputParser, OutputStream, RunEvent, TestEvent, detect_run_plan,
+    BuildTool, CompilerOutputParser, OutputStream, RunEvent, TestEvent,
+    detect_run_plan_with_port_offset, node_script_run_plan,
 };
 use kova_tools::port_probe::{
     DEFAULT_TCP_PROBE_TIMEOUT, OutputPortMonitor, PortProbeEvent, probe_tcp_listening,
@@ -759,11 +760,21 @@ async fn execute_project_run(
     let run_id = request.run_id;
     flush_pending_saves(request.pending_saves).await;
     let root = request.project_root;
-    let plan = detect_run_plan(
-        &root,
-        map_project_build_tool(&root),
-        configured_main_class(&root).as_deref(),
-    );
+    let node_port_offset = request
+        .port_config
+        .as_ref()
+        .filter(|cfg| cfg.base_port.is_some() && cfg.port_offset > 0)
+        .map(|cfg| cfg.port_offset);
+    let plan = if let Some(script_name) = request.script.as_deref() {
+        node_script_run_plan(&root, script_name, node_port_offset)
+    } else {
+        detect_run_plan_with_port_offset(
+            &root,
+            map_project_build_tool(&root),
+            configured_main_class(&root).as_deref(),
+            node_port_offset,
+        )
+    };
     let plan = match plan {
         Ok(plan) => plan,
         Err(err) => {
@@ -2003,6 +2014,7 @@ exit 1
             run_id: 5,
             project_root: tmp.path().to_path_buf(),
             port_config: None,
+            script: None,
             env: BTreeMap::new(),
             pending_saves: Vec::new(),
         });
@@ -2059,6 +2071,7 @@ exit 1
             run_id: 8,
             project_root: tmp.path().to_path_buf(),
             port_config: None,
+            script: None,
             env,
             pending_saves: Vec::new(),
         });
@@ -2124,6 +2137,7 @@ exit 1
             run_id: 21,
             project_root: tmp.path().to_path_buf(),
             port_config: None,
+            script: None,
             env,
             pending_saves: Vec::new(),
         });
@@ -2211,6 +2225,7 @@ exit 1
             run_id: 101,
             project_root: alpha_dir.path().to_path_buf(),
             port_config: None,
+            script: None,
             env: env_for(alpha_dir.path()),
             pending_saves: Vec::new(),
         });
@@ -2219,6 +2234,7 @@ exit 1
             run_id: 201,
             project_root: beta_dir.path().to_path_buf(),
             port_config: None,
+            script: None,
             env: env_for(beta_dir.path()),
             pending_saves: Vec::new(),
         });
@@ -2311,6 +2327,7 @@ exit 1
             run_id: 102,
             project_root: alpha_dir.path().to_path_buf(),
             port_config: None,
+            script: None,
             env: env_for(alpha_dir.path()),
             pending_saves: Vec::new(),
         });
@@ -2579,6 +2596,7 @@ exit 1
             run_id: 1,
             project_root: alpha_dir.path().to_path_buf(),
             port_config: Some(cfg_a.clone()),
+            script: None,
             env: env_for(alpha_dir.path()),
             pending_saves: Vec::new(),
         });
@@ -2587,6 +2605,7 @@ exit 1
             run_id: 2,
             project_root: beta_dir.path().to_path_buf(),
             port_config: Some(cfg_b),
+            script: None,
             env: env_for(beta_dir.path()),
             pending_saves: Vec::new(),
         });
@@ -2630,6 +2649,7 @@ exit 1
             run_id: 3,
             project_root: gamma_dir.path().to_path_buf(),
             port_config: Some(PortOffsetConfig::explicit(Some(9000), 101)),
+            script: None,
             env: env_for(gamma_dir.path()),
             pending_saves: Vec::new(),
         });
@@ -2680,6 +2700,7 @@ exit 1
             run_id: 4,
             project_root: gamma_dir.path().to_path_buf(),
             port_config: Some(PortOffsetConfig::explicit(Some(8000), 103)),
+            script: None,
             env: env_for(gamma_dir.path()),
             pending_saves: Vec::new(),
         });
@@ -2750,6 +2771,7 @@ exit 1
             run_id: 5,
             project_root: alpha_dir.path().to_path_buf(),
             port_config: Some(cfg_a),
+            script: None,
             env: env_for(alpha_dir.path()),
             pending_saves: Vec::new(),
         });

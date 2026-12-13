@@ -425,6 +425,8 @@ pub struct ProjectRunRequest {
     pub project_root: PathBuf,
     /// Explicit port offset configuration for this worktree run (`KOVA-105`).
     pub port_config: Option<kova_core::PortOffsetConfig>,
+    /// Optional `package.json` script name to execute instead of auto-detecting (`KOVA-128`).
+    pub script: Option<String>,
     /// Extra environment variables.
     pub env: BTreeMap<String, String>,
     /// Dirty path-backed project files flushed atomically before spawning the run.
@@ -2160,14 +2162,13 @@ impl WorkspaceShell {
         self.run_panel_shows_project = true;
         self.run_scroll = ScrollHandle::new();
         let active_wt = self.active_worktree_id();
-        let port_config = active_wt
-            .as_ref()
-            .map(|wt| kova_core::PortOffsetConfig::for_worktree(wt, None));
+        let port_config = self.port_config_for_project_run(&root, active_wt.as_ref(), None);
         let request = ProjectRunRequest {
             worktree_id: active_wt,
             run_id,
             project_root: root,
             port_config,
+            script: None,
             env: BTreeMap::new(),
             pending_saves,
         };
@@ -2542,7 +2543,108 @@ impl WorkspaceShell {
         .detach();
     }
 
-    /// Runs a `kova.toml` run configuration: `junit` entries go to the Test Runner.
+    fn active_worktree_is_linked(&self) -> bool {
+        self.worktree_bar
+            .active_item()
+            .is_some_and(|item| !item.is_main_base)
+    }
+
+    fn port_config_for_project_run(
+        &self,
+        root: &Path,
+        worktree_id: Option<&kova_core::WorktreeId>,
+        script_name: Option<&str>,
+    ) -> Option<kova_core::PortOffsetConfig> {
+        let wt = worktree_id?;
+        let is_node = matches!(
+            BuildSystemKind::detect(root),
+            BuildSystemKind::React | BuildSystemKind::Node
+        );
+        if is_node && self.active_worktree_is_linked() {
+            let scripts = kova_core::parse_package_json_scripts(root);
+            let matched = script_name
+                .and_then(|name| scripts.iter().find(|s| s.name == name))
+                .or_else(|| {
+                    ["dev", "start"]
+                        .into_iter()
+                        .find_map(|name| scripts.iter().find(|s| s.name == name))
+                });
+            let is_dev = matched.is_some_and(|s| kova_core::is_dev_server_script(&s.name))
+                || script_name.is_some_and(kova_core::is_dev_server_script);
+            if is_dev {
+                let base_port =
+                    kova_core::detect_node_dev_base_port(root, matched.map(|s| s.command.as_str()));
+                return Some(
+                    kova_core::PortOffsetConfig::for_worktree(wt, Some(base_port))
+                        .with_port_env_var("PORT"),
+                );
+            }
+        }
+        Some(kova_core::PortOffsetConfig::for_worktree(wt, None))
+    }
+
+    /// Starts a Node.js / React `package.json` dev server script via [`ProjectRunRequest`] so it
+    /// gets worktree `PORT` offset isolation, `OutputPortMonitor` detection into the Status Bar,
+    /// and process-group `Stop` support (`KOVA-128`).
+    pub(super) fn run_node_script_as_project_run(
+        &mut self,
+        script: &str,
+        env: BTreeMap<String, String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(root) = self.project.root_owned() else {
+            return;
+        };
+        self.dock_layout.bottom_open = Some(DockToolId::Run);
+        if self.active_project_run_id.is_some() {
+            self.run_panel_shows_project = true;
+            self.set_notice(
+                StatusKind::Info,
+                "The project is already running: stop it (■ / ⌘F2) to restart".to_owned(),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let pending_saves = self.save_dirty_project_files(cx);
+        let pm = kova_core::NodePackageManager::detect(&root)
+            .unwrap_or(kova_core::NodePackageManager::Npm);
+        let label = format!("{} {script}", pm.command_name());
+
+        self.next_build_run_id += 1;
+        let run_id = self.next_build_run_id;
+        self.bottom_panel.clear_build_logs();
+        self.run_panel_shows_project = true;
+        self.run_scroll = ScrollHandle::new();
+        let active_wt = self.active_worktree_id();
+        let port_config = self.port_config_for_project_run(&root, active_wt.as_ref(), Some(script));
+        let request = ProjectRunRequest {
+            worktree_id: active_wt,
+            run_id,
+            project_root: root,
+            port_config,
+            script: Some(script.to_owned()),
+            env,
+            pending_saves,
+        };
+        if let Some(sink) = &self.project_run_sink {
+            self.active_project_run_id = Some(run_id);
+            self.project_run_status = Some(ProjectRunStatus::Running { label });
+            self.active_port_badge = None;
+            sink(request);
+        } else {
+            self.bottom_panel.append_build_log(
+                "No run executor attached: launch Kova via `kova <project-dir>`.",
+                BuildLogKind::Stderr,
+                None,
+            );
+            self.project_run_status = Some(ProjectRunStatus::Finished { exit_code: None });
+        }
+        self.sync_tab_bar_run_widget();
+        cx.notify();
+    }
+
+    /// Runs a `kova.toml` or auto-discovered `package.json` run configuration.
     fn run_configuration(&mut self, index: usize, cx: &mut Context<'_, Self>) {
         let Some(config) = self.run_configs.get(index).cloned() else {
             return;
@@ -2567,11 +2669,61 @@ impl WorkspaceShell {
             request.env.clone_from(&config.env);
             self.start_test_run(request, cx);
             self.last_run = Some(LastRunTarget::RunConfig(index));
+        } else if config.kind == RunConfigKind::NodeScript {
+            let script = config
+                .task
+                .as_deref()
+                .unwrap_or(&config.name)
+                .trim()
+                .to_owned();
+            self.last_run = Some(LastRunTarget::RunConfig(index));
+            if kova_core::is_dev_server_script(&script) {
+                self.run_node_script_as_project_run(&script, config.env, cx);
+                return;
+            }
+            let Some(root) = self.project.root_owned() else {
+                return;
+            };
+            let command = kova_core::build_tool_command(
+                &root,
+                kova_core::BuildToolKind::Node,
+                &script,
+                &kova_core::BuildCommandOptions::default(),
+            );
+            self.next_build_run_id = self.next_build_run_id.saturating_add(1);
+            let run_id = self.next_build_run_id;
+            let label = config.name.clone();
+            self.active_build_run_id = Some(run_id);
+            self.bottom_panel.clear_build_problems();
+            self.bottom_panel.start_build(label.clone());
+            self.dock_layout.bottom_open = Some(DockToolId::Run);
+            self.run_panel_shows_project = false;
+            let pending_saves = self.save_dirty_project_files(cx);
+            let request = BuildRunRequest {
+                worktree_id: self.active_worktree_id(),
+                run_id,
+                label,
+                project_root: Some(root),
+                env: config.env,
+                command: Some(command),
+                pending_saves,
+            };
+            if let Some(sink) = &self.build_sink {
+                sink(request);
+            } else {
+                self.bottom_panel.append_build_log(
+                    "No build runner attached",
+                    BuildLogKind::Stderr,
+                    None,
+                );
+                self.bottom_panel.finish_build(false, 0);
+                self.active_build_run_id = None;
+            }
         } else {
             self.last_run = Some(LastRunTarget::RunConfig(index));
             self.bottom_panel.append_build_log(
                 format!(
-                    "[kova.toml] {} ({}) — only `junit` run configurations execute in this build",
+                    "[kova.toml] {} ({}) — only `junit` and `node_script` run configurations execute in this build",
                     config.name,
                     config.summary()
                 ),
@@ -9890,14 +10042,28 @@ fn file_search_icon(file_name: &str) -> &'static str {
     }
 }
 
-/// Loads the shared run configurations of `root/kova.toml` (empty when the file is absent).
+/// Loads the shared run configurations of `root/kova.toml` merged with auto-discovered
+/// `package.json` scripts (empty when neither is present).
 fn load_run_configurations(root: &Path) -> Result<Vec<RunConfiguration>, String> {
-    ProjectConfigDocument::load_optional(root)
+    let mut configs = ProjectConfigDocument::load_optional(root)
         .map(|doc| {
             doc.map(|d| d.run_configurations().to_vec())
                 .unwrap_or_default()
         })
-        .map_err(|err| format!("kova.toml: {err}"))
+        .map_err(|err| format!("kova.toml: {err}"))?;
+    let scripts = kova_core::parse_package_json_scripts(root);
+    if !scripts.is_empty() {
+        let pm = kova_core::NodePackageManager::detect(root)
+            .unwrap_or(kova_core::NodePackageManager::Npm);
+        let pm_name = pm.command_name();
+        for script in scripts {
+            let name = format!("{pm_name} {}", script.name);
+            if !configs.iter().any(|existing| existing.name == name) {
+                configs.push(RunConfiguration::node_script(name, script.name));
+            }
+        }
+    }
+    Ok(configs)
 }
 
 /// Tool window label for a runner target (`OrderTest.creates` / `OrderTest`).
@@ -10570,5 +10736,37 @@ mod tests {
 
         left.remove_tab_state(notes);
         assert!(!left.markdown_modes.contains_key(&notes));
+    }
+
+    #[test]
+    fn load_run_configurations_auto_discovers_package_json_scripts_without_overwriting_kova_toml() {
+        let root = std::env::temp_dir().join(format!(
+            "kova-ui-pkg-scripts-run-configs-{}",
+            std::process::id()
+        ));
+        drop(std::fs::remove_dir_all(&root));
+        std::fs::create_dir_all(&root).expect("create tempdir");
+        std::fs::write(
+            root.join("package.json"),
+            r#"{
+                "name": "web",
+                "scripts": {
+                    "lint": "eslint .",
+                    "build": "vite build",
+                    "dev": "vite",
+                    "test": "vitest"
+                },
+                "dependencies": { "react": "^19.0.0" }
+            }"#,
+        )
+        .expect("write package.json");
+        std::fs::write(root.join("pnpm-lock.yaml"), "").expect("write pnpm lock");
+
+        let configs = load_run_configurations(&root).expect("load configs");
+        let names: Vec<&str> = configs.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["pnpm dev", "pnpm build", "pnpm test", "pnpm lint"]);
+        assert!(configs.iter().all(|c| c.kind == RunConfigKind::NodeScript));
+        assert_eq!(configs[0].task.as_deref(), Some("dev"));
+        std::fs::remove_dir_all(&root).expect("cleanup tempdir");
     }
 }

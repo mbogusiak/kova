@@ -45,6 +45,8 @@ pub enum RunConfigKind {
     MavenGoal,
     /// `JUnit` test suite or class target.
     Junit,
+    /// Node.js / React `package.json` script invocation.
+    NodeScript,
 }
 
 /// Shared project run configuration entry inside `kova.toml`.
@@ -53,7 +55,7 @@ pub enum RunConfigKind {
 pub struct RunConfiguration {
     /// Display name shown in the Run Configuration picker.
     pub name: String,
-    /// Runner kind (`java_main`, `spring_boot`, `gradle_task`, `maven_goal`, `junit`).
+    /// Runner kind (`java_main`, `spring_boot`, `gradle_task`, `maven_goal`, `junit`, `node_script`).
     pub kind: RunConfigKind,
     /// Fully qualified JVM main class (for `java_main` / `spring_boot` / `junit`).
     pub main_class: Option<String>,

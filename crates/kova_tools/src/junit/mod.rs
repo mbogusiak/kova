@@ -24,7 +24,7 @@ pub use model::{
 };
 pub use run_launch::{
     MainClassCandidate, RunEvent, RunKind, RunPlan, RunPlanError, RunStep, detect_run_label,
-    detect_run_plan, scan_main_classes,
+    detect_run_plan, detect_run_plan_with_port_offset, node_script_run_plan, scan_main_classes,
 };
 pub use stacktrace_parser::{
     StackFrame, TraceLine, parse_stack_frame, parse_stacktrace, stack_frames,

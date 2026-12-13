@@ -182,6 +182,10 @@ pub fn build_augmented_path(
         push_entry(home.join(".cargo").join("bin"));
     }
 
+    for node_dir in crate::node::discover_node_bin_dirs_with_path(home_dir, None) {
+        push_entry(node_dir);
+    }
+
     if cfg!(target_os = "macos") {
         for dir in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
             push_entry(PathBuf::from(dir));
