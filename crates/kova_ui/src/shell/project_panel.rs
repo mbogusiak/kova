@@ -14,13 +14,15 @@ use gpui::{
 };
 use kova_core::project::is_safe_relative_path;
 
-use super::{DOCK_HEADER_HEIGHT_PX, FILTER_BAR_HEIGHT_PX, Palette, WorkspaceShell, rgb_hex};
+use super::{DOCK_HEADER_HEIGHT_PX, FILTER_BAR_HEIGHT_PX, Palette, WorkspaceShell};
 use crate::controls::{ControlPalette, TextInputEvent, TextInputState};
 use crate::dock::project_icons::{
-    ProjectIconPalette, render_chevron, render_file_icon, render_folder_icon,
+    ProjectIconPalette, render_chevron, render_collapse_all_icon, render_expand_all_icon,
+    render_file_icon, render_folder_icon, render_header_chevron, render_hide_icon,
+    render_locate_file_icon, render_new_item_icon, render_options_icon,
 };
 use crate::dock::project_tree::{PROJECT_INDENT_PX, PROJECT_ROW_HEIGHT_PX, read_only_root_kind};
-use crate::dock::{FocusedRegion, ProjectNode, ProjectNodeKind, TreeActivation};
+use crate::dock::{DockToolId, FocusedRegion, ProjectNode, ProjectNodeKind, TreeActivation};
 use crate::document::StatusKind;
 use crate::theme::{KovaTheme, hsla_from_rgba};
 
@@ -539,7 +541,11 @@ impl WorkspaceShell {
             let inside = self
                 .project_options_bounds
                 .get()
-                .is_some_and(|b| b.contains(&event.position));
+                .is_some_and(|b| b.contains(&event.position))
+                || self
+                    .project_options_btn_bounds
+                    .get()
+                    .is_some_and(|b| b.contains(&event.position));
             if !inside {
                 self.close_project_options(cx);
             }
@@ -602,6 +608,14 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    pub(super) fn toggle_project_options(&mut self, cx: &mut Context<'_, Self>) {
+        self.project_options_open = !self.project_options_open;
+        if !self.project_options_open {
+            self.project_options_bounds.set(None);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn close_project_options(&mut self, cx: &mut Context<'_, Self>) {
         if self.project_options_open {
             self.project_options_open = false;
@@ -610,9 +624,20 @@ impl WorkspaceShell {
         }
     }
 
-    /// Renders the 256 px `Files (⌘1)` contextual left panel (`UI Spec §4.3`):
-    /// pinned collapsible `CHANGED IN THIS WORKTREE (N)` section on top, scrollable
-    /// `PROJECT STRUCTURE` tree below with a compact filter bar.
+    pub(super) fn hide_project_dock(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.project_options_open = false;
+        self.project_options_bounds.set(None);
+        self.new_item_modal.state_mut().close();
+        self.new_item_modal.clear_bounds();
+        if self.dock_layout.left_open == Some(DockToolId::Project) {
+            self.dock_layout
+                .toggle_tool(DockToolId::Project, self.active_pane);
+        }
+        self.focus_active_editor(window, cx);
+    }
+
+    /// Renders the `IntelliJ` New UI `Project` left dock (`Project ⌄` header, hover toolbar,
+    /// inline `+` modal, options popover, virtualized vector tree, and type-to-filter bar).
     pub(super) fn render_project_dock(
         &self,
         island: Stateful<Div>,
@@ -626,41 +651,21 @@ impl WorkspaceShell {
             (format!("⌕ {query}"), p.text_primary)
         };
 
-        let mut dock = island.relative();
+        let mut dock = island
+            .relative()
+            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                if this.project_dock_hovered != *hovered {
+                    this.project_dock_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            .child(self.render_project_header(p, cx));
 
         if self.new_item_modal.is_open() {
             dock = dock.child(self.render_new_item_modal_card(p, cx.global::<KovaTheme>(), cx));
         }
 
-        let mut structure_header = div()
-            .id("project-structure-header")
-            .h(px(26.0))
-            .px(px(10.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_between()
-            .border_b_1()
-            .border_color(p.border_subtle)
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_muted)
-                    .child("PROJECT STRUCTURE"),
-            );
-        if self.project.is_loading() {
-            structure_header = structure_header.child(
-                div()
-                    .text_size(px(10.0))
-                    .text_color(p.text_muted)
-                    .child("Loading…"),
-            );
-        }
-
         dock = dock
-            .child(self.render_pinned_changed_files(p, cx))
-            .child(structure_header)
             .child(
                 uniform_list(
                     "project-tree",
@@ -696,216 +701,132 @@ impl WorkspaceShell {
         dock
     }
 
-    fn render_pinned_changed_files(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
-        let theme = cx.global::<KovaTheme>();
-        let count = self.pinned_changed_files.changed_count();
-        let collapsed = self.pinned_changed_files.is_collapsed();
-        let selected = self.pinned_changed_files.selected_index();
-
-        let header = div()
-            .id("pinned-changed-files-header")
-            .h(px(26.0))
-            .px(px(10.0))
+    fn render_project_header(&self, p: Palette, cx: &Context<'_, Self>) -> Stateful<Div> {
+        let mut left = div()
+            .id("project-header-title")
             .flex()
             .items_center()
-            .justify_between()
+            .gap(px(5.0))
             .cursor_pointer()
-            .hover(move |s| s.bg(p.hover))
-            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                this.pinned_changed_files.toggle_collapsed();
-                cx.notify();
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.focus_dock(FocusedRegion::ProjectDock, window, cx);
             }))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_size(px(10.5))
+                    .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_muted)
-                    .child(if collapsed { "▸" } else { "▾" })
-                    .child(format!("CHANGED IN THIS WORKTREE ({count})")),
-            );
+                    .text_color(p.text_primary)
+                    .child("Project"),
+            )
+            .child(render_header_chevron(p.text_secondary));
 
-        let mut section = div()
+        if self.project.is_loading() {
+            left = left.child(
+                div()
+                    .ml(px(4.0))
+                    .text_size(px(10.5))
+                    .text_color(p.text_muted)
+                    .child("Loading…"),
+            );
+        }
+
+        div()
+            .id("project-dock-header")
+            .h(px(DOCK_HEADER_HEIGHT_PX))
+            .px(px(10.0))
+            .flex()
             .flex_none()
-            .w_full()
+            .items_center()
+            .justify_between()
             .border_b_1()
             .border_color(p.border_subtle)
-            .flex()
-            .flex_col()
-            .child(header);
-
-        if !collapsed {
-            if self.pinned_changed_files.is_empty() {
-                section = section.child(self.render_pinned_changed_empty_state(p, cx));
-            } else {
-                let mut list = div()
-                    .max_h(px(160.0))
-                    .w_full()
-                    .overflow_hidden()
-                    .px(px(6.0))
-                    .pb(px(4.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.0));
-                for (idx, entry) in self.pinned_changed_files.entries().iter().enumerate() {
-                    let stats = self.pinned_changed_files.line_stats_for(&entry.path);
-                    list = list.child(Self::render_pinned_changed_row(
-                        idx,
-                        entry,
-                        stats,
-                        selected == Some(idx),
-                        theme,
-                        p,
-                        cx,
-                    ));
-                }
-                section = section.child(list);
-            }
-        }
-
-        section
+            .child(left)
+            .child(self.render_project_toolbar(p, cx))
     }
 
-    fn render_pinned_changed_empty_state(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
-        let branch = self
-            .project_rail
-            .active_entry()
-            .map(|entry| entry.active_worktree.as_str())
-            .filter(|b| !b.is_empty())
-            .unwrap_or("main");
-        let empty_msg = format!("No local changes on {branch}");
-        let new_task_shortcut = if cfg!(target_os = "macos") {
-            "+ New Worktree (⌘N)"
+    fn render_project_toolbar(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
+        let toolbar_active =
+            self.project_dock_hovered || self.new_item_modal.is_open() || self.project_options_open;
+        let icon_color = if toolbar_active {
+            p.text_secondary
         } else {
-            "+ New Worktree (Ctrl+N)"
+            let mut muted = p.text_muted;
+            muted.a *= 0.55;
+            muted
         };
-        div()
-            .w_full()
-            .px(px(10.0))
-            .pt(px(2.0))
-            .pb(px(8.0))
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(p.text_muted)
-                    .child(empty_msg),
-            )
-            .child(
-                div()
-                    .id("pinned-changed-new-task-link")
-                    .w_full()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb_hex(0x60_A5_FA))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(rgb_hex(0x93_C5_FD)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                        this.open_new_task_modal(cx);
-                    }))
-                    .child(new_task_shortcut),
-            )
-    }
 
-    fn render_pinned_changed_row(
-        idx: usize,
-        entry: &kova_tools::git::FileStatus,
-        line_stats: Option<(usize, usize)>,
-        is_selected: bool,
-        theme: &KovaTheme,
-        p: Palette,
-        cx: &Context<'_, Self>,
-    ) -> Stateful<Div> {
-        let status = theme.status();
-        let kind = entry.display_kind();
-        let (code, kind_color) = match kind {
-            kova_tools::git::ChangeKind::Added | kova_tools::git::ChangeKind::Untracked => {
-                ("A", hsla_from_rgba(status.ready_running_connected_add))
-            }
-            kova_tools::git::ChangeKind::Modified | kova_tools::git::ChangeKind::Renamed => {
-                ("M", hsla_from_rgba(status.working_modified_active_tool))
-            }
-            kova_tools::git::ChangeKind::Deleted | kova_tools::git::ChangeKind::Conflicted => (
-                "D",
-                hsla_from_rgba(status.error_breakpoint_destruction_prod),
-            ),
+        let action_btn = |id: &'static str| {
+            div()
+                .id(id)
+                .relative()
+                .w(px(22.0))
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.hover))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };
-        let add_color = hsla_from_rgba(status.ready_running_connected_add);
-        let del_color = hsla_from_rgba(status.error_breakpoint_destruction_prod);
-        let rel_path = entry.path.clone();
-        let rel_diff = entry.path.clone();
-        let mut row = div()
-            .id(SharedString::from(format!("pinned-changed-{idx}")))
-            .h(px(22.0))
-            .w_full()
-            .px(px(6.0))
-            .rounded(px(4.0))
+
+        let new_btn_bounds = Rc::clone(&self.new_item_modal.trigger_bounds);
+        let options_btn_bounds = Rc::clone(&self.project_options_btn_bounds);
+
+        div()
             .flex()
             .items_center()
-            .gap(px(6.0))
-            .cursor_pointer()
-            .hover(move |s| s.bg(p.hover))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.pinned_changed_files.select_index(idx);
-                this.open_path(Path::new(&rel_path), None, window, cx);
-            }));
-        if is_selected {
-            row = row.bg(p.active);
-        }
-        row = row
+            .gap(px(2.0))
+            .opacity(if toolbar_active { 1.0 } else { 0.42 })
             .child(
-                div()
-                    .w(px(11.0))
-                    .flex_none()
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(kind_color)
-                    .child(code),
+                action_btn("project-btn-new")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        if this.new_item_modal.is_open() {
+                            this.close_new_item_modal(true, window, cx);
+                        } else {
+                            this.open_new_item_modal(NewEntryKind::File, window, cx);
+                        }
+                    }))
+                    .child(track_bounds(new_btn_bounds))
+                    .child(render_new_item_icon(icon_color)),
+            )
+            .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(p.border_subtle))
+            .child(
+                action_btn("project-btn-locate")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.select_opened_file_in_tree(Some(window), cx);
+                    }))
+                    .child(render_locate_file_icon(icon_color)),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px(11.5))
-                    .text_color(p.text_primary)
-                    .child(entry.path.clone()),
-            );
-
-        if let Some((added, deleted)) = line_stats {
-            row = row.child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(3.0))
-                    .text_size(px(10.0))
-                    .child(div().text_color(add_color).child(format!("+{added}")))
-                    .child(div().text_color(del_color).child(format!("-{deleted}"))),
-            );
-        }
-
-        row.child(
-            div()
-                .id(SharedString::from(format!("pinned-changed-diff-{idx}")))
-                .flex_none()
-                .px(px(4.0))
-                .rounded(px(3.0))
-                .text_size(px(10.0))
-                .text_color(p.text_muted)
-                .hover(move |s| s.bg(p.active).text_color(p.text_primary))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.pinned_changed_files.select_index(idx);
-                    this.open_changes_for(&rel_diff, window, cx);
-                }))
-                .child("Diff"),
-        )
+                action_btn("project-btn-expand-all")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.expand_all_project_tree(cx);
+                    }))
+                    .child(render_expand_all_icon(icon_color)),
+            )
+            .child(
+                action_btn("project-btn-collapse-all")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.collapse_all_project_tree(cx);
+                    }))
+                    .child(render_collapse_all_icon(icon_color)),
+            )
+            .child(
+                action_btn("project-btn-options")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.toggle_project_options(cx);
+                    }))
+                    .child(track_bounds(options_btn_bounds))
+                    .child(render_options_icon(icon_color)),
+            )
+            .child(
+                action_btn("project-btn-hide")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.hide_project_dock(window, cx);
+                    }))
+                    .child(render_hide_icon(icon_color)),
+            )
     }
 
     #[allow(
