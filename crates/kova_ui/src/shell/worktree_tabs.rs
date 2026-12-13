@@ -26,8 +26,9 @@ use super::{
 use crate::database::DatabaseResultsModel;
 use crate::debugger::DebuggerModel;
 use crate::dock::{
-    BottomPanelModel, PaneId, RunDebugWidgetAction, SplitTree, TabBarRunContext,
-    TabBarRunWidgetModel, render_run_play_icon, render_stop_icon,
+    BottomPanelModel, LspStatusState, PaneId, PullMainState, RunDebugWidgetAction, SplitTree,
+    StatusBarPortState, TabBarRunContext, TabBarRunWidgetModel, render_run_play_icon,
+    render_stop_icon,
 };
 use crate::document::DocumentState;
 use crate::editor::shared::SharedBuffer;
@@ -57,6 +58,7 @@ pub(super) struct WorktreeLiveSnapshot {
     pub(super) active_project_run_id: Option<u64>,
     pub(super) project_run_status: Option<ProjectRunStatus>,
     pub(super) active_port_badge: Option<kova_core::WorktreePortBadge>,
+    pub(super) lsp_status: LspStatusState,
     pub(super) run_panel_shows_project: bool,
     pub(super) last_test_run: Option<LastTestRun>,
 }
@@ -183,6 +185,7 @@ impl WorkspaceShell {
             self.active_project_run_id = restored.active_project_run_id;
             self.project_run_status = restored.project_run_status;
             self.active_port_badge = restored.active_port_badge;
+            self.status_bar.lsp_status = restored.lsp_status;
             self.run_panel_shows_project = restored.run_panel_shows_project;
             self.last_test_run = restored.last_test_run;
         } else {
@@ -207,11 +210,17 @@ impl WorkspaceShell {
             self.active_project_run_id = None;
             self.project_run_status = None;
             self.active_port_badge = None;
+            self.status_bar.lsp_status = LspStatusState::none();
             self.run_panel_shows_project = false;
             self.last_test_run = None;
         }
 
-        self.active_worktree = Some(next_key);
+        let project_changed = self
+            .active_worktree
+            .as_ref()
+            .is_none_or(|prev| prev.project_id != next_key.project_id);
+        self.active_worktree = Some(next_key.clone());
+        self.sync_status_bar_for_active_worktree(next_key, &active.worktree_root, project_changed);
         self.project.set_root(&active.worktree_root);
         self.switch_worktree_git_and_files(active, cx);
         self.project_run_label.borrow_mut().take();
@@ -230,6 +239,31 @@ impl WorkspaceShell {
         self.refresh_analysis(Duration::ZERO, cx);
         self.focus_active_editor(window, cx);
         cx.notify();
+    }
+
+    fn sync_status_bar_for_active_worktree(
+        &mut self,
+        next_key: WorktreeContextKey,
+        worktree_root: &Path,
+        project_changed: bool,
+    ) {
+        self.pull_main_task = None;
+        let active_slot = self
+            .worktree_bar
+            .items()
+            .iter()
+            .find(|item| item.worktree_id == next_key.worktree_id)
+            .map_or(super::WorktreeAccentSlot::Main, |item| item.accent);
+        self.status_bar.context = Some(next_key);
+        self.status_bar.worktree_path = Some(worktree_root.to_path_buf());
+        self.status_bar.worktree_slot = active_slot;
+        self.status_bar.pull_main_state = PullMainState::Idle;
+        self.status_bar.port_state =
+            StatusBarPortState::from_badge(self.active_port_badge.as_ref());
+        if project_changed {
+            self.status_bar.project_health = crate::dock::ProjectHealthStatus::Active;
+            self.status_bar.active_project_ram_mb = None;
+        }
     }
 
     fn snapshot_outgoing_worktree(&mut self, prev_key: WorktreeContextKey) {
@@ -256,6 +290,7 @@ impl WorkspaceShell {
             active_project_run_id: self.active_project_run_id.take(),
             project_run_status: self.project_run_status.take(),
             active_port_badge: self.active_port_badge.take(),
+            lsp_status: std::mem::take(&mut self.status_bar.lsp_status),
             run_panel_shows_project: std::mem::take(&mut self.run_panel_shows_project),
             last_test_run: self.last_test_run.take(),
         };

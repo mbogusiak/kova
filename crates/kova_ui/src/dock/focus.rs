@@ -16,8 +16,8 @@ pub type LayoutRect = PaneRect;
 pub const TITLEBAR_HEIGHT_PX: f32 = 36.0;
 /// Fixed single-row height of the project worktree top bar in logical pixels (`KOVA-097`).
 pub const WORKTREE_BAR_HEIGHT_PX: f32 = 44.0;
-/// Height of the status bar island in logical pixels.
-pub const STATUSBAR_HEIGHT_PX: f32 = 28.0;
+/// Height of the single-row status bar island in logical pixels (`KOVA-113`).
+pub const STATUSBAR_HEIGHT_PX: f32 = 26.0;
 /// Width of the left Project Rail in logical pixels (`48 px`, `KOVA-096`).
 pub const LEFT_STRIPE_WIDTH_PX: f32 = PROJECT_RAIL_WIDTH_PX;
 /// Width of the right tool window stripe (`0 px` — removed in `KOVA-096`).
