@@ -594,3 +594,48 @@ fn staged_diff_summary_respects_size_limit_and_lists_staged_paths() {
     assert_ne!(bounded, "");
     assert_eq!(repo.staged_diff_summary(0).unwrap(), "");
 }
+
+#[test]
+fn list_worktree_roots_returns_main_first_and_skips_prunable_without_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let main_root = dir.path().join("repo-main");
+    let wt1_path = dir.path().join("wt-alpha");
+    let wt2_path = dir.path().join("wt-beta");
+
+    let main_repo = init_main_repo(&main_root);
+    let wt1 = main_repo
+        .add_worktree(&WorktreeAddRequest {
+            target_path: wt1_path,
+            branch_spec: WorktreeBranchSpec::NewBranch {
+                branch: "feat/alpha".to_owned(),
+                base: Some("main".to_owned()),
+            },
+        })
+        .unwrap();
+    let wt2 = main_repo
+        .add_worktree(&WorktreeAddRequest {
+            target_path: wt2_path,
+            branch_spec: WorktreeBranchSpec::NewBranch {
+                branch: "feat/beta".to_owned(),
+                base: Some("main".to_owned()),
+            },
+        })
+        .unwrap();
+
+    // Remove wt2's physical directory so Git marks it prunable; list_worktree_roots must skip it.
+    fs::remove_dir_all(&wt2.root).unwrap();
+
+    let from_main = main_repo.list_worktree_roots().unwrap();
+    assert_eq!(
+        from_main,
+        vec![main_repo.workdir().to_path_buf(), wt1.root.clone()]
+    );
+
+    // Calling from a linked worktree must still return main BASE at index 0.
+    let linked_repo = GitRepository::discover(&wt1.root).unwrap();
+    let from_linked = linked_repo.list_worktree_roots().unwrap();
+    assert_eq!(
+        from_linked,
+        vec![main_repo.workdir().to_path_buf(), wt1.root]
+    );
+}

@@ -20,15 +20,16 @@ use kova_core::{
     QueryConsoleState, WorktreeContextKey, WorktreeId,
 };
 
+use super::build_tools::BuildToolsState;
 use super::{
     LastRunTarget, LastTestRun, Palette, PaneState, ProjectRunStatus, WorkspaceShell, play_target,
 };
 use crate::database::DatabaseResultsModel;
 use crate::debugger::DebuggerModel;
 use crate::dock::{
-    BottomPanelModel, DockToolId, LspStatusState, PaneId, PullMainState, RunDebugWidgetAction,
-    SplitTree, StatusBarPortState, TabBarRunContext, TabBarRunWidgetModel, render_run_play_icon,
-    render_stop_icon, render_tool_icon,
+    BottomPanelModel, DockToolId, LspStatusState, PaneId, ProjectTreeModel, PullMainState,
+    RunDebugWidgetAction, SplitTree, StatusBarPortState, TabBarRunContext, TabBarRunWidgetModel,
+    render_run_play_icon, render_stop_icon, render_tool_icon,
 };
 use crate::document::DocumentState;
 use crate::editor::shared::SharedBuffer;
@@ -61,6 +62,9 @@ pub(super) struct WorktreeLiveSnapshot {
     pub(super) lsp_status: LspStatusState,
     pub(super) run_panel_shows_project: bool,
     pub(super) last_test_run: Option<LastTestRun>,
+    pub(super) project_tree: ProjectTreeModel,
+    pub(super) git_branch: String,
+    pub(super) build_tools: BuildToolsState,
 }
 
 impl WorkspaceShell {
@@ -165,55 +169,7 @@ impl WorkspaceShell {
         }
 
         // Restore incoming worktree state or start a clean single-pane editor workspace.
-        if let Some(restored) = self.worktree_snapshots.remove(&next_key) {
-            self.split_tree = restored.split_tree;
-            self.panes = restored.panes;
-            self.active_pane = restored.active_pane;
-            self.documents = restored.documents;
-            self.doc_states = restored.doc_states;
-            self.read_only_docs = restored.read_only_docs;
-            self.query_consoles = restored.query_consoles;
-            self.db_results = restored.db_results;
-            self.db_export_menu_open = restored.db_export_menu_open;
-            self.document_modes = restored.document_modes;
-            self.run_configs = restored.run_configs;
-            self.last_run = restored.last_run;
-            self.bottom_panel = restored.bottom_panel;
-            self.test_runner = restored.test_runner;
-            self.debugger = restored.debugger;
-            self.active_build_run_id = restored.active_build_run_id;
-            self.active_project_run_id = restored.active_project_run_id;
-            self.project_run_status = restored.project_run_status;
-            self.active_port_badge = restored.active_port_badge;
-            self.status_bar.lsp_status = restored.lsp_status;
-            self.run_panel_shows_project = restored.run_panel_shows_project;
-            self.last_test_run = restored.last_test_run;
-        } else {
-            let root_pane = PaneId(1);
-            self.split_tree = SplitTree::new(root_pane);
-            self.panes.clear();
-            self.panes.insert(root_pane, PaneState::new(root_pane));
-            self.active_pane = root_pane;
-            self.documents.clear();
-            self.doc_states.clear();
-            self.read_only_docs.clear();
-            self.query_consoles.clear();
-            self.db_results = DatabaseResultsModel::new();
-            self.db_export_menu_open = false;
-            self.document_modes.clear();
-            self.run_configs.clear();
-            self.last_run = None;
-            self.bottom_panel = BottomPanelModel::default();
-            self.test_runner = TestRunnerModel::default();
-            self.debugger = DebuggerModel::default();
-            self.active_build_run_id = None;
-            self.active_project_run_id = None;
-            self.project_run_status = None;
-            self.active_port_badge = None;
-            self.status_bar.lsp_status = LspStatusState::none();
-            self.run_panel_shows_project = false;
-            self.last_test_run = None;
-        }
+        let restored_tree = self.restore_or_reset_worktree_snapshot(&next_key);
 
         let project_changed = self
             .active_worktree
@@ -224,7 +180,7 @@ impl WorkspaceShell {
         self.sync_status_bar_for_active_worktree(next_key, &active.worktree_root, project_changed);
         self.project.set_root(&active.worktree_root);
         self.sync_project_rail();
-        self.switch_worktree_git_and_files(active, cx);
+        self.switch_worktree_git_and_files(active, restored_tree, cx);
         self.project_run_label.borrow_mut().take();
         self.close_completion_popup(cx);
         self.close_hover_doc(cx);
@@ -268,6 +224,65 @@ impl WorkspaceShell {
         }
     }
 
+    fn restore_or_reset_worktree_snapshot(&mut self, next_key: &WorktreeContextKey) -> bool {
+        if let Some(restored) = self.worktree_snapshots.remove(next_key) {
+            self.split_tree = restored.split_tree;
+            self.panes = restored.panes;
+            self.active_pane = restored.active_pane;
+            self.documents = restored.documents;
+            self.doc_states = restored.doc_states;
+            self.read_only_docs = restored.read_only_docs;
+            self.query_consoles = restored.query_consoles;
+            self.db_results = restored.db_results;
+            self.db_export_menu_open = restored.db_export_menu_open;
+            self.document_modes = restored.document_modes;
+            self.run_configs = restored.run_configs;
+            self.last_run = restored.last_run;
+            self.bottom_panel = restored.bottom_panel;
+            self.test_runner = restored.test_runner;
+            self.debugger = restored.debugger;
+            self.active_build_run_id = restored.active_build_run_id;
+            self.active_project_run_id = restored.active_project_run_id;
+            self.project_run_status = restored.project_run_status;
+            self.active_port_badge = restored.active_port_badge;
+            self.status_bar.lsp_status = restored.lsp_status;
+            self.run_panel_shows_project = restored.run_panel_shows_project;
+            self.last_test_run = restored.last_test_run;
+            self.project_tree = restored.project_tree;
+            self.status_bar.git_branch = restored.git_branch;
+            self.build_tools = restored.build_tools;
+            return self.project_tree.node_count() > 0;
+        }
+        let root_pane = PaneId(1);
+        self.split_tree = SplitTree::new(root_pane);
+        self.panes.clear();
+        self.panes.insert(root_pane, PaneState::new(root_pane));
+        self.active_pane = root_pane;
+        self.documents.clear();
+        self.doc_states.clear();
+        self.read_only_docs.clear();
+        self.query_consoles.clear();
+        self.db_results = DatabaseResultsModel::new();
+        self.db_export_menu_open = false;
+        self.document_modes.clear();
+        self.run_configs.clear();
+        self.last_run = None;
+        self.bottom_panel = BottomPanelModel::default();
+        self.test_runner = TestRunnerModel::default();
+        self.debugger = DebuggerModel::default();
+        self.active_build_run_id = None;
+        self.active_project_run_id = None;
+        self.project_run_status = None;
+        self.active_port_badge = None;
+        self.status_bar.lsp_status = LspStatusState::none();
+        self.run_panel_shows_project = false;
+        self.last_test_run = None;
+        self.project_tree = ProjectTreeModel::default();
+        self.status_bar.git_branch.clear();
+        self.build_tools = BuildToolsState::default();
+        false
+    }
+
     fn snapshot_outgoing_worktree(&mut self, prev_key: WorktreeContextKey) {
         let root_pane = PaneId(1);
         let mut fresh_panes = HashMap::new();
@@ -295,6 +310,9 @@ impl WorkspaceShell {
             lsp_status: std::mem::take(&mut self.status_bar.lsp_status),
             run_panel_shows_project: std::mem::take(&mut self.run_panel_shows_project),
             last_test_run: self.last_test_run.take(),
+            project_tree: std::mem::take(&mut self.project_tree),
+            git_branch: std::mem::take(&mut self.status_bar.git_branch),
+            build_tools: std::mem::take(&mut self.build_tools),
         };
         self.worktree_snapshots.insert(prev_key, snapshot);
     }

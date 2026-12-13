@@ -377,6 +377,15 @@ pub enum ProcessEvent {
         /// Command emitted by Batch Review (`HandoffToAgent`).
         command: BatchReviewHostCommand,
     },
+    /// Background Git worktree status refresh completed off the UI thread (`KOVA-123`).
+    WorktreeBarRefreshed {
+        /// Owning project identity.
+        project_id: kova_core::ProjectId,
+        /// Owning project root used to locate the target window.
+        project_root: PathBuf,
+        /// Fresh Git worktree entries collected on a blocking worker thread.
+        entries: Vec<kova_tools::git::WorktreeEntry>,
+    },
 }
 
 /// One registered workspace window and its dedicated event channel (`KOVA-054`).
@@ -1243,6 +1252,11 @@ fn handle_process_event(event: ProcessEvent, cx: &mut App) {
             source_window,
             command,
         } => handle_batch_review_host_command(source_window, command, cx),
+        ProcessEvent::WorktreeBarRefreshed {
+            project_id,
+            project_root,
+            entries,
+        } => handle_worktree_bar_refreshed(&project_id, &project_root, entries, cx),
     }
 }
 
@@ -1686,16 +1700,22 @@ fn handle_worktree_host_command(
     };
 
     match outcome {
-        Ok(
-            worktree_ui::WorktreeUiDispatchOutcome::Activated {
-                active,
-                bar_snapshot,
+        Ok(worktree_ui::WorktreeUiDispatchOutcome::Activated {
+            active,
+            bar_snapshot,
+        }) => {
+            if let Some(window) = target_window_for(&active.project_root, cx) {
+                drop(window.update(cx, |shell, window, cx| {
+                    shell.activate_worktree_context(&active, window, cx);
+                    shell.apply_worktree_bar_snapshot(bar_snapshot, cx);
+                }));
             }
-            | worktree_ui::WorktreeUiDispatchOutcome::WorktreeCreated {
-                active,
-                bar_snapshot,
-            },
-        ) => {
+            spawn_worktree_bar_refresh(active.project_id, active.project_root, cx);
+        }
+        Ok(worktree_ui::WorktreeUiDispatchOutcome::WorktreeCreated {
+            active,
+            bar_snapshot,
+        }) => {
             if let Some(window) = target_window_for(&active.project_root, cx) {
                 drop(window.update(cx, |shell, window, cx| {
                     shell.activate_worktree_context(&active, window, cx);
@@ -1756,6 +1776,46 @@ fn handle_worktree_host_command(
     }
 
     broadcast_blocked_queue_snapshot(&blocked_snapshot, cx);
+}
+
+fn handle_worktree_bar_refreshed(
+    project_id: &kova_core::ProjectId,
+    project_root: &Path,
+    entries: Vec<kova_tools::git::WorktreeEntry>,
+    cx: &mut App,
+) {
+    let snapshot = cx
+        .global_mut::<AppHostState>()
+        .worktree_coordinator
+        .apply_refreshed_worktree_entries(project_id, entries)
+        .ok();
+    if let Some(snapshot) = snapshot
+        && let Some(window) = find_window_by_project_root(project_root, cx)
+    {
+        drop(window.update(cx, |shell, _, cx| {
+            shell.apply_worktree_bar_snapshot(snapshot, cx);
+        }));
+    }
+}
+
+fn spawn_worktree_bar_refresh(project_id: kova_core::ProjectId, project_root: PathBuf, cx: &App) {
+    let (runtime, process_tx) = {
+        let host = cx.global::<AppHostState>();
+        (host.runtime.clone(), host.process_tx.clone())
+    };
+    drop(runtime.spawn_blocking(move || {
+        let Ok(repo) = kova_tools::git::GitRepository::discover(&project_root) else {
+            return;
+        };
+        let Ok(entries) = repo.list_worktrees() else {
+            return;
+        };
+        drop(process_tx.send(ProcessEvent::WorktreeBarRefreshed {
+            project_id,
+            project_root,
+            entries,
+        }));
+    }));
 }
 
 fn handle_window_project_changed(window_id: WindowId, root: &Path, cx: &mut App) {

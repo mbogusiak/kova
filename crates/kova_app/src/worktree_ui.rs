@@ -19,8 +19,8 @@ use kova_core::{
     WorktreeId, project_display_name,
 };
 use kova_tools::git::{
-    GitError, GitRepository, WorktreeAddRequest, WorktreeBranchSpec, WorktreeRemoveOptions,
-    WorktreeRole,
+    GitError, GitRepository, WorktreeAddRequest, WorktreeBranchSpec, WorktreeEntry,
+    WorktreeRemoveOptions, WorktreeRole,
 };
 use kova_tools::herdr::{
     AgentProviderKind, AgentProviderSpec, BlockedKind, SessionAvailability, SessionId, SessionKind,
@@ -38,9 +38,7 @@ use crate::agent_handoff::{
     AgentHandoffDelivery, AgentHandoffError, resolve_active_worktree_agent,
 };
 use crate::herdr::{HerdrCommand, HerdrEvent, HerdrHostService};
-use crate::worktree::{
-    WorktreeLifecycleError, create_task_worktree, list_managed_worktrees, remove_task_worktree,
-};
+use crate::worktree::{WorktreeLifecycleError, create_task_worktree, remove_task_worktree};
 
 /// Errors returned by [`WorktreeUiCoordinator`] when handling a [`WorktreeHostCommand`].
 #[derive(Debug, thiserror::Error)]
@@ -221,6 +219,7 @@ pub struct WorktreeUiCoordinator {
     project_names: BTreeMap<ProjectId, String>,
     worktree_branches: BTreeMap<(ProjectId, WorktreeId), String>,
     launch_configs: BTreeMap<(ProjectId, WorktreeId), WorktreeLaunchConfig>,
+    cached_bar_snapshots: BTreeMap<ProjectId, WorktreeBarSnapshot>,
     herdr: Option<HerdrHostService>,
 }
 
@@ -239,8 +238,15 @@ impl WorktreeUiCoordinator {
             project_names,
             worktree_branches: BTreeMap::new(),
             launch_configs: BTreeMap::new(),
+            cached_bar_snapshots: BTreeMap::new(),
             herdr: None,
         }
+    }
+
+    /// Returns the last cached [`WorktreeBarSnapshot`] for `project_id`, if any (`KOVA-123`).
+    #[must_use]
+    pub fn cached_bar_snapshot(&self, project_id: &ProjectId) -> Option<&WorktreeBarSnapshot> {
+        self.cached_bar_snapshots.get(project_id)
     }
 
     /// Returns the validated [`WorktreeLaunchConfig`] stored for `(project_id, worktree_id)`,
@@ -310,16 +316,13 @@ impl WorktreeUiCoordinator {
         let Ok(repo) = GitRepository::discover(&project_root) else {
             return;
         };
-        let Ok(entries) = repo.list_worktrees() else {
+        let Ok(roots) = repo.list_worktree_roots() else {
             return;
         };
-        for entry in entries {
-            if entry.is_prunable || !entry.root.is_dir() {
-                continue;
-            }
+        for root in roots {
             drop(
                 self.contexts
-                    .register_worktree(project_id, &entry.root, &self.paths),
+                    .register_worktree(project_id, &root, &self.paths),
             );
         }
     }
@@ -367,7 +370,8 @@ impl WorktreeUiCoordinator {
     }
 
     /// Builds a per-project [`WorktreeBarSnapshot`] combining Git worktrees (`KOVA-094`) with
-    /// Herdr session states (`KOVA-102`).
+    /// Herdr session states (`KOVA-102`), registering any newly discovered live worktrees and
+    /// updating the per-project snapshot cache (`KOVA-123`).
     ///
     /// # Errors
     /// Returns [`WorktreeUiError`] when the project is unknown or Git discovery/listing fails.
@@ -375,25 +379,65 @@ impl WorktreeUiCoordinator {
         &mut self,
         project_id: &ProjectId,
     ) -> Result<WorktreeBarSnapshot, WorktreeUiError> {
-        self.sync_discovered_worktrees(project_id);
-        let project = self.contexts.projects.get(project_id).ok_or_else(|| {
-            ProjectError::InvalidWorkspaceContext {
+        let project_root = self
+            .contexts
+            .projects
+            .get(project_id)
+            .ok_or_else(|| ProjectError::InvalidWorkspaceContext {
                 message: format!("project `{project_id}` is not registered"),
-            }
-        })?;
-        let project_root = project.root.clone();
-        let main_wt_id = project.main_worktree_id()?;
+            })?
+            .root
+            .clone();
         let repo = GitRepository::discover(&project_root)?;
-        let managed = list_managed_worktrees(&repo, &self.contexts, project_id, &self.paths)?;
+        let entries = repo.list_worktrees()?;
+        self.apply_refreshed_worktree_entries(project_id, entries)
+    }
 
-        let mut items = Vec::with_capacity(managed.len());
+    /// Rebuilds and caches the [`WorktreeBarSnapshot`] for `project_id` from pre-fetched
+    /// [`WorktreeEntry`] values (for example from a background `git worktree list` refresh in
+    /// `KOVA-123`) without blocking on Git I/O.
+    ///
+    /// Always binds `active_worktree_id` to the coordinator's current active context so concurrent
+    /// switches never race with stale background refreshes.
+    ///
+    /// # Errors
+    /// Returns [`WorktreeUiError`] when `project_id` is not registered or worktree ID derivation
+    /// fails.
+    pub fn apply_refreshed_worktree_entries(
+        &mut self,
+        project_id: &ProjectId,
+        entries: Vec<WorktreeEntry>,
+    ) -> Result<WorktreeBarSnapshot, WorktreeUiError> {
+        let main_wt_id = self
+            .contexts
+            .projects
+            .get(project_id)
+            .ok_or_else(|| ProjectError::InvalidWorkspaceContext {
+                message: format!("project `{project_id}` is not registered"),
+            })?
+            .main_worktree_id()?;
+
+        let mut items = Vec::with_capacity(entries.len());
         let mut linked_idx = 0usize;
 
-        for entry in managed {
-            let Some(worktree_id) = entry.worktree_id else {
+        for entry in entries {
+            if entry.is_prunable || !entry.root.is_dir() {
                 continue;
-            };
-            let is_main_base = entry.entry.role == WorktreeRole::MainBase;
+            }
+            let worktree_id = WorktreeId::from_root(&entry.root, &self.paths)?;
+            let is_registered = self
+                .contexts
+                .projects
+                .get(project_id)
+                .is_some_and(|project| project.worktrees.contains_key(&worktree_id));
+            if !is_registered {
+                drop(
+                    self.contexts
+                        .register_worktree(project_id, &entry.root, &self.paths),
+                );
+            }
+
+            let is_main_base = entry.role == WorktreeRole::MainBase;
             let accent = if is_main_base {
                 WorktreeAccentSlot::Main
             } else {
@@ -401,10 +445,9 @@ impl WorktreeUiCoordinator {
                 linked_idx += 1;
                 slot
             };
-            let branch = entry.entry.branch().map_or_else(
+            let branch = entry.branch().map_or_else(
                 || {
                     entry
-                        .entry
                         .head_oid
                         .as_deref()
                         .map_or_else(|| "HEAD".to_owned(), |oid| oid.chars().take(7).collect())
@@ -420,7 +463,7 @@ impl WorktreeUiCoordinator {
                 .map_or(&[][..], Vec::as_slice);
             let (agent_glyph, status, has_running_agent) = summarize_sessions(sessions);
 
-            let (changed_count, is_dirty, dirty_preview) = match &entry.entry.status {
+            let (changed_count, is_dirty, dirty_preview) = match &entry.status {
                 Some(st) => (
                     st.dirty_paths.len(),
                     !st.is_clean,
@@ -443,9 +486,9 @@ impl WorktreeUiCoordinator {
                 status,
                 changed_count,
                 is_dirty,
-                is_locked: entry.entry.is_locked,
+                is_locked: entry.is_locked,
                 has_running_agent,
-                root_path: Some(entry.entry.root),
+                root_path: Some(entry.root),
                 dirty_preview,
             });
         }
@@ -457,11 +500,14 @@ impl WorktreeUiCoordinator {
             .filter(|active| &active.project_id == project_id)
             .map_or(main_wt_id, |active| active.worktree_id.clone());
 
-        Ok(WorktreeBarSnapshot {
+        let snapshot = WorktreeBarSnapshot {
             project_id: project_id.clone(),
             active_worktree_id,
             items,
-        })
+        };
+        self.cached_bar_snapshots
+            .insert(project_id.clone(), snapshot.clone());
+        Ok(snapshot)
     }
 
     /// Builds the global cross-project [`BlockedQueueSnapshot`] from all cached Herdr sessions.
@@ -535,13 +581,26 @@ impl WorktreeUiCoordinator {
                 project_id,
                 worktree_id,
             } => {
-                self.sync_discovered_worktrees(&project_id);
+                let needs_sync = self
+                    .contexts
+                    .projects
+                    .get(&project_id)
+                    .is_none_or(|project| !project.worktrees.contains_key(&worktree_id));
+                if needs_sync {
+                    self.sync_discovered_worktrees(&project_id);
+                }
                 let active = self
                     .contexts
                     .activate(&self.paths, &project_id, &worktree_id)?
                     .clone();
                 self.notify_herdr_switch(&active);
-                let bar_snapshot = self.build_worktree_bar_snapshot(&project_id)?;
+                let bar_snapshot =
+                    if let Some(cached) = self.cached_bar_snapshots.get_mut(&project_id) {
+                        cached.active_worktree_id = active.worktree_id.clone();
+                        cached.clone()
+                    } else {
+                        self.build_worktree_bar_snapshot(&project_id)?
+                    };
                 Ok(WorktreeUiDispatchOutcome::Activated {
                     active,
                     bar_snapshot,
