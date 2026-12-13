@@ -2076,6 +2076,8 @@ impl WorkspaceShell {
             BuildSystemKind::Cargo => "Cargo",
             BuildSystemKind::Flutter => "Flutter",
             BuildSystemKind::Dart => "Dart",
+            BuildSystemKind::React => "React",
+            BuildSystemKind::Node => "Node",
             BuildSystemKind::Mixed => "Gradle / Maven",
             BuildSystemKind::Unknown => self.project.name(),
         };

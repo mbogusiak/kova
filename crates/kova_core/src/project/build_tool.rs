@@ -92,6 +92,8 @@ pub fn detect_build_tool(root: &Path) -> Option<BuildToolKind> {
         BuildSystemKind::Cargo
         | BuildSystemKind::Flutter
         | BuildSystemKind::Dart
+        | BuildSystemKind::React
+        | BuildSystemKind::Node
         | BuildSystemKind::Unknown => None,
     }
 }

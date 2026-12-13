@@ -21,6 +21,10 @@ const IGNORED_DIRS: &[&str] = &[
     ".gradle",
     "out",
     "node_modules",
+    ".next",
+    ".swc",
+    ".turbo",
+    "dist",
     ".idea",
     ".kova",
 ];

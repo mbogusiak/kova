@@ -685,6 +685,8 @@ pub const fn stack_display_label(kind: BuildSystemKind) -> &'static str {
         BuildSystemKind::Cargo => "Cargo",
         BuildSystemKind::Flutter => "Flutter",
         BuildSystemKind::Dart => "Dart",
+        BuildSystemKind::React => "React",
+        BuildSystemKind::Node => "Node.js",
         BuildSystemKind::Mixed => "Gradle / Maven",
         BuildSystemKind::Unknown => "Workspace",
     }
