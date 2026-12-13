@@ -916,6 +916,8 @@ pub struct WorkspaceShell {
     refactor_origin: Option<(PaneId, TabId)>,
     /// Per-console read-only execution overrides (`UI Spec §4.4`).
     console_read_only: HashSet<PathBuf>,
+    /// Whether the cursor is currently hovering the left `Project` island (`KOVA-055`).
+    project_dock_hovered: bool,
     /// Headless state of the 48 px Project Rail (`KOVA-096`).
     project_rail: ProjectRailModel,
     /// Inline `+` (*New File / New Folder*) modal state and bounds (`KOVA-055`).
@@ -923,6 +925,7 @@ pub struct WorkspaceShell {
     /// Whether the `Project` header `Options (⋮)` popover is open (`KOVA-055`).
     project_options_open: bool,
     project_options_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    project_options_btn_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Floating right-click context menu overlay (`KOVA-063`).
     context_menu: Option<ContextMenuState>,
     git_context_prompt: Option<context_menu::GitPromptState>,
@@ -1180,10 +1183,12 @@ impl WorkspaceShell {
             refactor_popup: RefactorPopupState::new(),
             refactor_origin: None,
             console_read_only: HashSet::new(),
+            project_dock_hovered: false,
             project_rail: ProjectRailModel::default(),
             new_item_modal: NewProjectItemModal::default(),
             project_options_open: false,
             project_options_bounds: Rc::new(Cell::new(None)),
+            project_options_btn_bounds: Rc::new(Cell::new(None)),
             context_menu: None,
             git_context_prompt: None,
             always_select_opened_file: false,
