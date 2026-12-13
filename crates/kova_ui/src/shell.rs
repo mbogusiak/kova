@@ -150,7 +150,7 @@ use crate::dock::{
     StatusBarContextSnapshot, StatusBarPortState, StatusBarState, StructureModel,
     TabBarRunWidgetModel, TabGroupModel, TabId, TabItem, ToolStripeTooltip, TreeActivation,
     VimModeBadge, format_breadcrumb_label, render_add_project_icon, render_file_icon,
-    render_project_tile, render_tool_icon, stripe_icon_color,
+    render_project_tile_with_blocked, render_tool_icon, stripe_icon_color,
 };
 use crate::document::{
     CompletionSink, DefinitionOutcome, DefinitionRequest, DefinitionSink, DefinitionTargetKind,
@@ -912,8 +912,8 @@ pub struct WorkspaceShell {
     quick_fix_origin: Option<(PaneId, TabId)>,
     refactor_popup: RefactorPopupState,
     refactor_origin: Option<(PaneId, TabId)>,
-    /// Whether the cursor is currently hovering the left `Project` island (`KOVA-055`).
-    project_dock_hovered: bool,
+    /// Per-console read-only execution overrides (`UI Spec §4.4`).
+    console_read_only: HashSet<PathBuf>,
     /// Headless state of the 48 px Project Rail (`KOVA-096`).
     project_rail: ProjectRailModel,
     /// Inline `+` (*New File / New Folder*) modal state and bounds (`KOVA-055`).
@@ -921,7 +921,6 @@ pub struct WorkspaceShell {
     /// Whether the `Project` header `Options (⋮)` popover is open (`KOVA-055`).
     project_options_open: bool,
     project_options_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    project_options_btn_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Floating right-click context menu overlay (`KOVA-063`).
     context_menu: Option<ContextMenuState>,
     git_context_prompt: Option<context_menu::GitPromptState>,
@@ -1177,12 +1176,11 @@ impl WorkspaceShell {
             quick_fix_origin: None,
             refactor_popup: RefactorPopupState::new(),
             refactor_origin: None,
-            project_dock_hovered: false,
+            console_read_only: HashSet::new(),
             project_rail: ProjectRailModel::default(),
             new_item_modal: NewProjectItemModal::default(),
             project_options_open: false,
             project_options_bounds: Rc::new(Cell::new(None)),
-            project_options_btn_bounds: Rc::new(Cell::new(None)),
             context_menu: None,
             git_context_prompt: None,
             always_select_opened_file: false,
@@ -4412,7 +4410,8 @@ impl WorkspaceShell {
             .map_or(crate::database::EnvironmentTag::None, |c| c.environment);
         let effective_read_only = source_cfg
             .as_ref()
-            .is_some_and(DataSourceConfig::effective_read_only);
+            .is_some_and(DataSourceConfig::effective_read_only)
+            || self.console_read_only.contains(console_path);
 
         let effective_sql = if explain {
             kova_tools::db::wrap_explain_sql(&sql, engine.to_dialect())
@@ -4664,6 +4663,11 @@ impl WorkspaceShell {
             ConsoleHeaderAction::ToggleHistory => {
                 self.toggle_query_history_overlay(cx);
                 return;
+            }
+            ConsoleHeaderAction::ToggleReadOnly => {
+                if !self.console_read_only.remove(path) {
+                    self.console_read_only.insert(path.to_path_buf());
+                }
             }
         }
         cx.notify();
@@ -7094,10 +7098,18 @@ impl WorkspaceShell {
 
     #[allow(
         clippy::too_many_lines,
-        reason = "renders the 48 px Project Rail: upper 28 px SVG project tiles + Add Project, lower Files/Git/DB mode island"
+        reason = "renders the 48 px Project & Tool Dock (#111215): upper 28 px stack tiles + labels + Add Project, lower 5-icon IntelliJ Islands Tool Stripe"
     )]
     fn render_project_rail(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
         let theme = cx.global::<KovaTheme>();
+        let dock_bg = hsla_from_rgba(theme.surfaces().canvas);
+        let island_bg = rgb_hex(0x1A_1C_20);
+        let island_border = rgb_hex(0x2D_30_36);
+        let stripe_active_bg = rgb_hex(0x2C_32_42);
+        let stripe_active_bar = rgb_hex(0x60_A5_FA);
+        let status_green = hsla_from_rgba(theme.status().ready_running_connected_add);
+        let status_red = hsla_from_rgba(theme.status().error_breakpoint_destruction_prod);
+        let status_blue = hsla_from_rgba(theme.status().working_modified_active_tool);
 
         let project_tiles = self
             .project_rail
@@ -7109,17 +7121,28 @@ impl WorkspaceShell {
                 let tooltip_entry = entry.clone();
                 let target_path = entry.root.clone();
                 let is_active = entry.is_active;
+                let blocked_count = self
+                    .blocked_queue
+                    .items()
+                    .iter()
+                    .filter(|item| item.project_name == entry.name)
+                    .count();
+                let label_color = if is_active {
+                    p.text_primary
+                } else {
+                    p.text_muted
+                };
                 let mut btn = div()
                     .id(("project-rail-tile", idx))
                     .relative()
-                    .w(px(36.0))
-                    .h(px(34.0))
+                    .w_full()
+                    .py(px(2.0))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .rounded(px(7.0))
+                    .gap(px(2.0))
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.hover))
                     .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                         let next = if *hovered {
                             Some(idx)
@@ -7147,14 +7170,29 @@ impl WorkspaceShell {
                         div()
                             .absolute()
                             .left(px(0.0))
-                            .top(px(7.0))
-                            .w(px(STRIPE_INDICATOR_WIDTH_PX))
+                            .top(px(6.0))
+                            .w(px(2.0))
                             .h(px(20.0))
-                            .rounded(px(1.0))
-                            .bg(p.tab_indicator),
+                            .rounded_r(px(1.0))
+                            .bg(rgb_hex(0xFF_FF_FF)),
                     );
                 }
-                btn.child(render_project_tile(entry, is_hovered, theme))
+                btn.child(render_project_tile_with_blocked(
+                    entry,
+                    is_hovered,
+                    blocked_count,
+                    theme,
+                ))
+                .child(
+                    div()
+                        .max_w(px(44.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(9.5))
+                        .text_color(label_color)
+                        .child(entry.name.clone()),
+                )
             });
 
         let add_project_btn = div()
@@ -7163,9 +7201,9 @@ impl WorkspaceShell {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(6.0))
+            .rounded(px(7.0))
             .border_1()
-            .border_color(p.border_subtle)
+            .border_color(island_border)
             .cursor_pointer()
             .hover(|s| s.bg(p.hover).border_color(p.text_muted))
             .on_click(cx.listener(|_this, _: &ClickEvent, window, cx| {
@@ -7175,7 +7213,16 @@ impl WorkspaceShell {
             }))
             .child(render_add_project_icon(p.text_secondary));
 
-        let mode_buttons = LeftPanelMode::ALL.into_iter().map(|mode| {
+        let git_changed_count = self.pinned_changed_files.changed_count();
+        let db_connected = self
+            .db_explorer
+            .sources()
+            .iter()
+            .any(|src| matches!(src.summary.status, ConnectionStatus::Connected { .. }));
+        let run_active = self.is_any_run_active();
+        let debug_suspended = self.debugger.status().is_suspended();
+
+        let left_mode_buttons = LeftPanelMode::ALL.into_iter().map(|mode| {
             let tool = mode.tool();
             let is_active = self.dock_layout.active_left_mode() == Some(mode);
             let is_hovered = self.project_rail.hovered_mode == Some(mode);
@@ -7189,13 +7236,11 @@ impl WorkspaceShell {
             let mut item = div()
                 .id(SharedString::from(format!("rail-mode-{}", mode.label())))
                 .relative()
-                .w(px(38.0))
-                .py(px(4.0))
+                .w(px(30.0))
+                .h(px(28.0))
                 .flex()
-                .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(2.0))
                 .rounded(px(6.0))
                 .cursor_pointer()
                 .hover(|s| s.bg(p.hover))
@@ -7220,24 +7265,158 @@ impl WorkspaceShell {
                     this.toggle_tool(tool, window, cx);
                 }));
             if is_active {
-                item = item.bg(p.active).child(
+                item = item.bg(stripe_active_bg).child(
                     div()
                         .absolute()
                         .left(px(0.0))
-                        .top(px(6.0))
+                        .top(px(5.0))
                         .w(px(STRIPE_INDICATOR_WIDTH_PX))
                         .h(px(18.0))
-                        .rounded(px(1.0))
-                        .bg(p.tab_indicator),
+                        .rounded(px(1.25))
+                        .bg(stripe_active_bar),
                 );
             }
-            item.child(render_tool_icon(tool, icon_color)).child(
-                div()
-                    .text_size(px(9.0))
-                    .text_color(icon_color)
-                    .child(mode.label()),
-            )
+            item = item.child(render_tool_icon(tool, icon_color));
+            if mode == LeftPanelMode::Git && git_changed_count > 0 {
+                item = item.child(
+                    div()
+                        .absolute()
+                        .right(px(0.0))
+                        .top(px(0.0))
+                        .min_w(px(12.0))
+                        .h(px(12.0))
+                        .px(px(2.5))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .bg(status_blue)
+                        .text_size(px(8.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb_hex(0xFF_FF_FF))
+                        .child(git_changed_count.to_string()),
+                );
+            }
+            if mode == LeftPanelMode::Database && db_connected {
+                item = item.child(
+                    div()
+                        .absolute()
+                        .right(px(2.0))
+                        .top(px(2.0))
+                        .size(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(status_green)
+                        .border_1()
+                        .border_color(island_bg),
+                );
+            }
+            item
         });
+
+        let bottom_drawer_buttons =
+            ProjectRailModel::bottom_drawer_tools()
+                .iter()
+                .copied()
+                .map(|tool| {
+                    let is_active = self.dock_layout.bottom_open == Some(tool);
+                    let is_hovered = self.project_rail.hovered_bottom_tool == Some(tool);
+                    let icon_color = stripe_icon_color(
+                        is_active,
+                        is_hovered,
+                        p.text_primary,
+                        p.text_secondary,
+                        p.text_muted,
+                    );
+                    let mut item = div()
+                        .id(SharedString::from(format!(
+                            "rail-bottom-{}",
+                            tool.stripe_label()
+                        )))
+                        .relative()
+                        .w(px(30.0))
+                        .h(px(28.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.hover))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                            let next = if *hovered {
+                                Some(tool)
+                            } else if this.project_rail.hovered_bottom_tool == Some(tool) {
+                                None
+                            } else {
+                                this.project_rail.hovered_bottom_tool
+                            };
+                            if this.project_rail.hovered_bottom_tool != next {
+                                this.project_rail.hovered_bottom_tool = next;
+                                cx.notify();
+                            }
+                        }))
+                        .tooltip(move |_window, cx| {
+                            let tooltip = ToolStripeTooltip::new(tool, cx.global::<KovaTheme>());
+                            cx.new(|_| tooltip).into()
+                        })
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.toggle_tool(tool, window, cx);
+                        }));
+                    if is_active {
+                        item = item.bg(stripe_active_bg).child(
+                            div()
+                                .absolute()
+                                .left(px(0.0))
+                                .top(px(5.0))
+                                .w(px(STRIPE_INDICATOR_WIDTH_PX))
+                                .h(px(18.0))
+                                .rounded(px(1.25))
+                                .bg(stripe_active_bar),
+                        );
+                    }
+                    item = item.child(render_tool_icon(tool, icon_color));
+                    if tool == DockToolId::Run && run_active {
+                        item = item.child(
+                            div()
+                                .absolute()
+                                .right(px(2.0))
+                                .top(px(2.0))
+                                .size(px(6.0))
+                                .rounded(px(3.0))
+                                .bg(status_green)
+                                .border_1()
+                                .border_color(island_bg),
+                        );
+                    }
+                    if tool == DockToolId::Debug && debug_suspended {
+                        item = item.child(
+                            div()
+                                .absolute()
+                                .right(px(2.0))
+                                .top(px(2.0))
+                                .size(px(6.0))
+                                .rounded(px(3.0))
+                                .bg(status_red)
+                                .border_1()
+                                .border_color(island_bg),
+                        );
+                    }
+                    item
+                });
+
+        let tool_stripe_island = div()
+            .w(px(38.0))
+            .p(px(4.0))
+            .rounded(px(10.0))
+            .bg(island_bg)
+            .border_1()
+            .border_color(island_border)
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(2.0))
+            .children(left_mode_buttons)
+            .child(div().w(px(22.0)).h(px(1.0)).my(px(3.0)).bg(island_border))
+            .children(bottom_drawer_buttons);
 
         div()
             .w(px(PROJECT_RAIL_WIDTH_PX))
@@ -7247,13 +7426,11 @@ impl WorkspaceShell {
             .flex_col()
             .items_center()
             .justify_between()
-            .py(px(6.0))
-            .bg(p.island)
-            .border_1()
-            .border_color(p.border_island)
-            .rounded(px(STATUSBAR_RADIUS_PX))
+            .py(px(8.0))
+            .bg(dock_bg)
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .flex_col()
                     .items_center()
@@ -7261,17 +7438,7 @@ impl WorkspaceShell {
                     .children(project_tiles)
                     .child(add_project_btn),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(4.0))
-                    .pt(px(6.0))
-                    .border_t_1()
-                    .border_color(p.border_subtle)
-                    .children(mode_buttons),
-            )
+            .child(tool_stripe_island)
     }
 
     fn island(&self, region: FocusedRegion, p: Palette) -> Div {
@@ -8241,6 +8408,31 @@ impl WorkspaceShell {
             Some((path.clone(), console))
         });
 
+        let row2_header: Option<Div> = if let (Some(tab_id), Some((console_path, console))) =
+            (active_tab_id, active_console_pair.as_ref())
+        {
+            let console_path = console_path.clone();
+            let read_only_override = self.console_read_only.contains(&console_path);
+            Some(render_console_header(
+                pane_id,
+                tab_id,
+                console,
+                &self.db_explorer,
+                read_only_override,
+                cx.global::<KovaTheme>(),
+                move |action, shell, _window, cx| {
+                    shell.handle_console_header_action(&console_path, action, cx);
+                },
+                cx,
+            ))
+        } else if active_tab.is_some()
+            && !active_tab_id.is_some_and(|tab_id| pane.build_tools_tabs.contains(&tab_id))
+        {
+            Some(self.render_editor_breadcrumbs_bar(pane_id, pane, p, cx))
+        } else {
+            None
+        };
+
         let content: AnyElement =
             if active_tab_id.is_some_and(|tab_id| pane.build_tools_tabs.contains(&tab_id)) {
                 self.render_build_tools_view(p, cx)
@@ -8287,48 +8479,13 @@ impl WorkspaceShell {
                         .overflow_hidden()
                         .child(preview.clone())
                         .into_any_element(),
-                    (Some(editor), _, _) => {
-                        if let (Some(tab_id), Some((console_path, console))) =
-                            (active_tab_id, active_console_pair)
-                        {
-                            let header = render_console_header(
-                                pane_id,
-                                tab_id,
-                                console,
-                                &self.db_explorer,
-                                cx.global::<KovaTheme>(),
-                                move |action, shell, _window, cx| {
-                                    shell.handle_console_header_action(&console_path, action, cx);
-                                },
-                                cx,
-                            );
-                            div()
-                                .flex_1()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .min_h(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .child(header)
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .w_full()
-                                        .min_w(px(0.0))
-                                        .min_h(px(0.0))
-                                        .child(editor.clone()),
-                                )
-                                .into_any_element()
-                        } else {
-                            div()
-                                .flex_1()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .min_h(px(0.0))
-                                .child(editor.clone())
-                                .into_any_element()
-                        }
-                    }
+                    (Some(editor), _, _) => div()
+                        .flex_1()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .child(editor.clone())
+                        .into_any_element(),
                     (None, _, _) => {
                         placeholder("No open files — pick one in the Project dock (Alt+1).", p)
                             .into_any_element()
@@ -8336,7 +8493,7 @@ impl WorkspaceShell {
                 }
             };
 
-        base.child(tab_bar).child(content)
+        base.child(tab_bar).children(row2_header).child(content)
     }
 
     /// Renders one editor tab: language glyph, title, optional env badge and dirty `●` / close `×` badge.
@@ -8366,7 +8523,7 @@ impl WorkspaceShell {
                 this.select_tab(pane_id, tab_id, window, cx);
             }));
         el = if is_tab_active {
-            el.bg(p.tab_active)
+            el.bg(hsla_from_rgba(cx.global::<KovaTheme>().surfaces().editor))
                 .text_color(p.text_primary)
                 .font_weight(FontWeight::SEMIBOLD)
                 .border_b_2()
@@ -8502,7 +8659,8 @@ impl WorkspaceShell {
             .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(p.border_subtle))
     }
 
-    /// Renders the 34 px tab strip of one split pane with breadcrumbs and split actions.
+    /// Renders Row 1 of the editor header (`34 px`, `#232529`, `UI Spec §3 & §4.4`):
+    /// flat open tabs on the left and the pinned compact Run/Debug widget on the right.
     fn render_tab_bar(
         &self,
         pane_id: PaneId,
@@ -8517,43 +8675,6 @@ impl WorkspaceShell {
                 self.render_tab(pane_id, tab, active_tab == Some(tab.id), compact, p, cx)
             });
 
-        let breadcrumbs = pane
-            .tabs
-            .active_tab()
-            .and_then(|tab| tab.path.as_deref())
-            .map(breadcrumb_label)
-            .unwrap_or_default();
-        let action = |id: &'static str, glyph: &'static str, axis: SplitAxis| {
-            div()
-                .id(SharedString::from(format!("{id}-{}", pane_id.0)))
-                .w(px(22.0))
-                .h(px(22.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(4.0))
-                .text_color(p.text_muted)
-                .hover(|s| s.bg(p.hover))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.set_active_pane(pane_id, cx);
-                    this.split_active_pane(axis, window, cx);
-                }))
-                .child(glyph)
-        };
-
-        let md_switcher =
-            pane.active_markdown_mode()
-                .zip(active_tab)
-                .map(|(active_mode, active_tab_id)| {
-                    Self::render_markdown_mode_switcher(pane_id, active_mode, active_tab_id, p, cx)
-                });
-
-        let code_diff_toggle = pane
-            .tabs
-            .active_tab()
-            .and_then(|tab| tab.path.as_deref())
-            .is_some()
-            .then(|| self.render_code_diff_toggle(pane_id, p, cx));
         let run_widget =
             (pane_id == self.active_pane).then(|| self.render_tab_bar_run_widget(pane_id, p, cx));
 
@@ -8561,12 +8682,11 @@ impl WorkspaceShell {
             .h(px(TAB_BAR_HEIGHT_PX))
             .w_full()
             .flex_none()
+            .overflow_hidden()
             .flex()
             .items_center()
             .justify_between()
-            .bg(hsla_from_rgba(
-                cx.global::<KovaTheme>().surfaces().tab_inactive,
-            ))
+            .bg(hsla_from_rgba(cx.global::<KovaTheme>().surfaces().island))
             .border_b_1()
             .border_color(p.border_subtle)
             .child(
@@ -8586,22 +8706,144 @@ impl WorkspaceShell {
                     .items_center()
                     .gap(px(4.0))
                     .pr(px(8.0))
-                    .child(
-                        div()
-                            .max_w(px(180.0))
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .pr(px(6.0))
-                            .text_size(px(11.0))
-                            .text_color(p.text_muted)
-                            .child(breadcrumbs),
-                    )
-                    .children(code_diff_toggle)
-                    .children(md_switcher)
-                    .child(action("split-right", "◫", SplitAxis::Horizontal))
-                    .child(action("split-down", "⬓", SplitAxis::Vertical))
                     .children(run_widget),
+            )
+    }
+
+    fn editor_breadcrumb_text(&self, active_tab: Option<&TabItem>) -> String {
+        let project_prefix = self
+            .project_rail
+            .active_entry()
+            .map(|entry| entry.name.as_str())
+            .or_else(|| {
+                self.project
+                    .root()
+                    .and_then(|root| root.file_name())
+                    .and_then(|name| name.to_str())
+            });
+        let raw_crumb = active_tab.and_then(|tab| tab.path.as_deref()).map_or_else(
+            || active_tab.map_or_else(String::new, |tab| tab.title.clone()),
+            breadcrumb_label,
+        );
+        match (project_prefix, raw_crumb.is_empty()) {
+            (Some(proj), false) => format!("{proj} › {raw_crumb}"),
+            (_, false) => raw_crumb,
+            _ => String::new(),
+        }
+    }
+
+    /// Renders Row 2 of the code editor header (`28 px`, `#1e1f22`, `UI Spec §3 & §4.4`):
+    /// breadcrumbs (`project › src › ... › File.java`) on the left, `[Code | Diff]` and
+    /// `[⌘B Symbols]` (plus optional Markdown / split actions) on the right.
+    fn render_editor_breadcrumbs_bar(
+        &self,
+        pane_id: PaneId,
+        pane: &PaneState,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> Div {
+        let theme = cx.global::<KovaTheme>();
+        let active_tab = pane.tabs.active_tab();
+        let active_tab_id = pane.tabs.active_tab_id();
+        let breadcrumbs = self.editor_breadcrumb_text(active_tab);
+
+        let code_diff_toggle = active_tab
+            .and_then(|tab| tab.path.as_deref())
+            .is_some()
+            .then(|| self.render_code_diff_toggle(pane_id, p, cx));
+
+        let symbols_label = if cfg!(target_os = "macos") {
+            "⌘B Symbols"
+        } else {
+            "Ctrl+B Symbols"
+        };
+        let symbols_btn = div()
+            .id(SharedString::from(format!(
+                "breadcrumbs-symbols-{}",
+                pane_id.0
+            )))
+            .h(px(20.0))
+            .px(px(6.0))
+            .rounded(px(4.0))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .border_1()
+            .border_color(p.border_subtle)
+            .bg(p.input)
+            .text_size(px(10.5))
+            .text_color(p.text_secondary)
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.set_active_pane(pane_id, cx);
+                this.open_search_scope(SearchScope::Symbols, window, cx);
+            }))
+            .child(symbols_label);
+
+        let md_switcher =
+            pane.active_markdown_mode()
+                .zip(active_tab_id)
+                .map(|(active_mode, tab_id)| {
+                    Self::render_markdown_mode_switcher(pane_id, active_mode, tab_id, p, cx)
+                });
+
+        let split_action = |id: &'static str, glyph: &'static str, axis: SplitAxis| {
+            div()
+                .id(SharedString::from(format!("{id}-{}", pane_id.0)))
+                .w(px(20.0))
+                .h(px(20.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .text_size(px(11.0))
+                .text_color(p.text_muted)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.hover).text_color(p.text_primary))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.set_active_pane(pane_id, cx);
+                    this.split_active_pane(axis, window, cx);
+                }))
+                .child(glyph)
+        };
+
+        div()
+            .h(px(28.0))
+            .w_full()
+            .flex_none()
+            .overflow_hidden()
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .bg(hsla_from_rgba(theme.surfaces().editor))
+            .border_b_1()
+            .border_color(rgb_hex(0x2D_30_36))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .child(breadcrumbs),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(5.0))
+                    .children(code_diff_toggle)
+                    .child(symbols_btn)
+                    .children(md_switcher)
+                    .child(split_action("split-right", "◫", SplitAxis::Horizontal))
+                    .child(split_action("split-down", "⬓", SplitAxis::Vertical)),
             )
     }
 

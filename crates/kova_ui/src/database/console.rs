@@ -26,8 +26,8 @@ use crate::database::{
 use crate::dock::{PaneId, TabId};
 use crate::theme::{KovaTheme, hsla_from_rgba};
 
-/// Fixed height of the Query Console header toolbar above `EditorView` (`34.0 px`).
-pub const CONSOLE_HEADER_HEIGHT_PX: f32 = 34.0;
+/// Fixed height of the Query Console Row-2 header bar above `EditorView` (`28.0 px`, `UI Spec §4.4`).
+pub const CONSOLE_HEADER_HEIGHT_PX: f32 = 28.0;
 /// Width of the floating SQL Query History overlay (`620.0 px`).
 pub const HISTORY_MODAL_WIDTH_PX: f32 = 620.0;
 /// Height of the floating SQL Query History overlay (`440.0 px`).
@@ -243,6 +243,8 @@ pub enum ConsoleHeaderAction {
     Rollback,
     /// Open or close the SQL Query History overlay.
     ToggleHistory,
+    /// Toggle read-only query execution guard for this console (`UI Spec §4.4`).
+    ToggleReadOnly,
 }
 
 /// Outcome of handling one keystroke inside [`QueryHistoryOverlay`].
@@ -463,6 +465,7 @@ pub fn render_console_header(
     tab_id: TabId,
     console: &QueryConsoleState,
     explorer: &DatabaseExplorerModel,
+    read_only_override: bool,
     theme: &KovaTheme,
     on_action: impl Fn(ConsoleHeaderAction, &mut crate::WorkspaceShell, &mut Window, &mut AppCtx<'_>)
     + Clone
@@ -552,15 +555,21 @@ pub fn render_console_header(
     let can_run = console.can_run();
     let is_running = console.is_running();
 
+    let run_label = if cfg!(target_os = "macos") {
+        "Run (⌘↵)"
+    } else {
+        "Run (Ctrl+↵)"
+    };
     let on_run = on_action.clone();
     let run_btn = render_icon_action_button(
         SharedString::from(format!("console-run-{}-{}", pane_id.0, tab_id.0)),
-        "Run",
+        run_label,
         can_run,
         hsla_from_rgba(gutter.run_icon),
         &p,
         true,
     )
+    .h(px(21.0))
     .when(can_run, |el| {
         el.on_click(cx.listener(move |shell, _: &ClickEvent, window, cx| {
             on_run(ConsoleHeaderAction::Run, shell, window, cx);
@@ -568,31 +577,81 @@ pub fn render_console_header(
     });
 
     let on_explain = on_action.clone();
-    let explain_btn = Button::new("Explain", PluginVariant::Muted)
+    let explain_btn = Button::new("EXPLAIN", PluginVariant::Muted)
         .render(
             SharedString::from(format!("console-explain-{}-{}", pane_id.0, tab_id.0)),
             &p,
         )
-        .h(px(24.0))
-        .px(px(8.0))
-        .text_size(px(11.0))
+        .h(px(21.0))
+        .px(px(7.0))
+        .text_size(px(10.5))
         .when(can_run, |el| {
             el.on_click(cx.listener(move |shell, _: &ClickEvent, window, cx| {
                 on_explain(ConsoleHeaderAction::Explain, shell, window, cx);
             }))
         });
 
+    let is_read_only =
+        read_only_override || source_summary.is_some_and(|src| src.config.effective_read_only());
+    let on_toggle_ro = on_action.clone();
+    let read_only_btn = div()
+        .id(SharedString::from(format!(
+            "console-readonly-{}-{}",
+            pane_id.0, tab_id.0
+        )))
+        .h(px(21.0))
+        .px(px(7.0))
+        .rounded(px(4.0))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.0))
+        .border_1()
+        .border_color(if is_read_only {
+            p.warning.border
+        } else {
+            hsla_from_rgba(borders.subtle)
+        })
+        .bg(if is_read_only {
+            p.warning.subtle_bg
+        } else {
+            hsla_from_rgba(surfaces.input)
+        })
+        .text_size(px(10.5))
+        .font_weight(if is_read_only {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if is_read_only {
+            p.warning.subtle_fg
+        } else {
+            p.text_muted
+        })
+        .cursor_pointer()
+        .hover(move |s| s.bg(p.hover).text_color(p.text))
+        .on_click(cx.listener(move |shell, _: &ClickEvent, window, cx| {
+            on_toggle_ro(ConsoleHeaderAction::ToggleReadOnly, shell, window, cx);
+        }))
+        .child(div().size(px(5.5)).rounded(px(3.0)).bg(if is_read_only {
+            p.warning.border
+        } else {
+            p.text_muted
+        }))
+        .child("Read-Only");
+
     let on_stop = on_action.clone();
-    let stop_btn = render_icon_action_button(
-        SharedString::from(format!("console-stop-{}-{}", pane_id.0, tab_id.0)),
-        "Stop",
-        is_running,
-        hsla_from_rgba(editor_tok.diagnostic_error),
-        &p,
-        false,
-    )
-    .when(is_running, |el| {
-        el.on_click(cx.listener(move |shell, _: &ClickEvent, window, cx| {
+    let stop_btn = is_running.then(|| {
+        render_icon_action_button(
+            SharedString::from(format!("console-stop-{}-{}", pane_id.0, tab_id.0)),
+            "Stop",
+            true,
+            hsla_from_rgba(editor_tok.diagnostic_error),
+            &p,
+            false,
+        )
+        .h(px(21.0))
+        .on_click(cx.listener(move |shell, _: &ClickEvent, window, cx| {
             on_stop(ConsoleHeaderAction::Stop, shell, window, cx);
         }))
     });
@@ -700,54 +759,48 @@ pub fn render_console_header(
         .w_full()
         .h(px(CONSOLE_HEADER_HEIGHT_PX))
         .flex_none()
+        .overflow_hidden()
         .flex()
         .items_center()
         .justify_between()
         .gap(px(8.0))
         .px(px(10.0))
-        .bg(hsla_from_rgba(surfaces.island))
+        .bg(hsla_from_rgba(surfaces.editor))
         .border_b_1()
-        .border_color(hsla_from_rgba(borders.subtle))
+        .border_color(hsla_from_rgba(borders.island))
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.0))
                 .min_w(px(0.0))
+                .overflow_hidden()
                 .child(source_selector)
                 .child(schema_selector)
-                .child(
-                    div()
-                        .w(px(1.0))
-                        .h(px(16.0))
-                        .bg(hsla_from_rgba(borders.subtle)),
-                )
-                .child(run_btn)
-                .child(explain_btn)
-                .child(stop_btn)
-                .child(
-                    div()
-                        .w(px(1.0))
-                        .h(px(16.0))
-                        .bg(hsla_from_rgba(borders.subtle)),
-                )
-                .child(tx_btn)
-                .children(tx_controls),
+                .when(!status_text.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(10.5))
+                            .text_color(status_color)
+                            .child(status_text),
+                    )
+                }),
         )
         .child(
             div()
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(8.0))
-                .when(!status_text.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(status_color)
-                            .child(status_text),
-                    )
-                })
+                .gap(px(5.0))
+                .child(run_btn)
+                .children(stop_btn)
+                .child(explain_btn)
+                .child(read_only_btn)
+                .child(tx_btn)
+                .children(tx_controls)
                 .child(history_btn),
         )
 }

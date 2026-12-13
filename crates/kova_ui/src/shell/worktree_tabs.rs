@@ -26,9 +26,9 @@ use super::{
 use crate::database::DatabaseResultsModel;
 use crate::debugger::DebuggerModel;
 use crate::dock::{
-    BottomPanelModel, LspStatusState, PaneId, PullMainState, RunDebugWidgetAction, SplitTree,
-    StatusBarPortState, TabBarRunContext, TabBarRunWidgetModel, render_run_play_icon,
-    render_stop_icon,
+    BottomPanelModel, DockToolId, LspStatusState, PaneId, PullMainState, RunDebugWidgetAction,
+    SplitTree, StatusBarPortState, TabBarRunContext, TabBarRunWidgetModel, render_run_play_icon,
+    render_stop_icon, render_tool_icon,
 };
 use crate::document::DocumentState;
 use crate::editor::shared::SharedBuffer;
@@ -576,24 +576,25 @@ impl WorkspaceShell {
                 "tabbar-run-debug-{}",
                 pane_id.0
             )))
+            .w(px(22.0))
             .h(px(22.0))
-            .px(px(6.0))
             .flex()
             .items_center()
             .justify_center()
             .rounded(px(4.0))
-            .text_size(px(11.0))
-            .text_color(if actions.can_debug {
-                p.text_secondary
-            } else {
-                p.text_muted
-            })
             .cursor_pointer()
-            .hover(|s| s.bg(p.hover).text_color(p.text_primary))
+            .hover(|s| s.bg(p.hover))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.handle_tab_bar_run_widget_action(RunDebugWidgetAction::Debug, window, cx);
             }))
-            .child("Debug");
+            .child(render_tool_icon(
+                DockToolId::Debug,
+                if actions.can_debug {
+                    p.text_secondary
+                } else {
+                    p.text_muted
+                },
+            ));
 
         let mut strip = div()
             .flex()
@@ -601,11 +602,14 @@ impl WorkspaceShell {
             .items_center()
             .gap(px(2.0))
             .child(div().w(px(1.0)).h(px(14.0)).mx(px(3.0)).bg(p.border_subtle))
-            .child(dropdown_btn)
-            .child(run_btn)
-            .child(rerun_btn)
-            .child(stop_btn)
-            .child(debug_btn);
+            .child(dropdown_btn);
+
+        if actions.can_stop {
+            strip = strip.child(rerun_btn).child(stop_btn);
+        } else {
+            strip = strip.child(run_btn);
+        }
+        strip = strip.child(debug_btn);
 
         if let Some(badge_vm) = self.active_port_badge_view_model() {
             let (bg_rgb, border_rgb, fg_rgb) = badge_vm.variant.colors_rgb();
