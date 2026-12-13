@@ -616,7 +616,9 @@ fn clamp_lines(value: f32) -> i32 {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let metrics = self.ensure_metrics(window);
-        let palette = cx.global::<KovaTheme>().tokens().terminal.clone();
+        let theme = cx.global::<KovaTheme>();
+        let palette = theme.tokens().terminal.clone();
+        let viewport_bg = hsla_from_rgba(theme.surfaces().input);
         let focused = self.focus_handle.is_focused(window);
         let snapshot = self.session.as_ref().map(PtySession::snapshot);
         let font = self.font();
@@ -643,7 +645,7 @@ impl Render for TerminalView {
             .size_full()
             .min_h(px(0.0))
             .p(px(GRID_PADDING_PX))
-            .bg(hsla_from_rgba(palette.background))
+            .bg(viewport_bg)
             .text_color(hsla_from_rgba(palette.foreground))
             .font(font.clone())
             .text_size(px(self.font_size))

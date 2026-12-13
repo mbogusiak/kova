@@ -781,6 +781,9 @@ pub struct WorkspaceShell {
     settings_error: Option<String>,
     /// Integrated PTY terminal, created on the first `Alt+F12` (`KOVA-039`).
     terminal: Option<(Entity<TerminalDock>, Subscription)>,
+    /// Per-worktree PTY terminal docks shown in the right panel, keyed by physical worktree root
+    /// (`KOVA-120`).
+    worktree_terminals: HashMap<PathBuf, (Entity<TerminalDock>, Subscription)>,
     /// `JUnit` / `Cargo` *Test Runner* state (`KOVA-040`, `KOVA-058`).
     test_runner: TestRunnerModel,
     tests_scroll: UniformListScrollHandle,
@@ -1095,6 +1098,7 @@ impl WorkspaceShell {
             show_status_bar: true,
             settings_error: None,
             terminal: None,
+            worktree_terminals: HashMap::new(),
             test_runner: TestRunnerModel::default(),
             tests_scroll: UniformListScrollHandle::new(),
             test_sink: None,
@@ -2773,10 +2777,87 @@ impl WorkspaceShell {
         {
             let dock = self.ensure_terminal(window, cx);
             dock.read(cx).focus_active(window, cx);
+        } else if region == FocusedRegion::StructureDock && self.mini_herdr.is_open() {
+            if let Some(dock) = self.ensure_worktree_terminal(window, cx) {
+                dock.read(cx).focus_active(window, cx);
+            } else {
+                window.focus(&self.focus_handle);
+            }
         } else {
             window.focus(&self.focus_handle);
         }
         cx.notify();
+    }
+
+    /// Returns the active worktree's right-panel terminal dock, starting its first session on
+    /// first use (`KOVA-120`).
+    ///
+    /// Keyed by the physical worktree root (`self.project.root_owned()`). Switching worktrees or
+    /// projects preserves existing sessions in the background and restores them immediately.
+    pub(super) fn ensure_worktree_terminal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<Entity<TerminalDock>> {
+        let root = self.project.root_owned()?;
+        if let Some((dock, _)) = self.worktree_terminals.get(&root) {
+            return Some(dock.clone());
+        }
+        let launch = TerminalLaunch::from_settings(Some(root.clone()), &self.applied_settings);
+        let dock = cx.new(|cx| TerminalDock::new(launch, cx));
+        let close_root = root.clone();
+        let subscription =
+            cx.subscribe_in(
+                &dock,
+                window,
+                move |this, _dock, event, window, cx| match event {
+                    TerminalDockEvent::AllClosed => {
+                        this.close_worktree_terminal(&close_root, window, cx);
+                    }
+                },
+            );
+        self.worktree_terminals
+            .insert(root, (dock.clone(), subscription));
+        Some(dock)
+    }
+
+    /// Returns the existing right-panel terminal dock for the active worktree, if created.
+    pub(super) fn active_worktree_terminal(&self) -> Option<&Entity<TerminalDock>> {
+        let root = self.project.root_owned()?;
+        self.worktree_terminals.get(&root).map(|(dock, _)| dock)
+    }
+
+    /// Hides the right terminal panel after its last tab closed and drops the dock for
+    /// `worktree_root` (`KOVA-120`).
+    fn close_worktree_terminal(
+        &mut self,
+        worktree_root: &Path,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.worktree_terminals.remove(worktree_root);
+        if self.project.root_owned().as_deref() == Some(worktree_root) {
+            self.mini_herdr.set_open(false);
+            self.focus_active_editor(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Closes and removes the right-panel terminal dock bound to `worktree_root`, if any
+    /// (`KOVA-120`).
+    ///
+    /// Dropping the [`TerminalDock`] terminates its child PTY sessions cleanly so closed or
+    /// deleted worktrees never leak background shells.
+    pub fn remove_worktree_terminal(
+        &mut self,
+        worktree_root: &Path,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let removed = self.worktree_terminals.remove(worktree_root).is_some();
+        if removed {
+            cx.notify();
+        }
+        removed
     }
 
     /// Returns the terminal dock, starting its first session on first use (`KOVA-039`).
@@ -2817,12 +2898,20 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    /// Whether keyboard focus is inside the terminal dock.
+    /// Whether keyboard focus is inside any active terminal dock (right worktree panel or bottom
+    /// dock).
     fn terminal_focused(
         &self,
         window: &Window,
         cx: &Context<'_, Self>,
     ) -> Option<Entity<TerminalDock>> {
+        if self.mini_herdr.is_open()
+            && let Some(dock) = self
+                .active_worktree_terminal()
+                .filter(|dock| dock.read(cx).contains_focus(window, cx))
+        {
+            return Some(dock.clone());
+        }
         self.terminal
             .as_ref()
             .map(|(dock, _)| dock)
@@ -2837,8 +2926,18 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        let is_right_panel = self
+            .active_worktree_terminal()
+            .is_some_and(|active| active == dock);
         match shortcut {
-            TerminalShortcut::Hide => self.toggle_tool(DockToolId::Terminal, window, cx),
+            TerminalShortcut::Hide => {
+                if is_right_panel {
+                    self.mini_herdr.set_open(false);
+                    self.focus_active_editor(window, cx);
+                } else {
+                    self.toggle_tool(DockToolId::Terminal, window, cx);
+                }
+            }
             TerminalShortcut::NewTab => dock.update(cx, |dock, cx| dock.new_tab(window, cx)),
             TerminalShortcut::CloseTab => dock.update(cx, |dock, cx| dock.close_active(window, cx)),
             TerminalShortcut::Clear => {
@@ -6449,12 +6548,17 @@ impl WorkspaceShell {
             }
         }
         let next = &self.applied_settings;
-        if (next.terminal != previous.terminal
-            || next.editor.font_family != previous.editor.font_family)
-            && let Some((dock, _)) = &self.terminal
+        if next.terminal != previous.terminal
+            || next.editor.font_family != previous.editor.font_family
         {
-            let launch = TerminalLaunch::from_settings(self.project.root_owned(), next);
-            dock.update(cx, |dock, cx| dock.set_launch(launch, cx));
+            if let Some((dock, _)) = &self.terminal {
+                let launch = TerminalLaunch::from_settings(self.project.root_owned(), next);
+                dock.update(cx, |dock, cx| dock.set_launch(launch, cx));
+            }
+            for (root, (dock, _)) in &self.worktree_terminals {
+                let launch = TerminalLaunch::from_settings(Some(root.clone()), next);
+                dock.update(cx, |dock, cx| dock.set_launch(launch, cx));
+            }
         }
         cx.notify();
     }
@@ -9355,6 +9459,9 @@ impl Render for WorkspaceShell {
 
         if self.terminal.is_none() && self.dock_layout.bottom_open == Some(DockToolId::Terminal) {
             self.ensure_terminal(window, cx);
+        }
+        if self.mini_herdr.is_open() && self.project.root_owned().is_some() {
+            self.ensure_worktree_terminal(window, cx);
         }
 
         let viewport = window.viewport_size();

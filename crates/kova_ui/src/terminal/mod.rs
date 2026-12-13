@@ -10,7 +10,7 @@
 pub mod terminal_dock;
 pub mod terminal_view;
 
-pub use terminal_dock::{TerminalDock, TerminalTabId, TerminalTabs};
+pub use terminal_dock::{TerminalDock, TerminalTabId, TerminalTabs, WorktreeTerminalSessions};
 pub use terminal_view::{TerminalLaunch, TerminalView, TerminalViewEvent};
 
 /// Terminal-level shortcut resolved before a keystroke is forwarded to the shell.
