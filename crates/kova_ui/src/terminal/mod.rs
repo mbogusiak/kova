@@ -10,7 +10,10 @@
 pub mod terminal_dock;
 pub mod terminal_view;
 
-pub use terminal_dock::{TerminalDock, TerminalTabId, TerminalTabs, WorktreeTerminalSessions};
+pub use terminal_dock::{
+    TerminalDock, TerminalDockEvent, TerminalPanelMode, TerminalPanelState, TerminalTabId,
+    TerminalTabs, WorktreeTerminalSessions,
+};
 pub use terminal_view::{TerminalLaunch, TerminalView, TerminalViewEvent};
 
 /// Terminal-level shortcut resolved before a keystroke is forwarded to the shell.
@@ -56,6 +59,36 @@ pub fn terminal_shortcut(keystroke: &gpui::Keystroke, macos: bool) -> Option<Ter
         "c" => Some(TerminalShortcut::Copy),
         "v" => Some(TerminalShortcut::Paste),
         _ => None,
+    }
+}
+
+/// Returns `true` for the right-terminal maximize toggle (`⌘⇧Enter` on macOS, `Ctrl+Shift+Enter`
+/// on non-macOS) (`KOVA-122`).
+#[must_use]
+pub fn is_toggle_terminal_maximize_shortcut(keystroke: &gpui::Keystroke, macos: bool) -> bool {
+    let m = &keystroke.modifiers;
+    if keystroke.key.as_str() != "enter" || !m.shift || m.alt {
+        return false;
+    }
+    if macos {
+        m.platform && !m.control
+    } else {
+        m.control && !m.platform
+    }
+}
+
+/// Returns `true` for the quick terminal open/collapse toggle (`Cmd+Backquote` on macOS,
+/// `Ctrl+Backquote` on non-macOS) (`KOVA-122`).
+#[must_use]
+pub fn is_toggle_terminal_backtick_shortcut(keystroke: &gpui::Keystroke, macos: bool) -> bool {
+    let m = &keystroke.modifiers;
+    if keystroke.key.as_str() != "`" || m.shift || m.alt {
+        return false;
+    }
+    if macos {
+        m.platform && !m.control
+    } else {
+        m.control && !m.platform
     }
 }
 
@@ -113,5 +146,43 @@ mod tests {
         );
         assert_eq!(terminal_shortcut(&stroke("ctrl-t"), false), None);
         assert_eq!(terminal_shortcut(&stroke("ctrl-c"), false), None);
+    }
+
+    #[test]
+    fn toggle_terminal_maximize_and_backtick_shortcuts_match_per_platform() {
+        assert!(is_toggle_terminal_maximize_shortcut(
+            &stroke("cmd-shift-enter"),
+            true
+        ));
+        assert!(!is_toggle_terminal_maximize_shortcut(
+            &stroke("ctrl-shift-enter"),
+            true
+        ));
+        assert!(!is_toggle_terminal_maximize_shortcut(
+            &stroke("cmd-enter"),
+            true
+        ));
+        assert!(is_toggle_terminal_maximize_shortcut(
+            &stroke("ctrl-shift-enter"),
+            false
+        ));
+        assert!(!is_toggle_terminal_maximize_shortcut(
+            &stroke("cmd-shift-enter"),
+            false
+        ));
+
+        assert!(is_toggle_terminal_backtick_shortcut(&stroke("cmd-`"), true));
+        assert!(!is_toggle_terminal_backtick_shortcut(
+            &stroke("cmd-shift-`"),
+            true
+        ));
+        assert!(is_toggle_terminal_backtick_shortcut(
+            &stroke("ctrl-`"),
+            false
+        ));
+        assert!(!is_toggle_terminal_backtick_shortcut(
+            &stroke("ctrl-shift-`"),
+            false
+        ));
     }
 }

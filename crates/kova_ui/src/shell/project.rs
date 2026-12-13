@@ -1418,7 +1418,7 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.run_menu_action(ShellAction::ToggleTool(DockToolId::Terminal), window, cx);
+        self.toggle_right_terminal(window, cx);
     }
 
     pub(super) fn toggle_git_action(
