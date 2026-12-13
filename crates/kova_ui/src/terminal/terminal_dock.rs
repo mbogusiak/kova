@@ -357,6 +357,7 @@ pub struct TerminalDock {
     launch: TerminalLaunch,
     focus_handle: FocusHandle,
     renaming: Option<(TerminalTabId, String)>,
+    context_menu: Option<TerminalTabId>,
     is_maximized: bool,
 }
 
@@ -381,6 +382,7 @@ impl TerminalDock {
             launch,
             focus_handle: cx.focus_handle(),
             renaming: None,
+            context_menu: None,
             is_maximized: false,
         };
         dock.spawn_tab(cx);
@@ -455,6 +457,7 @@ impl TerminalDock {
     /// Opens a new tab and focuses it (`Cmd+T`).
     pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.renaming = None;
+        self.context_menu = None;
         self.spawn_tab(cx);
         self.focus_active(window, cx);
         cx.notify();
@@ -598,7 +601,16 @@ impl TerminalDock {
             .text_size(px(12.0))
             .cursor_pointer()
             .hover(|s| s.bg(hover))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |dock, _, _, cx| {
+                    cx.stop_propagation();
+                    dock.context_menu = Some(id);
+                    cx.notify();
+                }),
+            )
             .on_click(cx.listener(move |dock, event: &ClickEvent, window, cx| {
+                dock.context_menu = None;
                 if event.click_count() >= 2 {
                     dock.start_rename(id, window, cx);
                 } else {
@@ -692,6 +704,73 @@ impl TerminalDock {
                     .child("—"),
             )
     }
+
+    fn render_tab_context_menu(
+        menu_tab_id: TerminalTabId,
+        text_primary: gpui::Hsla,
+        text_muted: gpui::Hsla,
+        hover: gpui::Hsla,
+        cx: &Context<'_, Self>,
+    ) -> impl IntoElement {
+        let theme = cx.global::<KovaTheme>();
+        let elevated_bg = hsla_from_rgba(theme.surfaces().elevated);
+        let border_strong = hsla_from_rgba(theme.borders().strong);
+        div()
+            .id("terminal-tab-context-menu")
+            .absolute()
+            .top(px(TERMINAL_TAB_STRIP_HEIGHT_PX + 2.0))
+            .left(px(8.0))
+            .min_w(px(140.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(elevated_bg)
+            .border_1()
+            .border_color(border_strong)
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .id("terminal-tab-menu-rename")
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .text_size(px(12.0))
+                    .text_color(text_primary)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |dock, _, window, cx| {
+                            cx.stop_propagation();
+                            dock.context_menu = None;
+                            dock.start_rename(menu_tab_id, window, cx);
+                        }),
+                    )
+                    .child("Rename"),
+            )
+            .child(
+                div()
+                    .id("terminal-tab-menu-close")
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .text_size(px(12.0))
+                    .text_color(text_muted)
+                    .cursor_pointer()
+                    .hover(move |s| s.text_color(text_primary).bg(hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |dock, _, window, cx| {
+                            cx.stop_propagation();
+                            dock.context_menu = None;
+                            dock.close_tab(menu_tab_id, cx);
+                            dock.focus_active(window, cx);
+                        }),
+                    )
+                    .child("Close Tab"),
+            )
+    }
 }
 
 impl Render for TerminalDock {
@@ -752,11 +831,24 @@ impl Render for TerminalDock {
                 .child(view.clone())
         });
 
+        let context_menu = self.context_menu.map(|menu_tab_id| {
+            Self::render_tab_context_menu(menu_tab_id, text_primary, text_muted, hover, cx)
+        });
+
         div()
             .id("terminal-dock")
+            .relative()
             .key_context("TerminalDock")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_rename_key))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|dock, _, _, cx| {
+                    if dock.context_menu.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .size_full()
             .min_h(px(0.0))
             .min_w(px(0.0))
@@ -780,6 +872,7 @@ impl Render for TerminalDock {
                     .child(window_controls),
             )
             .children(body)
+            .children(context_menu)
     }
 }
 
