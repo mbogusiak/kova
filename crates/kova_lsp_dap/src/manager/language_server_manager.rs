@@ -80,10 +80,13 @@ impl StandaloneLspLauncher for CommandLspLauncher {
                         program: kind.label().to_owned(),
                         reason,
                     })?;
-            let client = LanguageServerClient::start_with_command(
+            let mut config = ClientRuntimeConfig::new(project_root);
+            config.initialization_options = command.initialization_options;
+            let client = LanguageServerClient::start_with_command_env(
                 Path::new(&command.program),
                 &command.args,
-                ClientRuntimeConfig::new(project_root),
+                &command.env,
+                config,
             )
             .await?;
             let pid = client.child_pid();

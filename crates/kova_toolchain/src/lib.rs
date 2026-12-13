@@ -9,6 +9,7 @@ pub mod error;
 pub mod java_debug;
 pub mod jdk;
 pub mod jdtls;
+pub mod node;
 pub mod omakase;
 pub mod updater;
 pub mod vineflower;
@@ -31,6 +32,12 @@ pub use jdk::{
     provision_temurin, select_project_jdk, select_tool_runtime_jdk,
 };
 pub use jdtls::{JdtlsLaunchOptions, JdtlsLaunchSpec, build_jdtls_launch_spec};
+pub use node::{
+    MAX_MONOREPO_PARENT_LEVELS, TsLanguageServerResolution, TsLanguageServerSource,
+    discover_node_bin_dirs, discover_node_bin_dirs_with_path, discover_project_tsserver,
+    ensure_omakase_ts_language_server, ensure_omakase_ts_language_server_with_env,
+    omakase_ts_lsp_dir, resolve_ts_language_server, resolve_ts_language_server_with_env,
+};
 pub use omakase::{
     InstalledJdtlsPaths, InstalledOmakaseState, InstalledToolRecord, OmakaseManager,
     OmakaseManifest, OmakasePackageFormat, OmakaseTool, OmakaseToolkit, PinnedArtifactSpec,

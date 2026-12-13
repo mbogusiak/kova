@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use kova_buffer::Utf16Point;
 use kova_core::completion::extract_completion_context;
@@ -28,6 +29,7 @@ pub struct TypeScriptLanguageService {
     sessions: Arc<Mutex<SessionMap>>,
     in_flight: Arc<Mutex<InFlightWakes>>,
     unavailable_notices: Arc<Mutex<HashSet<(PathBuf, LanguageServerKind)>>>,
+    omakase_ts_install_attempted: Arc<AtomicBool>,
     events: mpsc::UnboundedSender<AppEvent>,
 }
 
@@ -50,6 +52,7 @@ impl TypeScriptLanguageService {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             unavailable_notices: Arc::new(Mutex::new(HashSet::new())),
+            omakase_ts_install_attempted: Arc::new(AtomicBool::new(false)),
             events,
         }
     }
@@ -231,11 +234,14 @@ impl TypeScriptLanguageService {
                 let key_for_task = key.clone();
                 tokio::spawn(async move {
                     let result = async {
-                        let command = kind.command(&root)?;
-                        let client = LanguageServerClient::start_with_command(
+                        let command = service.resolve_launch_command(&root, kind).await?;
+                        let mut config = ClientRuntimeConfig::new(&root);
+                        config.initialization_options = command.initialization_options;
+                        let client = LanguageServerClient::start_with_command_env(
                             Path::new(&command.program),
                             &command.args,
-                            ClientRuntimeConfig::new(&root),
+                            &command.env,
+                            config,
                         )
                         .await
                         .map_err(|error| error.to_string())?;
@@ -272,6 +278,36 @@ impl TypeScriptLanguageService {
             if rx.changed().await.is_err() {
                 return Err("language server wake task terminated unexpectedly".to_owned());
             }
+        }
+    }
+
+    async fn resolve_launch_command(
+        &self,
+        root: &Path,
+        kind: LanguageServerKind,
+    ) -> Result<kova_lsp_dap::lsp::LanguageServerCommand, String> {
+        match kind.command(root) {
+            Ok(command) => Ok(command),
+            Err(initial_error) if kind == LanguageServerKind::TypeScript => {
+                if self
+                    .omakase_ts_install_attempted
+                    .swap(true, Ordering::AcqRel)
+                {
+                    return Err(initial_error);
+                }
+                let paths = kova_config::KovaPaths::resolve().map_err(|err| {
+                    format!("{initial_error} (failed to resolve Kova cache paths: {err})")
+                })?;
+                kova_toolchain::ensure_omakase_ts_language_server(&paths, &[])
+                    .await
+                    .map_err(|err| {
+                        format!(
+                            "typescript-language-server was not found locally or globally, and Omakase auto-install failed: {err}"
+                        )
+                    })?;
+                kind.command(root)
+            }
+            Err(error) => Err(error),
         }
     }
 

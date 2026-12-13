@@ -429,6 +429,23 @@ impl JdtlsClient {
     pub async fn start_with_command(
         program: &Path,
         args: &[String],
+        config: ClientRuntimeConfig,
+    ) -> Result<Self, LspDapError> {
+        Self::start_with_command_env(program, args, &std::collections::BTreeMap::new(), config)
+            .await
+    }
+
+    /// Starts a standalone language server command over stdio with explicit environment variable
+    /// overrides (e.g. an augmented `PATH` containing a discovered `node` binary) and initializes
+    /// the shared LSP session machinery.
+    ///
+    /// # Errors
+    /// [`LspDapError::SpawnFailed`] when the process cannot start, or any error of the
+    /// `initialize` request (the process is killed in that case).
+    pub async fn start_with_command_env(
+        program: &Path,
+        args: &[String],
+        env: &std::collections::BTreeMap<String, String>,
         mut config: ClientRuntimeConfig,
     ) -> Result<Self, LspDapError> {
         let program_name = program.display().to_string();
@@ -439,9 +456,8 @@ impl JdtlsClient {
         let boundary = WorktreePathBoundary::new(&config.project_root, &[])
             .map_err(|error| spawn_failed(format!("invalid worktree root: {error}")))?;
         config.project_root = boundary.root().to_path_buf();
-        let child_env =
-            ChildProcessEnvironment::from_process(&std::collections::BTreeMap::new())
-                .map_err(|error| spawn_failed(format!("child environment rejected: {error}")))?;
+        let child_env = ChildProcessEnvironment::from_process(env)
+            .map_err(|error| spawn_failed(format!("child environment rejected: {error}")))?;
         let mut child = Command::new(program)
             .args(args)
             .env_clear()
