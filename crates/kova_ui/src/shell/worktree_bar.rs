@@ -539,11 +539,9 @@ pub enum NewTaskField {
 }
 
 impl NewTaskField {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 5] = [
         Self::Branch,
         Self::BaseRef,
-        Self::AgentProvider,
-        Self::SymlinkAllowlist,
         Self::EnvOverrides,
         Self::PortOffset,
         Self::BasePort,
@@ -598,6 +596,10 @@ pub struct NewTaskWorktreeModal {
     pub base_port_input: String,
     /// Existing branch names in this project (used for pre-start collision rejection).
     pub existing_branches: Vec<String>,
+    /// Available Git branches offered in the `Base ref` dropdown (`main`/`master` first).
+    pub available_branches: Vec<String>,
+    /// Whether the `Base ref` branch picker dropdown is currently expanded.
+    pub base_dropdown_open: bool,
     /// Already reserved port offsets in this project (used for pre-start collision rejection).
     pub used_port_offsets: Vec<u16>,
     /// Currently focused input field.
@@ -620,6 +622,8 @@ impl NewTaskWorktreeModal {
             port_offset_input: String::new(),
             base_port_input: String::new(),
             existing_branches: Vec::new(),
+            available_branches: Vec::new(),
+            base_dropdown_open: false,
             used_port_offsets: Vec::new(),
             active_field: NewTaskField::Branch,
             error: None,
@@ -635,6 +639,33 @@ impl NewTaskWorktreeModal {
     ) -> Self {
         self.existing_branches = existing_branches;
         self.used_port_offsets = used_port_offsets;
+        self
+    }
+
+    /// Populates the `Base ref` branch dropdown and defaults `base_ref` to `master` or `main`
+    /// when present in the repository.
+    #[must_use]
+    pub fn with_available_branches(mut self, branches: Vec<String>) -> Self {
+        let mut ordered = Vec::with_capacity(branches.len());
+        let mut seen = std::collections::HashSet::with_capacity(branches.len());
+        for preferred in ["main", "master"] {
+            if branches.iter().any(|b| b == preferred) && seen.insert(preferred.to_owned()) {
+                ordered.push(preferred.to_owned());
+            }
+        }
+        for branch in branches {
+            if !branch.is_empty() && seen.insert(branch.clone()) {
+                ordered.push(branch);
+            }
+        }
+        if ordered.iter().any(|b| b == "main") {
+            "main".clone_into(&mut self.base_ref);
+        } else if ordered.iter().any(|b| b == "master") {
+            "master".clone_into(&mut self.base_ref);
+        } else if let Some(first) = ordered.first() {
+            self.base_ref.clone_from(first);
+        }
+        self.available_branches = ordered;
         self
     }
 
@@ -1047,12 +1078,33 @@ impl WorkspaceShell {
             .iter()
             .map(|item| item.branch.clone())
             .collect();
+        let mut available_branches: Vec<String> = Vec::new();
+        let repo_opt = self.git_repo.clone().or_else(|| {
+            self.canonical_project_root().and_then(|root| {
+                kova_tools::git::GitRepository::discover(root)
+                    .ok()
+                    .map(Arc::new)
+            })
+        });
+        if let Some(repo) = repo_opt
+            && let Ok(list) = repo.branches()
+        {
+            available_branches.extend(list.local.into_iter().map(|b| b.name));
+            available_branches.extend(list.remote.into_iter().map(|b| b.name));
+        }
+        if available_branches.is_empty() {
+            if let Some(base) = &default_base {
+                available_branches.push(base.clone());
+            }
+            available_branches.extend(existing_branches.iter().cloned());
+        }
         self.worktree_bar.close_item_menu();
         self.finish_menu.close();
         self.blocked_queue.close();
         self.new_task_modal = Some(
             NewTaskWorktreeModal::new(project_id, default_base)
-                .with_existing_state(existing_branches, Vec::new()),
+                .with_existing_state(existing_branches, Vec::new())
+                .with_available_branches(available_branches),
         );
         cx.notify();
     }
@@ -1868,33 +1920,7 @@ impl WorkspaceShell {
                 p,
                 cx,
             ))
-            .child(render_new_task_field(
-                NewTaskField::BaseRef,
-                "Base ref",
-                &modal.base_ref,
-                "main",
-                modal.active_field == NewTaskField::BaseRef,
-                p,
-                cx,
-            ))
-            .child(render_new_task_field(
-                NewTaskField::AgentProvider,
-                "Agent provider (optional)",
-                modal.agent_provider.as_deref().unwrap_or(""),
-                "none (claude / codex / gemini)",
-                modal.active_field == NewTaskField::AgentProvider,
-                p,
-                cx,
-            ))
-            .child(render_new_task_field(
-                NewTaskField::SymlinkAllowlist,
-                "Symlink allowlist (absolute paths, comma-separated)",
-                &modal.symlink_allowlist_input,
-                "/opt/shared-sdk",
-                modal.active_field == NewTaskField::SymlinkAllowlist,
-                p,
-                cx,
-            ))
+            .child(render_base_ref_dropdown(modal, p, cx))
             .child(render_new_task_field(
                 NewTaskField::EnvOverrides,
                 "Environment (KEY=VALUE, non-secret)",
@@ -2035,6 +2061,140 @@ fn stack_badge_and_color(stack: BuildSystemKind, theme: &KovaTheme) -> (&'static
         BuildSystemKind::Cargo => ("RS", hsla_from_rgba(theme.worktree().wt1)),
         BuildSystemKind::Unknown => ("PRJ", hsla_from_rgba(theme.text().secondary)),
     }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "declarative GPUI branch picker dropdown"
+)]
+fn render_base_ref_dropdown(
+    modal: &NewTaskWorktreeModal,
+    p: Palette,
+    cx: &Context<'_, WorkspaceShell>,
+) -> Div {
+    let focused = modal.active_field == NewTaskField::BaseRef || modal.base_dropdown_open;
+    let display_value = if modal.base_ref.is_empty() {
+        "main".to_owned()
+    } else {
+        modal.base_ref.clone()
+    };
+    let chevron = if modal.base_dropdown_open {
+        "▴"
+    } else {
+        "▾"
+    };
+    let mut container = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(p.text_secondary)
+                .child("Base branch"),
+        )
+        .child(
+            div()
+                .id("new-worktree-base-branch-trigger")
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if focused {
+                    p.border_focus
+                } else {
+                    p.border_subtle
+                })
+                .bg(p.input)
+                .hover(move |s| s.bg(p.hover))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .text_size(px(12.0))
+                .text_color(p.text_primary)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(m) = this.new_task_modal.as_mut() {
+                            m.active_field = NewTaskField::BaseRef;
+                            m.base_dropdown_open = !m.base_dropdown_open;
+                            m.error = None;
+                        }
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(display_value),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .pl(px(6.0))
+                        .text_size(px(11.0))
+                        .text_color(p.text_muted)
+                        .child(chevron),
+                ),
+        );
+
+    if modal.base_dropdown_open {
+        let mut list = div()
+            .id("new-worktree-base-branch-list")
+            .max_h(px(180.0))
+            .overflow_y_scroll()
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(hsla_from_rgba(cx.global::<KovaTheme>().borders().strong))
+            .bg(p.input)
+            .flex()
+            .flex_col();
+        for (idx, branch) in modal.available_branches.iter().enumerate() {
+            let is_selected = branch == &modal.base_ref;
+            let branch_value = branch.clone();
+            list = list.child(
+                div()
+                    .id(("new-worktree-base-branch-opt", idx))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .text_size(px(12.0))
+                    .text_color(if is_selected {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .bg(if is_selected { p.active } else { p.input })
+                    .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(m) = this.new_task_modal.as_mut() {
+                                m.base_ref.clone_from(&branch_value);
+                                m.base_dropdown_open = false;
+                                m.error = None;
+                            }
+                            window.focus(&this.focus_handle);
+                            cx.notify();
+                        }),
+                    )
+                    .child(branch.clone()),
+            );
+        }
+        container = container.child(list);
+    }
+
+    container
 }
 
 fn render_new_task_field(
