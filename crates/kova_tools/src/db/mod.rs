@@ -37,6 +37,12 @@ pub use hibernation::{
 
 /// Default maximum number of rows returned for SQL console / grid preview (`KOVA-109`).
 pub const DEFAULT_PREVIEW_ROW_LIMIT: usize = 100;
+
+/// Whether `kova_tools` was compiled with the optional `db-drivers` feature (`KOVA-111`).
+///
+/// The main `kova` IDE binary MUST compile with this set to `false` so pre-open DB driver
+/// RAM is literally `0 MB`; only the isolated `kova-db-worker` helper enables `db-drivers`.
+pub const DB_DRIVERS_COMPILED_IN: bool = cfg!(feature = "db-drivers");
 pub use kova_config::{
     ConnectionProfile, ConnectionScope, DatabaseDialect, DatabasesDocument, DbDriverIsolationMode,
     DbDriverLifecyclePolicy, EnvironmentTag, KovaPaths, PasswordStorage, PoolConfig, SshAuthMethod,
