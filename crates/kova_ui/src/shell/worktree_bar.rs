@@ -1255,7 +1255,7 @@ impl WorkspaceShell {
             .flex_nowrap()
             .items_center()
             .gap(px(4.0))
-            .overflow_x_scroll();
+            .overflow_hidden();
 
         if self.worktree_bar.items().is_empty() {
             items_row = items_row.child(
@@ -1430,17 +1430,18 @@ impl WorkspaceShell {
             .items_center()
             .gap(px(5.0))
             .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                this.worktree_bar.close_item_menu();
-                this.emit_worktree_command(WorktreeHostCommand::SelectWorktree {
-                    project_id: project_id.clone(),
-                    worktree_id: worktree_id.clone(),
-                });
-                cx.notify();
-            }));
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.worktree_bar.close_item_menu();
+                    this.emit_worktree_command(WorktreeHostCommand::SelectWorktree {
+                        project_id: project_id.clone(),
+                        worktree_id: worktree_id.clone(),
+                    });
+                    cx.notify();
+                }),
+            );
 
         if item.is_main_base {
             pill = pill
@@ -1530,14 +1531,15 @@ impl WorkspaceShell {
                     .text_size(px(11.0))
                     .text_color(p.text_muted)
                     .hover(move |style| style.bg(p.hover).text_color(p.text_primary))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                        this.finish_menu.close();
-                        this.worktree_bar.toggle_item_menu(menu_wt_id.clone());
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.finish_menu.close();
+                            this.worktree_bar.toggle_item_menu(menu_wt_id.clone());
+                            cx.notify();
+                        }),
+                    )
                     .child("⋯"),
             );
         }
