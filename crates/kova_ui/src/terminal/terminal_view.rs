@@ -126,6 +126,7 @@ pub struct TerminalView {
     status: Status,
     focus_handle: FocusHandle,
     font_family: String,
+    resolved_font_family: Option<SharedString>,
     font_size: f32,
     metrics: Option<CellMetrics>,
     grid_size: TerminalSize,
@@ -177,6 +178,7 @@ impl TerminalView {
             status: Status::Starting,
             focus_handle: cx.focus_handle(),
             font_family: launch.font_family.clone(),
+            resolved_font_family: None,
             font_size: launch.font_size,
             metrics: None,
             grid_size: TerminalSize::default(),
@@ -258,6 +260,7 @@ impl TerminalView {
     /// Changes the font; the grid is re-fitted on the next frame.
     pub fn set_font(&mut self, family: &str, size: f32, cx: &mut Context<'_, Self>) {
         family.clone_into(&mut self.font_family);
+        self.resolved_font_family = None;
         self.font_size = size;
         self.metrics = None;
         cx.notify();
@@ -309,12 +312,17 @@ impl TerminalView {
     }
 
     fn font(&self) -> Font {
+        let family = self
+            .resolved_font_family
+            .clone()
+            .unwrap_or_else(|| SharedString::from(self.font_family.clone()));
         Font {
-            family: self.font_family.clone().into(),
+            family,
             features: FontFeatures::default(),
             fallbacks: Some(FontFallbacks::from_fonts(vec![
-                "SF Mono".to_owned(),
                 "Menlo".to_owned(),
+                "Monaco".to_owned(),
+                "SF Mono".to_owned(),
                 "Cascadia Mono".to_owned(),
                 "DejaVu Sans Mono".to_owned(),
                 "monospace".to_owned(),
@@ -325,6 +333,10 @@ impl TerminalView {
     }
 
     fn ensure_metrics(&mut self, window: &Window) -> CellMetrics {
+        if self.resolved_font_family.is_none() {
+            self.resolved_font_family =
+                Some(resolve_installed_monospace_font(&self.font_family, window));
+        }
         if let Some(metrics) = self.metrics {
             return metrics;
         }
@@ -586,6 +598,39 @@ impl TerminalView {
             Status::Running | Status::Exited => None,
         }
     }
+}
+
+/// Resolves `preferred` against installed system fonts so missing families (such as
+/// `JetBrains Mono` on a clean macOS machine) fall back to a true installed monospace font
+/// (`Menlo`, `Monaco`, etc.) instead of the proportional system UI font (`SF Pro`).
+pub(crate) fn resolve_installed_monospace_font(preferred: &str, window: &Window) -> SharedString {
+    const MONO_CANDIDATES: &[&str] = &[
+        "Menlo",
+        "Monaco",
+        "SF Mono",
+        "JetBrains Mono",
+        "Cascadia Mono",
+        "Fira Code",
+        "DejaVu Sans Mono",
+        "Liberation Mono",
+        "Consolas",
+    ];
+    let installed = window.text_system().all_font_names();
+    if let Some(exact) = installed
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case(preferred))
+    {
+        return SharedString::from(exact.clone());
+    }
+    for candidate in MONO_CANDIDATES {
+        if let Some(found) = installed
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(candidate))
+        {
+            return SharedString::from(found.clone());
+        }
+    }
+    SharedString::from(preferred.to_owned())
 }
 
 fn same_style(a: &TextRun, b: &TextRun) -> bool {

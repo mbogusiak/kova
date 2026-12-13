@@ -262,6 +262,7 @@ pub struct EditorView {
     visible_shaped_lines: Vec<VisibleShapedLine>,
     font_size_px: f32,
     font_family: SharedString,
+    resolved_font_family: Option<SharedString>,
     line_cache: ShapedLineCache<ShapedLine>,
     line_scratch: String,
     scrollbar_hovered: bool,
@@ -321,6 +322,7 @@ impl EditorView {
             visible_shaped_lines: Vec::new(),
             font_size_px: DEFAULT_EDITOR_FONT_SIZE_PX,
             font_family: SharedString::from("JetBrains Mono"),
+            resolved_font_family: None,
             line_cache: ShapedLineCache::default(),
             line_scratch: String::with_capacity(256),
             scrollbar_hovered: false,
@@ -1066,6 +1068,7 @@ impl EditorView {
         }
         if family_changed {
             self.font_family = SharedString::from(family.to_owned());
+            self.resolved_font_family = None;
         }
         self.font_size_px = size;
         self.last_viewport.line_height = ViewportMetrics::quantized_line_height(size);
@@ -1164,13 +1167,18 @@ impl EditorView {
     }
 
     pub(crate) fn editor_font(&self) -> Font {
+        let family = self
+            .resolved_font_family
+            .clone()
+            .unwrap_or_else(|| self.font_family.clone());
         Font {
-            family: self.font_family.clone(),
+            family,
             features: FontFeatures::default(),
             fallbacks: Some(FontFallbacks::from_fonts(vec![
+                "Menlo".to_owned(),
+                "Monaco".to_owned(),
                 "SF Mono".to_owned(),
                 "Cascadia Mono".to_owned(),
-                "Menlo".to_owned(),
                 "ui-monospace".to_owned(),
                 "monospace".to_owned(),
             ])),
@@ -1180,12 +1188,17 @@ impl EditorView {
     }
 
     pub(crate) fn gutter_font(&self, bold: bool) -> Font {
+        let family = self
+            .resolved_font_family
+            .clone()
+            .unwrap_or_else(|| self.font_family.clone());
         Font {
-            family: self.font_family.clone(),
+            family,
             features: FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)])),
             fallbacks: Some(FontFallbacks::from_fonts(vec![
-                "SF Mono".to_owned(),
                 "Menlo".to_owned(),
+                "Monaco".to_owned(),
+                "SF Mono".to_owned(),
                 "ui-monospace".to_owned(),
                 "monospace".to_owned(),
             ])),
@@ -2675,7 +2688,15 @@ impl EditorView {
 impl EventEmitter<EditorEvent> for EditorView {}
 
 impl Render for EditorView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        if self.resolved_font_family.is_none() {
+            self.resolved_font_family = Some(
+                crate::terminal::terminal_view::resolve_installed_monospace_font(
+                    self.font_family.as_ref(),
+                    window,
+                ),
+            );
+        }
         // A sibling split may have edited the shared document since the last frame.
         if self.state.sync_external_edits() {
             let snap = self.state.snapshot();
