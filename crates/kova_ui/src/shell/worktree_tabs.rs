@@ -34,7 +34,6 @@ use crate::dock::{
 use crate::document::DocumentState;
 use crate::editor::shared::SharedBuffer;
 use crate::git::DiffSource;
-use crate::keymap::DebugShellAction;
 use crate::test_runner::TestRunnerModel;
 
 /// Live in-memory editor and runtime state preserved for an inactive worktree across switches
@@ -382,7 +381,7 @@ impl WorkspaceShell {
             }
             RunDebugWidgetAction::Debug => {
                 self.tab_bar_run_widget.close_dropdown();
-                self.run_debug_action(DebugShellAction::DebugContext, window, cx);
+                self.debug_selected_configuration_or_context(window, cx);
                 self.sync_tab_bar_run_widget();
             }
         }

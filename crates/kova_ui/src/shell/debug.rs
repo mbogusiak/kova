@@ -12,7 +12,8 @@ use gpui::{
     AnyElement, Context, Div, IntoElement, ParentElement, Styled, Window, div, px, relative,
 };
 
-use kova_core::WorktreeId;
+use kova_config::RunConfigKind;
+use kova_core::{BuildSystemKind, WorktreeId};
 use kova_syntax::{EntryPoint, EntryPointKind};
 
 use super::{Palette, WorkspaceShell};
@@ -80,14 +81,23 @@ impl WorkspaceShell {
         for command in commands {
             if let Some(sink) = &self.debug_sink {
                 sink(session_id, command);
-            } else if matches!(command, DebugCommand::Start(_)) {
+            } else if let DebugCommand::Start(ref req) = command {
+                let message = match req.target_kind {
+                    DebugTargetKind::NodeScript
+                    | DebugTargetKind::JsTest
+                    | DebugTargetKind::ReactBrowser => {
+                        "js-debug adapter is not installed or no debugger host is attached: \
+                         install `vscode-js-debug` into Kova's Omakase cache, set \
+                         KOVA_JS_DEBUG_PATH, or set KOVA_NODE_DAP_ADAPTER=host:port."
+                            .to_owned()
+                    }
+                    _ => "No debugger host attached: start Kova with `kova <project-dir>`."
+                        .to_owned(),
+                };
                 self.debugger.apply(
                     session_id,
                     DebugUpdate::Status(DebuggerStatus::Terminated {
-                        message: Some(
-                            "No debugger host attached: start Kova with `kova <project-dir>`."
-                                .to_owned(),
-                        ),
+                        message: Some(message),
                     }),
                 );
             }
@@ -186,7 +196,110 @@ impl WorkspaceShell {
         self.keymap.reset();
     }
 
-    /// Starts debugging the entry point at the caret (`main`, test class/method, or Node/Dart
+    /// Handles the editor tab bar `Debug` (`🐞`) button (`KOVA-131`): when a `NodeScript` run
+    /// configuration is selected, launches the matching `js-debug` session (React browser,
+    /// Vitest/Jest test runner, or Node script); otherwise falls back to context debugging.
+    pub(super) fn debug_selected_configuration_or_context(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(idx) = self.tab_bar_run_widget.selected_index()
+            && let Some(config) = self.run_configs.get(idx).cloned()
+            && config.kind == RunConfigKind::NodeScript
+        {
+            let script = config
+                .task
+                .as_deref()
+                .unwrap_or(&config.name)
+                .trim()
+                .to_owned();
+            if !script.is_empty() {
+                self.start_debug_for_node_script(&script, cx);
+                return;
+            }
+        }
+        self.run_debug_action(DebugShellAction::DebugContext, window, cx);
+    }
+
+    fn resolve_react_dev_server_port(&self, root: &Path, script: Option<&str>) -> u16 {
+        if let Some(port) = self
+            .active_port_badge
+            .as_ref()
+            .and_then(|badge| badge.active_port.or(badge.configured_port))
+        {
+            return port;
+        }
+        let active_wt = self.active_worktree_id();
+        if let Some(port) = self
+            .port_config_for_project_run(root, active_wt.as_ref(), script)
+            .and_then(|cfg| cfg.configured_port().ok().flatten())
+        {
+            return port;
+        }
+        let scripts = kova_core::parse_package_json_scripts(root);
+        let matched = script
+            .and_then(|name| scripts.iter().find(|s| s.name == name))
+            .or_else(|| {
+                ["dev", "start"]
+                    .into_iter()
+                    .find_map(|name| scripts.iter().find(|s| s.name == name))
+            });
+        kova_core::detect_node_dev_base_port(root, matched.map(|s| s.command.as_str()))
+    }
+
+    fn start_debug_for_node_script(&mut self, script: &str, cx: &mut Context<'_, Self>) {
+        let Some(root) = self.project.root_owned() else {
+            return;
+        };
+        self.save_dirty_project_files(cx);
+        let active_file = self
+            .active_document_key()
+            .map(|key| self.debug_abs_path(&key));
+        let build_system = BuildSystemKind::detect(&root);
+        let worktree_id = self.active_worktree_id();
+
+        let (label, target, kind, target_file) =
+            if kova_core::is_dev_server_script(script) && build_system == BuildSystemKind::React {
+                let port = self.resolve_react_dev_server_port(&root, Some(script));
+                (
+                    format!("Debug {script} (localhost:{port})"),
+                    format!("http://localhost:{port}"),
+                    DebugTargetKind::ReactBrowser,
+                    active_file,
+                )
+            } else if is_js_test_script(&root, script) {
+                (
+                    format!("Debug {script}"),
+                    String::new(),
+                    DebugTargetKind::JsTest,
+                    active_file.filter(|path| is_js_test_file(path)),
+                )
+            } else {
+                (
+                    format!("Debug {script}"),
+                    script.to_owned(),
+                    DebugTargetKind::NodeScript,
+                    active_file,
+                )
+            };
+
+        let command = self.debugger.start_target_in_worktree(
+            worktree_id,
+            label,
+            target,
+            kind,
+            target_file,
+            None,
+            Some(root),
+        );
+        self.dock_layout.bottom_open = Some(DockToolId::Debug);
+        self.send_debug([command]);
+        self.refresh_debug_gutters(cx);
+        cx.notify();
+    }
+
+    /// Starts debugging the entry point at the caret (`main`, test class/method, or Node/React/Dart
     /// script).
     fn start_debug_session(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) {
         let entry = self
@@ -206,7 +319,11 @@ impl WorkspaceShell {
                 || doc_key.display().to_string(),
                 |n| n.to_string_lossy().into_owned(),
             );
-            let target = abs_file.display().to_string();
+            let target = if kind == DebugTargetKind::JsTest {
+                String::new()
+            } else {
+                abs_file.display().to_string()
+            };
             let command = self.debugger.start_target_in_worktree(
                 self.active_worktree_id(),
                 label,
@@ -220,6 +337,37 @@ impl WorkspaceShell {
             self.send_debug([command]);
             self.refresh_debug_gutters(cx);
             return;
+        }
+        if let Some(root) = self.project.root_owned() {
+            match BuildSystemKind::detect(&root) {
+                BuildSystemKind::React => {
+                    let port = self.resolve_react_dev_server_port(&root, None);
+                    self.save_dirty_project_files(cx);
+                    let command = self.debugger.start_target_in_worktree(
+                        self.active_worktree_id(),
+                        format!("Debug React (localhost:{port})"),
+                        format!("http://localhost:{port}"),
+                        DebugTargetKind::ReactBrowser,
+                        None,
+                        None,
+                        Some(root),
+                    );
+                    self.dock_layout.bottom_open = Some(DockToolId::Debug);
+                    self.send_debug([command]);
+                    self.refresh_debug_gutters(cx);
+                    return;
+                }
+                BuildSystemKind::Node => {
+                    let scripts = kova_core::parse_package_json_scripts(&root);
+                    let default_script = ["dev", "start", "test"]
+                        .into_iter()
+                        .find(|name| scripts.iter().any(|s| s.name == *name))
+                        .unwrap_or("start");
+                    self.start_debug_for_node_script(default_script, cx);
+                    return;
+                }
+                _ => {}
+            }
         }
         self.set_notice(
             StatusKind::Info,
@@ -296,12 +444,18 @@ impl WorkspaceShell {
                 return;
             }
             EntryPointKind::JsTestSuite | EntryPointKind::JsTestCase => {
-                self.set_notice(
-                    StatusKind::Info,
-                    "JS/TS test debugging is not yet available; use Run".to_owned(),
-                    cx,
-                );
-                return;
+                self.save_dirty_project_files(cx);
+                let label = super::test_label(&target);
+                let abs_file = file_path.map(|path| self.debug_abs_path(&path));
+                self.debugger.start_target_in_worktree(
+                    worktree_id,
+                    label,
+                    target,
+                    DebugTargetKind::JsTest,
+                    abs_file,
+                    None,
+                    self.project.root_owned(),
+                )
             }
         };
         self.dock_layout.bottom_open = Some(DockToolId::Debug);
@@ -555,7 +709,11 @@ fn detect_script_debug_target(path: &Path) -> Option<DebugTargetKind> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
         "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" => {
-            Some(DebugTargetKind::NodeScript)
+            if is_js_test_file(path) {
+                Some(DebugTargetKind::JsTest)
+            } else {
+                Some(DebugTargetKind::NodeScript)
+            }
         }
         "dart" => {
             let is_test = path
@@ -569,5 +727,56 @@ fn detect_script_debug_target(path: &Path) -> Option<DebugTargetKind> {
             })
         }
         _ => None,
+    }
+}
+
+fn is_js_test_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.contains(".test.") || lower.contains(".spec.")
+}
+
+fn is_js_test_script(root: &Path, script: &str) -> bool {
+    let lower_name = script.to_ascii_lowercase();
+    if lower_name == "test" || lower_name.starts_with("test:") {
+        return true;
+    }
+    kova_core::parse_package_json_scripts(root)
+        .into_iter()
+        .find(|entry| entry.name == script)
+        .is_some_and(|entry| {
+            let cmd = entry.command.to_ascii_lowercase();
+            cmd.contains("vitest") || cmd.contains("jest")
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_js_ts_tsx_jsx_script_and_test_debug_targets() {
+        assert_eq!(
+            detect_script_debug_target(Path::new("src/App.tsx")),
+            Some(DebugTargetKind::NodeScript)
+        );
+        assert_eq!(
+            detect_script_debug_target(Path::new("src/index.ts")),
+            Some(DebugTargetKind::NodeScript)
+        );
+        assert_eq!(
+            detect_script_debug_target(Path::new("src/Card.jsx")),
+            Some(DebugTargetKind::NodeScript)
+        );
+        assert_eq!(
+            detect_script_debug_target(Path::new("src/Button.test.tsx")),
+            Some(DebugTargetKind::JsTest)
+        );
+        assert_eq!(
+            detect_script_debug_target(Path::new("src/utils.spec.ts")),
+            Some(DebugTargetKind::JsTest)
+        );
     }
 }

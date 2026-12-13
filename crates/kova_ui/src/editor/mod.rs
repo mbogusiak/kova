@@ -596,10 +596,14 @@ impl EditorView {
                 )
             })
             .or_else(|| {
-                syntax
-                    .entry_points()
-                    .iter()
-                    .find(|e| e.kind == kova_syntax::EntryPointKind::JvmTestClass)
+                syntax.entry_points().iter().find(|e| {
+                    matches!(
+                        e.kind,
+                        kova_syntax::EntryPointKind::JvmTestClass
+                            | kova_syntax::EntryPointKind::JsTestSuite
+                            | kova_syntax::EntryPointKind::JsTestCase
+                    )
+                })
             })
             .cloned()
     }

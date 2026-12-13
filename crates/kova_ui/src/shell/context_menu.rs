@@ -616,6 +616,14 @@ fn append_editor_run_debug_items(
                     enabled: true,
                     action: ContextMenuAction::RunEntryPoint(method.clone()),
                 });
+                items.push(ContextMenuItem::Action {
+                    id: "debug-js-test",
+                    icon: ContextMenuIcon::Debug,
+                    label: format!("Debug '{name}'"),
+                    shortcut: None,
+                    enabled: true,
+                    action: ContextMenuAction::DebugEntryPoint(method.clone()),
+                });
                 if let Some(suite) = class {
                     let suite_raw = suite.class_name.as_deref().unwrap_or(&suite.label);
                     let suite_name = truncate_menu_label(suite_raw, CONTEXT_MENU_MAX_NAME_CHARS);
@@ -626,6 +634,14 @@ fn append_editor_run_debug_items(
                         shortcut: None,
                         enabled: true,
                         action: ContextMenuAction::RunEntryPoint(suite.clone()),
+                    });
+                    items.push(ContextMenuItem::Action {
+                        id: "debug-js-suite",
+                        icon: ContextMenuIcon::Debug,
+                        label: format!("Debug '{suite_name}'"),
+                        shortcut: None,
+                        enabled: true,
+                        action: ContextMenuAction::DebugEntryPoint(suite.clone()),
                     });
                 }
                 items.push(ContextMenuItem::Separator);
@@ -695,16 +711,14 @@ fn append_editor_run_debug_items(
                 enabled: true,
                 action: ContextMenuAction::RunEntryPoint(cls.clone()),
             });
-            if cls.kind != EntryPointKind::JsTestSuite {
-                items.push(ContextMenuItem::Action {
-                    id: "debug-class",
-                    icon: ContextMenuIcon::Debug,
-                    label: format!("Debug '{cls_name}'"),
-                    shortcut: None,
-                    enabled: true,
-                    action: ContextMenuAction::DebugEntryPoint(cls.clone()),
-                });
-            }
+            items.push(ContextMenuItem::Action {
+                id: "debug-class",
+                icon: ContextMenuIcon::Debug,
+                label: format!("Debug '{cls_name}'"),
+                shortcut: None,
+                enabled: true,
+                action: ContextMenuAction::DebugEntryPoint(cls.clone()),
+            });
             items.push(ContextMenuItem::Separator);
         }
         (None, None) => {}

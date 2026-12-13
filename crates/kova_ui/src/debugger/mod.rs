@@ -155,7 +155,7 @@ impl DebuggerStatus {
     pub fn label(&self) -> String {
         match self {
             Self::Idle => "Not started".to_owned(),
-            Self::Connecting => "Connecting to java-debug…".to_owned(),
+            Self::Connecting => "Connecting to debugger…".to_owned(),
             Self::Running => "Running".to_owned(),
             Self::Suspended { reason, .. } => format!("Suspended ({reason})"),
             Self::Terminated { message: None } => "Terminated".to_owned(),
@@ -184,7 +184,7 @@ pub enum EvaluateTarget {
     Watch(usize),
 }
 
-/// Kind of target launched by a debug session (`KOVA-063`, `KOVA-104`).
+/// Kind of target launched by a debug session (`KOVA-063`, `KOVA-104`, `KOVA-131`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DebugTargetKind {
     /// Standard JVM `main` class launched directly via `java-debug`.
@@ -192,8 +192,12 @@ pub enum DebugTargetKind {
     MainClass,
     /// `JUnit` / `Spock` test class or method launched via Gradle/Maven with JDWP suspended.
     JvmTest,
-    /// Node.js / TypeScript script or package script via `js-debug`.
+    /// Node.js / TypeScript script or package script via `js-debug` (`pwa-node`).
     NodeScript,
+    /// Vitest or Jest test suite / test case via `js-debug` (`pwa-node`) (`KOVA-131`).
+    JsTest,
+    /// React / Vite / Next.js web app in Chrome or Edge via `js-debug` (`pwa-chrome`) (`KOVA-131`).
+    ReactBrowser,
     /// Dart or Flutter application entry point via `dart debug_adapter`.
     DartApp,
     /// Dart or Flutter test file via `dart debug_adapter`.
@@ -1569,5 +1573,81 @@ mod tests {
         wt_a.start("A", "com.acme.A", None, None);
         wt_b.start("B", "com.acme.B", None, None);
         assert_ne!(wt_a.session_id(), wt_b.session_id());
+    }
+
+    #[test]
+    fn supports_breakpoints_and_sync_in_tsx_ts_jsx_and_js_files() {
+        let mut model = DebuggerModel::default();
+        let tsx = PathBuf::from("/work/src/App.tsx");
+        let ts = PathBuf::from("/work/src/utils/format.ts");
+        let jsx = PathBuf::from("/work/src/LegacyCard.jsx");
+        let js = PathBuf::from("/work/src/entry.js");
+
+        // Offline toggling works for all JS/TS/React extensions without filtering.
+        assert_eq!(model.toggle_breakpoint(&tsx, 14), None);
+        assert_eq!(model.toggle_breakpoint(&ts, 8), None);
+        assert_eq!(model.toggle_breakpoint(&jsx, 22), None);
+        assert_eq!(model.toggle_breakpoint(&js, 5), None);
+        model.set_condition(&tsx, 14, Some("count > 3".to_owned()));
+        model.set_log_message(&ts, 8, Some("formatted={value}".to_owned()));
+
+        assert_eq!(
+            model.gutter_icons(&tsx).get(&13),
+            Some(&BreakpointIcon::Conditional)
+        );
+        assert_eq!(
+            model.gutter_icons(&ts).get(&7),
+            Some(&BreakpointIcon::Logpoint)
+        );
+        assert_eq!(
+            model.gutter_icons(&jsx).get(&21),
+            Some(&BreakpointIcon::Line)
+        );
+        assert_eq!(model.gutter_icons(&js).get(&4), Some(&BreakpointIcon::Line));
+
+        // Starting a JsTest session includes all JS/TS/React breakpoints in the launch request.
+        let cmd = model.start_target_in_worktree(
+            None,
+            "App renders",
+            "App renders",
+            DebugTargetKind::JsTest,
+            Some(PathBuf::from("/work/src/App.test.tsx")),
+            None,
+            Some(PathBuf::from("/work")),
+        );
+        let DebugCommand::Start(req) = cmd else {
+            panic!("expected DebugCommand::Start");
+        };
+        assert_eq!(req.target_kind, DebugTargetKind::JsTest);
+        assert!(req.breakpoints.contains_key(&tsx));
+        assert!(req.breakpoints.contains_key(&ts));
+        assert!(req.breakpoints.contains_key(&jsx));
+        assert!(req.breakpoints.contains_key(&js));
+
+        // Toggling a breakpoint in a .tsx file while active emits SetBreakpoints.
+        let sync = model.toggle_breakpoint(&tsx, 30);
+        assert!(matches!(
+            sync,
+            Some(DebugCommand::SetBreakpoints { ref file, ref breakpoints })
+                if file == &tsx && breakpoints.contains_key(&14) && breakpoints.contains_key(&30)
+        ));
+
+        // Starting a ReactBrowser session preserves breakpoints too.
+        let browser_cmd = model.start_target_in_worktree(
+            None,
+            "Debug dev (localhost:5173)",
+            "http://localhost:5173",
+            DebugTargetKind::ReactBrowser,
+            Some(tsx.clone()),
+            None,
+            Some(PathBuf::from("/work")),
+        );
+        assert!(matches!(
+            browser_cmd,
+            DebugCommand::Start(ref req)
+                if req.target_kind == DebugTargetKind::ReactBrowser
+                    && req.main_class == "http://localhost:5173"
+                    && req.breakpoints.contains_key(&tsx)
+        ));
     }
 }
