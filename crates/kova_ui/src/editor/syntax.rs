@@ -113,7 +113,10 @@ impl EditorSyntax {
             if ep.start_line > row || row > ep.end_line {
                 continue;
             }
-            if ep.kind == EntryPointKind::JvmTestClass {
+            if matches!(
+                ep.kind,
+                EntryPointKind::JvmTestClass | EntryPointKind::JsTestSuite
+            ) {
                 if best_class.is_none_or(|cur| span_len(ep) < span_len(cur)) {
                     best_class = Some(ep);
                 }
@@ -197,6 +200,8 @@ impl RunEntryPointRequested {
             EntryPointKind::JvmTestMethod => format!("JUnit test: {}", self.symbol_name),
             EntryPointKind::JvmTestClass => format!("JUnit test class: {}", self.symbol_name),
             EntryPointKind::DartTest => format!("Dart test: {}", self.symbol_name),
+            EntryPointKind::JsTestSuite => format!("JS/TS test suite: {}", self.symbol_name),
+            EntryPointKind::JsTestCase => format!("JS/TS test: {}", self.symbol_name),
             EntryPointKind::HttpRequest => format!("HTTP request: {}", self.label),
             EntryPointKind::SqlStatement => format!("SQL statement: {}", self.label),
         };
@@ -319,6 +324,31 @@ public class OrderService {
         assert_eq!(request.symbol_name, "renders counter");
         assert_eq!(request.kind, EntryPointKind::DartTest);
         assert!(request.log_line().contains("Dart test: renders counter"));
+    }
+
+    #[test]
+    fn js_tsx_test_gutter_request_routes_suite_and_case() {
+        let syntax = build(
+            SyntaxLanguage::TypeScript,
+            "describe('Button', () => {\n  it('renders label', () => {});\n});\n",
+        );
+        let suite = syntax
+            .entry_point_at(0)
+            .expect("JS test suite gutter entry");
+        assert_eq!(suite.kind, EntryPointKind::JsTestSuite);
+        let case = syntax.entry_point_at(1).expect("JS test case gutter entry");
+        assert_eq!(case.kind, EntryPointKind::JsTestCase);
+
+        let enclosing = syntax.enclosing_entry_points_at(1);
+        assert_eq!(enclosing.class, Some(suite));
+        assert_eq!(enclosing.method, Some(case));
+
+        let req = RunEntryPointRequested::from_entry_point(
+            case,
+            Some(PathBuf::from("src/Button.test.tsx")),
+        );
+        assert_eq!(req.symbol_name, "Button renders label");
+        assert!(req.log_line().contains("JS/TS test: Button renders label"));
     }
 
     #[test]

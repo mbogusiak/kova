@@ -22,7 +22,9 @@ pub use engine::{
     DEFAULT_PARSE_TIMEOUT, ParseJobHandle, ParseRequest, SyntaxEngine, SyntaxEngineConfig,
     SyntaxTreeStore,
 };
-pub use entry_points::{EntryPoint, EntryPointKind, GutterIconRole, detect_entry_points};
+pub use entry_points::{
+    EntryPoint, EntryPointKind, GutterIconRole, detect_entry_points, is_js_test_file_path,
+};
 pub use error::SyntaxError;
 pub use folding::{FoldKind, FoldRange, extract_folds};
 pub use highlight::{HighlightSpan, Highlighter};

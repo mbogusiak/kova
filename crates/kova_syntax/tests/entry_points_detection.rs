@@ -608,3 +608,166 @@ void main() {
     assert_eq!(entries[1].line, 7);
     assert_eq!(entries[1].method_name.as_deref(), Some("renders counter"));
 }
+
+#[test]
+fn js_ts_entry_points_detect_describe_it_test_only_and_each_in_tsx_and_spec() {
+    let tsx_test = r#"import { describe, it, test, expect } from 'vitest';
+import { render } from '@testing-library/react';
+import { Button } from './Button';
+
+describe('Button', () => {
+  it('renders label', () => {
+    render(<Button label="Save" />);
+  });
+
+  it.only("handles click", async () => {
+    expect(true).toBe(true);
+  });
+
+  test.each([1, 2, 3])(`renders variant %i`, (n) => {
+    expect(n).toBeGreaterThan(0);
+  });
+
+  it(`interpolated ${1 + 2} is skipped`, () => {});
+});
+
+describe.only('Nested', () => {
+  test('standalone case', function () {
+    expect(1).toBe(1);
+  });
+});
+
+describe.each(['a', 'b'])('Param suite %s', (x) => {
+  test.only('param case', () => {
+    expect(x).toBeTruthy();
+  });
+});
+"#;
+
+    let (_snapshot, entries) = parse_and_detect(SyntaxLanguage::TypeScript, tsx_test);
+    assert_eq!(entries.len(), 8);
+
+    assert_eq!(entries[0].kind, EntryPointKind::JsTestSuite);
+    assert_eq!(entries[0].icon_role, GutterIconRole::RunAll);
+    assert_eq!(entries[0].line, 4);
+    assert_eq!(entries[0].qualified_target(), "Button");
+
+    assert_eq!(entries[1].kind, EntryPointKind::JsTestCase);
+    assert_eq!(entries[1].icon_role, GutterIconRole::Run);
+    assert_eq!(entries[1].line, 5);
+    assert_eq!(entries[1].method_name.as_deref(), Some("renders label"));
+    assert_eq!(entries[1].qualified_target(), "Button renders label");
+
+    assert_eq!(entries[2].kind, EntryPointKind::JsTestCase);
+    assert_eq!(entries[2].line, 9);
+    assert_eq!(entries[2].method_name.as_deref(), Some("handles click"));
+    assert_eq!(entries[2].qualified_target(), "Button handles click");
+
+    assert_eq!(entries[3].kind, EntryPointKind::JsTestCase);
+    assert_eq!(entries[3].line, 13);
+    assert_eq!(
+        entries[3].method_name.as_deref(),
+        Some("renders variant %i")
+    );
+    assert_eq!(entries[3].qualified_target(), "Button renders variant %i");
+
+    assert_eq!(entries[4].kind, EntryPointKind::JsTestSuite);
+    assert_eq!(entries[4].icon_role, GutterIconRole::RunAll);
+    assert_eq!(entries[4].line, 20);
+    assert_eq!(entries[4].qualified_target(), "Nested");
+
+    assert_eq!(entries[5].kind, EntryPointKind::JsTestCase);
+    assert_eq!(entries[5].line, 21);
+    assert_eq!(entries[5].qualified_target(), "Nested standalone case");
+
+    assert_eq!(entries[6].kind, EntryPointKind::JsTestSuite);
+    assert_eq!(entries[6].icon_role, GutterIconRole::RunAll);
+    assert_eq!(entries[6].line, 26);
+    assert_eq!(entries[6].qualified_target(), "Param suite %s");
+
+    assert_eq!(entries[7].kind, EntryPointKind::JsTestCase);
+    assert_eq!(entries[7].line, 27);
+    assert_eq!(entries[7].qualified_target(), "Param suite %s param case");
+}
+
+#[test]
+fn js_ts_entry_points_detect_playwright_test_describe_and_js_spec() {
+    let spec = "import { test, expect } from '@playwright/test';
+
+test.describe('Login flow', () => {
+  test('signs in with valid credentials', async ({ page }) => {
+    await page.goto('/login');
+  });
+});
+
+test('top-level smoke check', () => {});
+";
+
+    let (_snapshot, entries) = parse_and_detect(SyntaxLanguage::JavaScript, spec);
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].kind, EntryPointKind::JsTestSuite);
+    assert_eq!(entries[0].icon_role, GutterIconRole::RunAll);
+    assert_eq!(entries[0].line, 2);
+    assert_eq!(entries[0].qualified_target(), "Login flow");
+
+    assert_eq!(entries[1].kind, EntryPointKind::JsTestCase);
+    assert_eq!(entries[1].icon_role, GutterIconRole::Run);
+    assert_eq!(entries[1].line, 3);
+    assert_eq!(
+        entries[1].qualified_target(),
+        "Login flow signs in with valid credentials"
+    );
+
+    assert_eq!(entries[2].kind, EntryPointKind::JsTestCase);
+    assert_eq!(entries[2].line, 8);
+    assert_eq!(entries[2].qualified_target(), "top-level smoke check");
+}
+
+#[test]
+fn regular_tsx_component_has_no_false_positive_test_entry_points() {
+    let component = r#"import React, { useEffect, useState } from 'react';
+
+const EMAIL_RE = /^[^@]+@[^@]+$/;
+
+export function ContactForm({ initial }: { initial: string }) {
+  const [email, setEmail] = useState(initial);
+  const valid = EMAIL_RE.test(email);
+
+  useEffect(() => {
+    console.log('test', valid);
+  }, [valid]);
+
+  function test(value: string) {
+    return value.trim();
+  }
+
+  return (
+    <form data-testid="contact-form">
+      <input value={test(email)} onChange={(e) => setEmail(e.target.value)} />
+      <span>describe it test</span>
+    </form>
+  );
+}
+"#;
+
+    let (_snapshot, entries) = parse_and_detect(SyntaxLanguage::TypeScript, component);
+    assert!(
+        entries.is_empty(),
+        "regular TSX component must not produce test entry points, got: {entries:?}"
+    );
+}
+
+#[test]
+fn js_test_file_path_helper_recognizes_conventions() {
+    use kova_syntax::is_js_test_file_path;
+    use std::path::Path;
+
+    assert!(is_js_test_file_path(Path::new("src/Button.test.tsx")));
+    assert!(is_js_test_file_path(Path::new("e2e/login.spec.ts")));
+    assert!(is_js_test_file_path(Path::new("src/__tests__/utils.js")));
+    assert!(is_js_test_file_path(Path::new("src/foo.test.mjs")));
+    assert!(is_js_test_file_path(Path::new("src/foo.spec.cjs")));
+    assert!(!is_js_test_file_path(Path::new("src/Button.tsx")));
+    assert!(!is_js_test_file_path(Path::new("src/utils.ts")));
+    assert!(!is_js_test_file_path(Path::new("README.test.md")));
+}

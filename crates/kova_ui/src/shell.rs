@@ -1789,7 +1789,11 @@ impl WorkspaceShell {
     fn handle_run_request(&mut self, request: &RunEntryPointRequested, cx: &mut Context<'_, Self>) {
         if matches!(
             request.kind,
-            EntryPointKind::JvmTestMethod | EntryPointKind::JvmTestClass | EntryPointKind::DartTest
+            EntryPointKind::JvmTestMethod
+                | EntryPointKind::JvmTestClass
+                | EntryPointKind::DartTest
+                | EntryPointKind::JsTestSuite
+                | EntryPointKind::JsTestCase
         ) {
             let label = test_label(&request.symbol_name);
             let file = match (self.project.root(), &request.file_path) {

@@ -12,8 +12,8 @@ use std::time::SystemTime;
 
 use kova_config::{ChildProcessEnvironment, WorktreePathBoundary, redact_sensitive_text};
 use kova_toolchain::{
-    DartSdkKind, ToolchainEnvOptions, build_augmented_path, discover_dart_sdk, resolve_executable,
-    resolve_toolchain_env,
+    DartSdkKind, MAX_MONOREPO_PARENT_LEVELS, ToolchainEnvOptions, build_augmented_path,
+    discover_dart_sdk, discover_node_bin_dirs_with_path, resolve_executable, resolve_toolchain_env,
 };
 use kova_tools::junit::{
     BuildCommand, BuildTool, CargoTestOutputParser, CompilerOutputParser, DiagnosticLevel,
@@ -28,6 +28,7 @@ use crate::bsp::client::{
     BspClient, BspConnectionDetails, BspTestParams, BuildTargetIdentifier, select_test_targets,
 };
 use crate::bsp::events::BspEvent;
+use crate::bsp::js_test::{JsTestOutputParser, plan_js_test_command};
 use crate::error::LspDapError;
 use crate::lsp::sync::path_to_lsp_uri;
 
@@ -191,6 +192,19 @@ pub fn plan_test_backend(request: &TestRunRequest) -> Option<TestBackend> {
     let detected = request
         .build_tool
         .or_else(|| BuildTool::detect(&request.project_root));
+    let has_js_scope = request.file.is_some() || !request.targets.is_empty();
+    if has_js_scope
+        && (detected == Some(BuildTool::Node)
+            || (request.build_tool.is_none() && is_js_or_ts_file(request.file.as_deref())))
+        && let Some(js_command) = plan_js_test_command(
+            &request.project_root,
+            request.file.as_deref(),
+            &request.targets,
+            &request.env,
+        )
+    {
+        return Some(TestBackend::Cli(js_command));
+    }
     let cli_first = request.prefer_cli && detected.is_some();
     let supports_jvm_bsp = matches!(detected, None | Some(BuildTool::Gradle | BuildTool::Maven));
     if !cli_first
@@ -541,6 +555,35 @@ pub(crate) fn prepare_command_env(
         env_vars.insert("PATH".to_owned(), augmented.to_string_lossy().into_owned());
     }
 
+    // For Node.js package managers / JS test runners, augment PATH with local `node_modules/.bin`
+    // and discovered Node version-manager / Homebrew bin directories (KOVA-125, KOVA-127).
+    if is_node_ecosystem_program(program) {
+        let base_path = env_vars.get("PATH").map(OsString::from);
+        let home = env_vars
+            .get("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            });
+        let mut node_dirs: Vec<PathBuf> = working_dir
+            .ancestors()
+            .take(MAX_MONOREPO_PARENT_LEVELS + 1)
+            .map(|dir| dir.join("node_modules").join(".bin"))
+            .filter(|dir| dir.is_dir())
+            .collect();
+        for dir in discover_node_bin_dirs_with_path(home.as_deref(), base_path.as_deref()) {
+            if !node_dirs.contains(&dir) {
+                node_dirs.push(dir);
+            }
+        }
+        if let Ok(joined) = std::env::join_paths(&node_dirs) {
+            env_vars.insert("PATH".to_owned(), joined.to_string_lossy().into_owned());
+        }
+    }
+
     let effective_path = env_vars
         .get("PATH")
         .map_or_else(OsString::new, OsString::from);
@@ -586,6 +629,7 @@ pub(crate) fn prepare_command_env(
 
 #[allow(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "shared streaming CLI runner for both build and test invocations"
 )]
 async fn run_cli_streaming(
@@ -644,6 +688,9 @@ async fn run_cli_streaming(
 
     let accumulated_diags: Arc<Mutex<HashMap<PathBuf, Vec<lsp_types::Diagnostic>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let js_test_parser: Option<Arc<Mutex<JsTestOutputParser>>> = (tool == BuildTool::Node
+        && mode == CliMode::Test)
+        .then(|| Arc::new(Mutex::new(JsTestOutputParser::new())));
     let root = working_dir.to_path_buf();
 
     let stdout = child.stdout.take().map(|s| {
@@ -654,6 +701,7 @@ async fn run_cli_streaming(
             mode,
             root.clone(),
             Arc::clone(&accumulated_diags),
+            js_test_parser.clone(),
             sink.clone(),
         ))
     });
@@ -665,6 +713,7 @@ async fn run_cli_streaming(
             mode,
             root,
             Arc::clone(&accumulated_diags),
+            js_test_parser.clone(),
             sink.clone(),
         ))
     });
@@ -675,6 +724,13 @@ async fn run_cli_streaming(
         .map_err(|err| LspDapError::io(program_display, &err))?;
     for pump in [stdout, stderr].into_iter().flatten() {
         drop(pump.await);
+    }
+
+    if let Some(parser) = js_test_parser {
+        let mut guard = parser.lock().unwrap_or_else(PoisonError::into_inner);
+        for event in guard.finish() {
+            drop(sink.send(BspEvent::Test(event)));
+        }
     }
 
     if mode == CliMode::Test && !report_dirs_list.is_empty() {
@@ -706,6 +762,10 @@ async fn run_cli_streaming(
     Ok(status.success())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "streaming line pump receives shared diagnostics and optional JS test parser"
+)]
 async fn pump_lines<R: AsyncRead + Unpin>(
     reader: R,
     stream: OutputStream,
@@ -713,6 +773,7 @@ async fn pump_lines<R: AsyncRead + Unpin>(
     mode: CliMode,
     project_root: PathBuf,
     accumulated_diags: Arc<Mutex<HashMap<PathBuf, Vec<lsp_types::Diagnostic>>>>,
+    js_test_parser: Option<Arc<Mutex<JsTestOutputParser>>>,
     sink: mpsc::UnboundedSender<BspEvent>,
 ) {
     let mut lines = BufReader::new(reader).lines();
@@ -755,6 +816,16 @@ async fn pump_lines<R: AsyncRead + Unpin>(
 
         if let Some(parser) = cargo_test_parser.as_mut() {
             for event in parser.parse_line(&line) {
+                drop(sink.send(BspEvent::Test(event)));
+            }
+        }
+
+        if let Some(parser) = &js_test_parser {
+            let events = {
+                let mut guard = parser.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.parse_line(&line)
+            };
+            for event in events {
                 drop(sink.send(BspEvent::Test(event)));
             }
         }
@@ -847,6 +918,22 @@ fn console(sink: &mpsc::UnboundedSender<BspEvent>, text: String) {
         stream: OutputStream::Stdout,
         text,
     })));
+}
+
+fn is_js_or_ts_file(path: Option<&Path>) -> bool {
+    let Some(ext) = path.and_then(Path::extension).and_then(|e| e.to_str()) else {
+        return false;
+    };
+    ["ts", "tsx", "js", "jsx", "mjs", "cjs"]
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+fn is_node_ecosystem_program(program: &Path) -> bool {
+    matches!(
+        program.file_name().and_then(|name| name.to_str()),
+        Some("npm" | "pnpm" | "yarn" | "bun" | "node" | "npx" | "vitest" | "jest" | "playwright")
+    )
 }
 
 fn finish(sink: &mpsc::UnboundedSender<BspEvent>, success: bool, message: Option<String>) {
