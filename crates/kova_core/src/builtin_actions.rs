@@ -287,6 +287,29 @@ pub mod ids {
     pub const WORKTREE_NEW_TASK: &str = "worktree.new_task";
     /// Open or close the global cross-project `Blocked` agent queue (`Cmd+J` / `Ctrl+J`).
     pub const WORKTREE_OPEN_BLOCKED_QUEUE: &str = "worktree.open_blocked_queue";
+
+    // --- Additional popular IntelliJ IDEA shortcuts ---
+
+    /// Start a new line below the current line without splitting it (`Shift+Enter`).
+    pub const EDITOR_START_NEW_LINE: &str = "editor.start_new_line";
+    /// Start a new line above the current line (`Cmd+Alt+Enter` / `Ctrl+Alt+Enter`).
+    pub const EDITOR_START_NEW_LINE_BEFORE: &str = "editor.start_new_line_before";
+    /// Join the current line with the next line (`Ctrl+Shift+J`).
+    pub const EDITOR_JOIN_LINES: &str = "editor.join_lines";
+    /// Toggle uppercase / lowercase on selection or word (`Cmd+Shift+U` / `Ctrl+Shift+U`).
+    pub const EDITOR_TOGGLE_CASE: &str = "editor.toggle_case";
+    /// Jump to matching brace/bracket/paren (`Ctrl+M` / `Ctrl+Shift+M`).
+    pub const EDITOR_MATCHING_BRACE: &str = "editor.matching_brace";
+    /// Copy relative file path and line number (`Cmd+Shift+C` / `Ctrl+Shift+C`).
+    pub const EDITOR_COPY_PATH: &str = "editor.copy_path";
+    /// Jump between source file and its corresponding test file (`Cmd+Shift+T` / `Ctrl+Shift+T`).
+    pub const NAVIGATION_GO_TO_TEST: &str = "navigation.go_to_test";
+    /// Jump back to the last edit location (`Cmd+Shift+Backspace` / `Ctrl+Shift+Backspace`).
+    pub const NAVIGATION_LAST_EDIT_LOCATION: &str = "navigation.last_edit_location";
+    /// Reveal and select the active file in the Project tool window (`Alt+F1`).
+    pub const NAVIGATION_SELECT_IN_PROJECT: &str = "navigation.select_in_project";
+    /// Toggle the Maven / Gradle Build Tools window (`Cmd+Shift+M` / `Alt+M`).
+    pub const TOOL_WINDOW_BUILD_TOOLS: &str = "tool_window.build_tools";
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1216,6 +1239,76 @@ const BUILTIN_SPECS: &[BuiltinActionSpec] = &[
         "Blocked Queue",
         ActionCategory::ToolWindow,
         "Open or close the global cross-project Blocked agent queue",
+        WhenScope::Workspace,
+    ),
+    spec(
+        ids::EDITOR_START_NEW_LINE,
+        "Start New Line",
+        ActionCategory::Editor,
+        "Insert an indented new line below the current line without splitting it",
+        WhenScope::EditableText,
+    ),
+    spec(
+        ids::EDITOR_START_NEW_LINE_BEFORE,
+        "Start New Line Before Current",
+        ActionCategory::Editor,
+        "Insert an indented new line above the current line",
+        WhenScope::EditableText,
+    ),
+    spec(
+        ids::EDITOR_JOIN_LINES,
+        "Join Lines",
+        ActionCategory::Editor,
+        "Join the current line with the next line",
+        WhenScope::EditableText,
+    ),
+    spec(
+        ids::EDITOR_TOGGLE_CASE,
+        "Toggle Case",
+        ActionCategory::Editor,
+        "Switch selected text or word under caret between uppercase and lowercase",
+        WhenScope::EditableText,
+    ),
+    spec(
+        ids::EDITOR_MATCHING_BRACE,
+        "Move Caret to Matching Brace",
+        ActionCategory::Navigation,
+        "Jump the caret to the matching opening or closing bracket",
+        WhenScope::EditorText,
+    ),
+    spec(
+        ids::EDITOR_COPY_PATH,
+        "Copy Path / Reference",
+        ActionCategory::Editor,
+        "Copy the active file's workspace-relative path and line number to the clipboard",
+        WhenScope::Editor,
+    ),
+    spec(
+        ids::NAVIGATION_GO_TO_TEST,
+        "Go to Test",
+        ActionCategory::Navigation,
+        "Switch between the active source file and its corresponding test file",
+        WhenScope::Workspace,
+    ),
+    spec(
+        ids::NAVIGATION_LAST_EDIT_LOCATION,
+        "Last Edit Location",
+        ActionCategory::Navigation,
+        "Navigate to the most recent edit location",
+        WhenScope::Workspace,
+    ),
+    spec(
+        ids::NAVIGATION_SELECT_IN_PROJECT,
+        "Select Opened File in Project View",
+        ActionCategory::Navigation,
+        "Reveal and select the active editor file in the Project tool window",
+        WhenScope::Workspace,
+    ),
+    spec(
+        ids::TOOL_WINDOW_BUILD_TOOLS,
+        "Maven / Gradle Tool Window",
+        ActionCategory::ToolWindow,
+        "Toggle the Maven / Gradle Build Tools dock",
         WhenScope::Workspace,
     ),
 ];

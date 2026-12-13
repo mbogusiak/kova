@@ -334,6 +334,24 @@ pub enum ShellAction {
     NewTaskWorktree,
     /// Open or close the global cross-project `Blocked` agent queue (`Cmd+J` / `Ctrl+J`, `KOVA-097`, `KOVA-115`).
     OpenBlockedQueue,
+    /// Start a new indented line below current without splitting (`Shift+Enter`).
+    StartNewLine,
+    /// Start a new indented line above current (`Cmd+Alt+Enter` / `Ctrl+Alt+Enter`).
+    StartNewLineBefore,
+    /// Join current line with the next line (`Ctrl+Shift+J`).
+    JoinLines,
+    /// Toggle uppercase/lowercase on selection or word (`Cmd+Shift+U` / `Ctrl+Shift+U`).
+    ToggleCase,
+    /// Move caret to matching brace/bracket/paren (`Ctrl+M` / `Ctrl+Shift+M`).
+    JumpToMatchingBrace,
+    /// Copy workspace-relative path and line number (`Cmd+Shift+C` / `Ctrl+Shift+C`).
+    CopyPath,
+    /// Switch between source file and its corresponding test file (`Cmd+Shift+T` / `Ctrl+Shift+T`).
+    GoToTest,
+    /// Jump to the most recent edit location (`Cmd+Shift+Backspace` / `Ctrl+Shift+Backspace`).
+    LastEditLocation,
+    /// Reveal and select the active file in the Project tool window (`Alt+F1`).
+    SelectInProject,
     /// JVM debugger command (`KOVA-041`).
     Debug(DebugShellAction),
 }
@@ -376,6 +394,7 @@ impl ShellAction {
             ids::TOOL_WINDOW_TERMINAL => Self::ToggleTool(DockToolId::Terminal),
             ids::TOOL_WINDOW_DATABASE_RESULTS => Self::ToggleTool(DockToolId::DatabaseResults),
             ids::TOOL_WINDOW_DEBUG => Self::ToggleTool(DockToolId::Debug),
+            ids::TOOL_WINDOW_BUILD_TOOLS => Self::ToggleTool(DockToolId::BuildTools),
             ids::TOOL_WINDOW_HIDE_ALL => Self::ToggleFocusMode(FocusModeVariant::HideDocks),
             ids::VIEW_TOGGLE_FOCUS_MODE => Self::ToggleFocusMode(FocusModeVariant::Zen),
             ids::VIEW_TOGGLE_TILING_MODE => Self::ToggleTilingMode,
@@ -436,6 +455,15 @@ impl ShellAction {
             ids::EDITOR_FIND_NEXT => Self::FindNext,
             ids::EDITOR_FIND_PREV => Self::FindPrev,
             ids::EDITOR_FIND_IN_FILES => Self::FindInFiles,
+            ids::EDITOR_START_NEW_LINE => Self::StartNewLine,
+            ids::EDITOR_START_NEW_LINE_BEFORE => Self::StartNewLineBefore,
+            ids::EDITOR_JOIN_LINES => Self::JoinLines,
+            ids::EDITOR_TOGGLE_CASE => Self::ToggleCase,
+            ids::EDITOR_MATCHING_BRACE => Self::JumpToMatchingBrace,
+            ids::EDITOR_COPY_PATH => Self::CopyPath,
+            ids::NAVIGATION_GO_TO_TEST => Self::GoToTest,
+            ids::NAVIGATION_LAST_EDIT_LOCATION => Self::LastEditLocation,
+            ids::NAVIGATION_SELECT_IN_PROJECT => Self::SelectInProject,
             ids::NAVIGATION_SEARCH_EVERYWHERE => Self::OpenSearchEverywhere,
             ids::NAVIGATION_COMMAND_PALETTE => Self::OpenCommandPalette,
             ids::VIEW_OPEN_SETTINGS => Self::OpenSettings,

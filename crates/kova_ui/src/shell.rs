@@ -4444,6 +4444,11 @@ impl WorkspaceShell {
             ShellAction::CycleTab(forward) => self.cycle_tab(forward, window, cx),
             ShellAction::Save => self.save_active(window, cx),
             ShellAction::DuplicateLine
+            | ShellAction::StartNewLine
+            | ShellAction::StartNewLineBefore
+            | ShellAction::JoinLines
+            | ShellAction::ToggleCase
+            | ShellAction::JumpToMatchingBrace
             | ShellAction::ToggleLineComment
             | ShellAction::AddNextOccurrence
             | ShellAction::UnselectOccurrence
@@ -4509,8 +4514,18 @@ impl WorkspaceShell {
                 self.close_parameter_info(cx);
                 self.trigger_quick_doc_at_caret(cx);
             }
-            ShellAction::NavigateBack => self.navigate_back(window, cx),
+            ShellAction::NavigateBack | ShellAction::LastEditLocation => {
+                self.navigate_back(window, cx);
+            }
             ShellAction::NavigateForward => self.navigate_forward(window, cx),
+            ShellAction::CopyPath => self.copy_active_file_path(cx),
+            ShellAction::GoToTest => self.go_to_test_file(window, cx),
+            ShellAction::SelectInProject => {
+                if self.dock_layout.left_open != Some(DockToolId::Project) {
+                    self.dock_layout.left_open = Some(DockToolId::Project);
+                }
+                self.select_opened_file_in_tree(Some(window), cx);
+            }
             ShellAction::DatabaseExecuteQuery => {
                 self.execute_sql_at_caret_or_selection(cx);
             }
@@ -5203,6 +5218,11 @@ impl WorkspaceShell {
         let indent_width = usize::from(self.applied_settings.editor.tab_size).max(1);
         editor.update(cx, |editor, cx| match action {
             ShellAction::DuplicateLine => editor.duplicate_lines(window, cx),
+            ShellAction::StartNewLine => editor.start_new_line(window, cx),
+            ShellAction::StartNewLineBefore => editor.start_new_line_before(window, cx),
+            ShellAction::JoinLines => editor.join_lines(window, cx),
+            ShellAction::ToggleCase => editor.toggle_case(window, cx),
+            ShellAction::JumpToMatchingBrace => editor.jump_to_matching_brace(window, cx),
             ShellAction::ToggleLineComment => {
                 editor.toggle_line_comment(comment_prefix, window, cx);
             }
@@ -5228,6 +5248,41 @@ impl WorkspaceShell {
             ShellAction::FindPrev => editor.find_prev(window, cx),
             _ => {}
         });
+    }
+
+    /// `Cmd+Shift+C` / `Ctrl+Shift+C`: copies the active file's workspace-relative path and
+    /// 1-based caret line number (`path:line`) to the system clipboard.
+    fn copy_active_file_path(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(path) = self.active_document_key() else {
+            return;
+        };
+        let display = self
+            .project
+            .root_owned()
+            .and_then(|root| path.strip_prefix(&root).ok().map(Path::to_path_buf))
+            .unwrap_or(path);
+        let line = self.current_status(cx).cursor_line.max(1);
+        let formatted = format!("{}:{line}", display.display());
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(formatted.clone()));
+        self.set_notice(StatusKind::Info, format!("Copied {formatted}"), cx);
+    }
+
+    /// `Cmd+Shift+T` / `Ctrl+Shift+T`: switches between the active source file and its
+    /// corresponding test file (Java, Kotlin, TypeScript/React, JavaScript, Rust).
+    fn go_to_test_file(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(active) = self.active_document_key() else {
+            return;
+        };
+        let candidates = test_counterpart_candidates(&active);
+        if let Some(target) = candidates.into_iter().find(|p| p.is_file()) {
+            self.open_path(&target, None, window, cx);
+        } else {
+            self.set_notice(
+                StatusKind::Info,
+                "No matching test/source file found".to_owned(),
+                cx,
+            );
+        }
     }
 
     /// Installs the host *Go to Definition* resolver (`KOVA-051`).
@@ -10121,6 +10176,64 @@ fn is_vim_insert_exit(keystroke: &gpui::Keystroke) -> bool {
 /// Line comment prefix for `Cmd+/` by file type (`#` for TOML, YAML, properties, shell and
 /// `.http` files; `--` for SQL/DDL/`PostgreSQL`/`HiveQL` files; `//` otherwise, including Java,
 /// Kotlin, Groovy and `.gradle`).
+fn test_counterpart_candidates(path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return out;
+    };
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return out;
+    };
+    let Some(parent) = path.parent() else {
+        return out;
+    };
+    let path_str = path.to_string_lossy();
+
+    match ext {
+        "java" | "kt" => {
+            if let Some(base) = stem
+                .strip_suffix("Test")
+                .or_else(|| stem.strip_suffix("Tests"))
+                .or_else(|| stem.strip_suffix("IT"))
+            {
+                let main_dir = PathBuf::from(path_str.replace("/src/test/", "/src/main/"));
+                if let Some(p) = main_dir.parent() {
+                    out.push(p.join(format!("{base}.{ext}")));
+                }
+                out.push(parent.join(format!("{base}.{ext}")));
+            } else {
+                let test_dir = PathBuf::from(path_str.replace("/src/main/", "/src/test/"));
+                if let Some(p) = test_dir.parent() {
+                    out.push(p.join(format!("{stem}Test.{ext}")));
+                    out.push(p.join(format!("{stem}Tests.{ext}")));
+                    out.push(p.join(format!("{stem}IT.{ext}")));
+                }
+                out.push(parent.join(format!("{stem}Test.{ext}")));
+            }
+        }
+        "ts" | "tsx" | "js" | "jsx" => {
+            if let Some(base) = stem
+                .strip_suffix(".test")
+                .or_else(|| stem.strip_suffix(".spec"))
+            {
+                out.push(parent.join(format!("{base}.{ext}")));
+                if parent.file_name().and_then(|n| n.to_str()) == Some("__tests__")
+                    && let Some(grandparent) = parent.parent()
+                {
+                    out.push(grandparent.join(format!("{base}.{ext}")));
+                }
+            } else {
+                out.push(parent.join(format!("{stem}.test.{ext}")));
+                out.push(parent.join(format!("{stem}.spec.{ext}")));
+                out.push(parent.join("__tests__").join(format!("{stem}.test.{ext}")));
+                out.push(parent.join("__tests__").join(format!("{stem}.spec.{ext}")));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 fn line_comment_prefix(path: Option<&Path>) -> &'static str {
     let ext = path
         .and_then(Path::extension)

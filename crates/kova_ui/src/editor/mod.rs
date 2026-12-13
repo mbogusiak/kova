@@ -1525,6 +1525,31 @@ impl EditorView {
         self.run_edit(window, cx, |state, _| state.duplicate_lines_or_selections());
     }
 
+    /// `Shift+Enter`: insert an indented new line below the current line without splitting it.
+    pub fn start_new_line(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        self.run_edit(window, cx, |state, _| state.start_new_line());
+    }
+
+    /// `Cmd+Alt+Enter` / `Ctrl+Alt+Enter`: insert an indented new line above the current line.
+    pub fn start_new_line_before(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        self.run_edit(window, cx, |state, _| state.start_new_line_before());
+    }
+
+    /// `Ctrl+Shift+J`: join the current line with the next line.
+    pub fn join_lines(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        self.run_edit(window, cx, |state, _| state.join_lines());
+    }
+
+    /// `Cmd+Shift+U` / `Ctrl+Shift+U`: toggle uppercase/lowercase on selection or word.
+    pub fn toggle_case(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        self.run_edit(window, cx, |state, _| state.toggle_case());
+    }
+
+    /// `Ctrl+M` / `Ctrl+Shift+M`: move caret to the matching opening or closing brace.
+    pub fn jump_to_matching_brace(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        self.run_edit(window, cx, |state, _| state.jump_to_matching_brace());
+    }
+
     /// `Cmd+/` / `Ctrl+/`: toggle the line comment `prefix` on the selected lines.
     pub fn toggle_line_comment(
         &mut self,

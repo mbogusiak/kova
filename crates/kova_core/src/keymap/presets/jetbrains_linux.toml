@@ -660,3 +660,57 @@ action = "worktree.new_task"
 context = "Workspace"
 key = "ctrl+j"
 action = "worktree.open_blocked_queue"
+
+# ==============================================================================
+# Additional Popular IntelliJ IDEA Shortcuts
+# ==============================================================================
+
+[[bindings]]
+context = "EditorText"
+key = "shift+enter"
+action = "editor.start_new_line"
+
+[[bindings]]
+context = "EditorText"
+key = "ctrl+alt+enter"
+action = "editor.start_new_line_before"
+
+[[bindings]]
+context = "EditorText"
+key = "ctrl+shift+j"
+action = "editor.join_lines"
+
+[[bindings]]
+context = "EditorText"
+key = "ctrl+shift+u"
+action = "editor.toggle_case"
+
+[[bindings]]
+context = "EditorText"
+key = "ctrl+shift+m"
+action = "editor.matching_brace"
+
+[[bindings]]
+context = "Editor"
+key = "ctrl+shift+c"
+action = "editor.copy_path"
+
+[[bindings]]
+context = "Workspace"
+key = "ctrl+shift+t"
+action = "navigation.go_to_test"
+
+[[bindings]]
+context = "Workspace"
+key = "ctrl+shift+backspace"
+action = "navigation.last_edit_location"
+
+[[bindings]]
+context = "Workspace"
+key = "alt+f1"
+action = "navigation.select_in_project"
+
+[[bindings]]
+context = "Workspace"
+key = "alt+m"
+action = "tool_window.build_tools"

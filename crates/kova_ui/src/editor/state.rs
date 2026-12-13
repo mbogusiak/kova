@@ -693,6 +693,202 @@ impl EditorState {
         self.record(&edits, EditOrigin::Compound)
     }
 
+    /// `Shift+Enter`: inserts an indented new line below the primary caret's line without
+    /// splitting the current line, and places the caret on the new line.
+    pub fn start_new_line(&mut self) -> bool {
+        self.sync_external_edits();
+        self.marked_range = None;
+        let snap = self.buffer.snapshot();
+        let head = snap.clamp_byte_to_char_boundary(self.selections.primary().head());
+        let Ok(pt) = snap.byte_to_point(head) else {
+            return false;
+        };
+        let line_range = line_content_range(&snap, pt.row);
+        let line_text = slice_text(&snap, line_range.clone());
+        let indent: String = line_text
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let insert_at = line_range.end;
+        let inserted = format!("\n{indent}");
+        let new_caret = insert_at + inserted.len();
+        let edit = TextEdit::new(insert_at..insert_at, inserted.as_str());
+        if !self.record(&[edit], EditOrigin::Compound) {
+            return false;
+        }
+        self.selections = SelectionSet::caret(new_caret);
+        true
+    }
+
+    /// `Cmd+Alt+Enter` / `Ctrl+Alt+Enter`: inserts an indented new line above the primary
+    /// caret's line and places the caret on that new line.
+    pub fn start_new_line_before(&mut self) -> bool {
+        self.sync_external_edits();
+        self.marked_range = None;
+        let snap = self.buffer.snapshot();
+        let head = snap.clamp_byte_to_char_boundary(self.selections.primary().head());
+        let Ok(pt) = snap.byte_to_point(head) else {
+            return false;
+        };
+        let line_range = line_content_range(&snap, pt.row);
+        let line_text = slice_text(&snap, line_range.clone());
+        let indent: String = line_text
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let insert_at = line_range.start;
+        let inserted = format!("{indent}\n");
+        let new_caret = insert_at + indent.len();
+        let edit = TextEdit::new(insert_at..insert_at, inserted.as_str());
+        if !self.record(&[edit], EditOrigin::Compound) {
+            return false;
+        }
+        self.selections = SelectionSet::caret(new_caret);
+        true
+    }
+
+    /// `Ctrl+Shift+J`: joins the primary caret's line with the following line using a single
+    /// space (removing the line break and leading whitespace of the next line).
+    pub fn join_lines(&mut self) -> bool {
+        self.sync_external_edits();
+        self.marked_range = None;
+        let snap = self.buffer.snapshot();
+        let head = snap.clamp_byte_to_char_boundary(self.selections.primary().head());
+        let Ok(pt) = snap.byte_to_point(head) else {
+            return false;
+        };
+        if pt.row + 1 >= snap.len_lines() {
+            return false;
+        }
+        let cur_end = line_content_range(&snap, pt.row).end;
+        let next_range = line_content_range(&snap, pt.row + 1);
+        let next_text = slice_text(&snap, next_range.clone());
+        let leading_ws = next_text.len() - next_text.trim_start().len();
+        let replace_end = next_range.start + leading_ws;
+        let replacement = if next_text.trim().is_empty() { "" } else { " " };
+        let new_caret = cur_end + replacement.len();
+        let edit = TextEdit::new(cur_end..replace_end, replacement);
+        if !self.record(&[edit], EditOrigin::Compound) {
+            return false;
+        }
+        self.selections = SelectionSet::caret(new_caret);
+        true
+    }
+
+    /// `Cmd+Shift+U` / `Ctrl+Shift+U`: toggles selected text (or word under caret) between
+    /// uppercase and lowercase.
+    pub fn toggle_case(&mut self) -> bool {
+        self.sync_external_edits();
+        self.marked_range = None;
+        let snap = self.buffer.snapshot();
+        let mut edits: Vec<TextEdit> = Vec::with_capacity(self.selections.len());
+        for sel in self.selections.as_slice() {
+            let range = if sel.is_empty() {
+                let head = snap.clamp_byte_to_char_boundary(sel.head());
+                let Ok(pt) = snap.byte_to_point(head) else {
+                    continue;
+                };
+                let line_range = line_content_range(&snap, pt.row);
+                let line_text = slice_text(&snap, line_range.clone());
+                let col = head.saturating_sub(line_range.start).min(line_text.len());
+                let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+                let bytes = line_text.as_bytes();
+                let mut start = col;
+                while start > 0 && is_word(bytes[start - 1]) {
+                    start -= 1;
+                }
+                let mut end = col;
+                while end < bytes.len() && is_word(bytes[end]) {
+                    end += 1;
+                }
+                if start == end {
+                    continue;
+                }
+                (line_range.start + start)..(line_range.start + end)
+            } else {
+                sel.range()
+            };
+            let text = slice_text(&snap, range.clone());
+            let toggled = if text.chars().any(char::is_lowercase) {
+                text.to_uppercase()
+            } else {
+                text.to_lowercase()
+            };
+            if toggled != text {
+                edits.push(TextEdit::new(range, toggled.as_str()));
+            }
+        }
+        if edits.is_empty() {
+            return false;
+        }
+        self.record(&edits, EditOrigin::Compound)
+    }
+
+    /// `Ctrl+M` (macOS) / `Ctrl+Shift+M` (Linux): moves the primary caret to the matching
+    /// opening or closing bracket (`()`, `{}`, `[]`).
+    pub fn jump_to_matching_brace(&mut self) -> bool {
+        self.sync_external_edits();
+        let snap = self.buffer.snapshot();
+        let full = slice_text(&snap, 0..snap.len_bytes());
+        let bytes = full.as_bytes();
+        if bytes.is_empty() {
+            return false;
+        }
+        let head = snap
+            .clamp_byte_to_char_boundary(self.selections.primary().head())
+            .min(bytes.len());
+        let probe = if head < bytes.len()
+            && matches!(bytes[head], b'(' | b')' | b'[' | b']' | b'{' | b'}')
+        {
+            Some(head)
+        } else if head > 0 && matches!(bytes[head - 1], b'(' | b')' | b'[' | b']' | b'{' | b'}') {
+            Some(head - 1)
+        } else {
+            None
+        };
+        let Some(pos) = probe else {
+            return false;
+        };
+        let ch = bytes[pos];
+        let (target, forward) = match ch {
+            b'(' => (b')', true),
+            b'[' => (b']', true),
+            b'{' => (b'}', true),
+            b')' => (b'(', false),
+            b']' => (b'[', false),
+            b'}' => (b'{', false),
+            _ => return false,
+        };
+        let mut depth = 1usize;
+        if forward {
+            for (idx, &b) in bytes.iter().enumerate().skip(pos + 1) {
+                if b == ch {
+                    depth += 1;
+                } else if b == target {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.selections = SelectionSet::caret(idx);
+                        return true;
+                    }
+                }
+            }
+        } else {
+            for idx in (0..pos).rev() {
+                let b = bytes[idx];
+                if b == ch {
+                    depth += 1;
+                } else if b == target {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.selections = SelectionSet::caret(idx);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// `Cmd+/` / `Ctrl+/`: toggles the line comment `prefix` (`//`, `#`) on every line touched
     /// by a selection. When every non-blank line is already commented the prefix (and one
     /// following space) is removed; otherwise `prefix` plus a space is added at the line start.
