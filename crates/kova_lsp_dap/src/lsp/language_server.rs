@@ -1,9 +1,15 @@
 //! Language-based selection of standalone language servers.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use kova_toolchain::{ToolchainEnvOptions, discover_dart_sdk, resolve_toolchain_env};
+use kova_config::KovaPaths;
+use kova_toolchain::{
+    ToolchainEnvOptions, TsLanguageServerResolution, discover_dart_sdk, resolve_toolchain_env,
+    resolve_ts_language_server, resolve_ts_language_server_with_env,
+};
+use serde_json::{Value, json};
 
 /// A language server selected for a document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -14,13 +20,18 @@ pub enum LanguageServerKind {
     Dart,
 }
 
-/// Executable and arguments used to start a language server over stdio.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Executable, arguments, environment, and initialization options used to start a language
+/// server over stdio.
+#[derive(Debug, Clone, PartialEq)]
 pub struct LanguageServerCommand {
     /// Executable used to launch the selected server.
     pub program: String,
     /// Arguments passed before the JSON-RPC stream starts.
     pub args: Vec<String>,
+    /// Environment variable overrides injected into the spawned process (e.g. augmented `PATH`).
+    pub env: BTreeMap<String, String>,
+    /// Optional LSP `initializationOptions` payload (e.g. `{"tsserver": {"path": ...}}`).
+    pub initialization_options: Value,
 }
 
 impl LanguageServerKind {
@@ -70,17 +81,26 @@ impl LanguageServerKind {
         }
     }
 
-    /// Stdio launch command for this server. Dart launch requires a detected project SDK.
+    /// Stdio launch command for this server.
+    ///
+    /// - `TypeScript`: resolves `typescript-language-server` via project-local `node_modules/.bin`,
+    ///   Kova's Omakase cache, or discovered Node toolchains (PATH/Volta/fnm/nvm/asdf/mise/Homebrew),
+    ///   injecting an augmented `PATH` containing `node` and `initializationOptions.tsserver.path`
+    ///   when a project-local `tsserver.js` is present.
+    /// - `Dart`: requires a detected project Dart/Flutter SDK.
     ///
     /// # Errors
-    /// Returns an error when the Dart/Flutter SDK or its bundled language-server executable is
-    /// unavailable for the project.
+    /// Returns an error when the required language server or SDK cannot be located for the project.
     pub fn command(self, project_root: &Path) -> Result<LanguageServerCommand, String> {
         match self {
-            Self::TypeScript => Ok(LanguageServerCommand {
-                program: "typescript-language-server".to_owned(),
-                args: vec!["--stdio".to_owned()],
-            }),
+            Self::TypeScript => {
+                let paths = KovaPaths::resolve().map_err(|err| {
+                    format!("failed to resolve Kova cache paths for TypeScript LSP: {err}")
+                })?;
+                let resolution = resolve_ts_language_server(project_root, &paths, &[])
+                    .ok_or_else(Self::typescript_missing_error)?;
+                Ok(Self::typescript_command_from_resolution(&resolution))
+            }
             Self::Dart => {
                 let toolchain = resolve_toolchain_env(&ToolchainEnvOptions {
                     project_root: Some(project_root.to_path_buf()),
@@ -89,6 +109,64 @@ impl LanguageServerKind {
                 Self::dart_command(project_root, &toolchain.path)
             }
         }
+    }
+
+    /// Builds a TypeScript LSP launch command from an explicit [`TsLanguageServerResolution`].
+    #[must_use]
+    pub fn typescript_command_from_resolution(
+        resolution: &TsLanguageServerResolution,
+    ) -> LanguageServerCommand {
+        let mut env = BTreeMap::new();
+        if !resolution.augmented_path.is_empty() {
+            env.insert(
+                "PATH".to_owned(),
+                resolution.augmented_path.to_string_lossy().into_owned(),
+            );
+        }
+        let initialization_options =
+            resolution
+                .tsserver_path
+                .as_ref()
+                .map_or(Value::Null, |path| {
+                    json!({
+                        "tsserver": {
+                            "path": path.to_string_lossy(),
+                        }
+                    })
+                });
+        LanguageServerCommand {
+            program: resolution.program.display().to_string(),
+            args: vec!["--stdio".to_owned()],
+            env,
+            initialization_options,
+        }
+    }
+
+    /// Deterministic, environment-injectable variant of TypeScript LSP command resolution for tests.
+    ///
+    /// # Errors
+    /// Returns an error when `typescript-language-server` cannot be resolved in the supplied
+    /// project, Omakase cache, or Node bin directories.
+    pub fn typescript_command_with_env(
+        project_root: &Path,
+        paths: &KovaPaths,
+        extra_bin_dirs: &[PathBuf],
+        home: Option<&Path>,
+        base_path: Option<&OsStr>,
+    ) -> Result<LanguageServerCommand, String> {
+        let resolution = resolve_ts_language_server_with_env(
+            project_root,
+            paths,
+            extra_bin_dirs,
+            home,
+            base_path,
+        )
+        .ok_or_else(Self::typescript_missing_error)?;
+        Ok(Self::typescript_command_from_resolution(&resolution))
+    }
+
+    fn typescript_missing_error() -> String {
+        "typescript-language-server was not found in project node_modules, Kova Omakase cache, or Node toolchains (PATH, Volta, fnm, nvm, Homebrew). Install Node.js/npm or run `npm install -g typescript-language-server typescript`.".to_owned()
     }
 
     fn dart_command(
@@ -100,9 +178,18 @@ impl LanguageServerKind {
         let command = sdk
             .language_server_command()
             .ok_or_else(|| "Dart language server executable was not found in the SDK".to_owned())?;
+        let mut env = BTreeMap::new();
+        if !augmented_path.is_empty() {
+            env.insert(
+                "PATH".to_owned(),
+                augmented_path.to_string_lossy().into_owned(),
+            );
+        }
         Ok(LanguageServerCommand {
             program: command.program.display().to_string(),
             args: command.args,
+            env,
+            initialization_options: Value::Null,
         })
     }
 }
@@ -130,14 +217,64 @@ mod tests {
     }
 
     #[test]
-    fn typescript_server_uses_stdio_command() {
+    fn typescript_server_passes_augmented_path_and_project_tsserver_init_options() {
+        use std::fs;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = KovaPaths::from_roots(
+            tmp.path().join("config"),
+            tmp.path().join("data"),
+            tmp.path().join("cache"),
+        )
+        .expect("test KovaPaths");
+        let project = tmp.path().join("ccp-front");
+        let local_bin = project.join("node_modules/.bin");
+        let ts_lsp = local_bin.join(if cfg!(windows) {
+            "typescript-language-server.cmd"
+        } else {
+            "typescript-language-server"
+        });
+        let tsserver = project.join("node_modules/typescript/lib/tsserver.js");
+        let node_dir = tmp.path().join("home/.nvm/versions/node/v22.5.0/bin");
+        let node_bin = node_dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+
+        fs::create_dir_all(&local_bin).expect("local bin");
+        fs::create_dir_all(tsserver.parent().expect("tsserver parent")).expect("tsserver dir");
+        fs::create_dir_all(&node_dir).expect("node dir");
+        fs::write(&ts_lsp, "#!/bin/sh\nexit 0\n").expect("write ts-lsp");
+        fs::write(&tsserver, "// tsserver").expect("write tsserver");
+        fs::write(&node_bin, "#!/bin/sh\nexit 0\n").expect("write node");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for exec in [&ts_lsp, &node_bin] {
+                fs::set_permissions(exec, fs::Permissions::from_mode(0o755))
+                    .expect("chmod executable");
+            }
+        }
+
+        let command = LanguageServerKind::typescript_command_with_env(
+            &project,
+            &paths,
+            &[],
+            Some(&tmp.path().join("home")),
+            Some(OsStr::new("/usr/bin:/bin")),
+        )
+        .expect("TypeScript command should resolve");
+
+        assert_eq!(PathBuf::from(&command.program), ts_lsp);
+        assert_eq!(command.args, vec!["--stdio".to_owned()]);
         assert_eq!(
-            LanguageServerKind::TypeScript.command(Path::new(".")),
-            Ok(LanguageServerCommand {
-                program: "typescript-language-server".to_owned(),
-                args: vec!["--stdio".to_owned()],
+            command.initialization_options,
+            json!({
+                "tsserver": {
+                    "path": tsserver.to_string_lossy(),
+                }
             })
         );
+        let env_path = command.env.get("PATH").expect("augmented PATH present");
+        let path_entries: Vec<PathBuf> = std::env::split_paths(env_path).collect();
+        assert_eq!(path_entries.first(), Some(&node_dir));
     }
 
     #[test]
