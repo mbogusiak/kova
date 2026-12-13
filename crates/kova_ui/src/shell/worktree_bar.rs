@@ -1643,7 +1643,50 @@ impl WorkspaceShell {
                         window.dispatch_action(Box::new(CommandPalette), cx);
                     })
                     .child("⌘K"),
-            );
+            )
+            .child({
+                let terminal_open = self.terminal_panel_mode().is_open();
+                div()
+                    .id("topbar-terminal-toggle-btn")
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if terminal_open {
+                        p.border_focus
+                    } else {
+                        p.border_subtle
+                    })
+                    .bg(if terminal_open {
+                        p.active
+                    } else {
+                        hsla_from_rgba(theme.surfaces().input)
+                    })
+                    .hover(move |style| style.bg(p.hover))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .font_family("JetBrains Mono")
+                    .text_size(px(11.0))
+                    .font_weight(if terminal_open {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if terminal_open {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.toggle_right_terminal(window, cx);
+                    }))
+                    .child(">_")
+            });
 
         if can_finish {
             controls = controls.child(

@@ -6,16 +6,150 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, px,
 };
 use kova_config::KovaSettings;
 
 use super::terminal_view::{TerminalLaunch, TerminalView, TerminalViewEvent};
 use crate::theme::{KovaTheme, hsla_from_rgba};
 
-/// Height of the terminal tab strip in logical pixels.
-pub const TERMINAL_TAB_STRIP_HEIGHT_PX: f32 = 26.0;
+/// Height of the single-row terminal tab strip and window controls in logical pixels (`KOVA-122`).
+pub const TERMINAL_TAB_STRIP_HEIGHT_PX: f32 = 34.0;
+
+/// Display mode of the right worktree terminal panel (`KOVA-122`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TerminalPanelMode {
+    /// Collapsed: hidden so the editor takes 100% width while PTY sessions remain alive in the
+    /// background.
+    Collapsed,
+    /// Split: shown side-by-side with the editor and resizable via the right splitter.
+    #[default]
+    Split,
+    /// Maximized: takes 100% of the workspace area beside any open left dock (hides the editor).
+    Maximized,
+}
+
+impl TerminalPanelMode {
+    /// Returns `true` when the terminal panel is visible (`Split` or `Maximized`).
+    #[must_use]
+    pub const fn is_open(self) -> bool {
+        !matches!(self, Self::Collapsed)
+    }
+
+    /// Returns `true` when the terminal panel is maximized.
+    #[must_use]
+    pub const fn is_maximized(self) -> bool {
+        matches!(self, Self::Maximized)
+    }
+}
+
+/// Headless 3-state controller for the right worktree terminal panel (`KOVA-122`).
+///
+/// Remembers the last open mode (`Split` or `Maximized`) across `minimize()` / `toggle_open()`
+/// transitions so collapsing and reopening restores the user's preferred layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalPanelState {
+    mode: TerminalPanelMode,
+    last_open: TerminalPanelMode,
+}
+
+impl Default for TerminalPanelState {
+    fn default() -> Self {
+        Self::new(TerminalPanelMode::Split)
+    }
+}
+
+impl TerminalPanelState {
+    /// Creates a new state starting in `initial` mode.
+    #[must_use]
+    pub const fn new(initial: TerminalPanelMode) -> Self {
+        let last_open = match initial {
+            TerminalPanelMode::Collapsed | TerminalPanelMode::Split => TerminalPanelMode::Split,
+            TerminalPanelMode::Maximized => TerminalPanelMode::Maximized,
+        };
+        Self {
+            mode: initial,
+            last_open,
+        }
+    }
+
+    /// Current panel mode.
+    #[must_use]
+    pub const fn mode(self) -> TerminalPanelMode {
+        self.mode
+    }
+
+    /// Last open mode (`Split` or `Maximized`) restored when reopening from `Collapsed`.
+    #[must_use]
+    pub const fn last_open_mode(self) -> TerminalPanelMode {
+        self.last_open
+    }
+
+    /// Whether the panel is currently visible (`Split` or `Maximized`).
+    #[must_use]
+    pub const fn is_open(self) -> bool {
+        self.mode.is_open()
+    }
+
+    /// Whether the panel is currently `Maximized`.
+    #[must_use]
+    pub const fn is_maximized(self) -> bool {
+        self.mode.is_maximized()
+    }
+
+    /// Toggles between `Split` and `Maximized` (`Collapsed` transitions to `Maximized`).
+    pub const fn toggle_maximize(&mut self) -> TerminalPanelMode {
+        self.mode = match self.mode {
+            TerminalPanelMode::Maximized => TerminalPanelMode::Split,
+            TerminalPanelMode::Split | TerminalPanelMode::Collapsed => TerminalPanelMode::Maximized,
+        };
+        self.last_open = self.mode;
+        self.mode
+    }
+
+    /// Collapses the panel while remembering the previous open mode (`Split` or `Maximized`).
+    pub const fn minimize(&mut self) -> TerminalPanelMode {
+        if self.mode.is_open() {
+            self.last_open = self.mode;
+        }
+        self.mode = TerminalPanelMode::Collapsed;
+        self.mode
+    }
+
+    /// Reopens to the last open mode when `Collapsed`, otherwise collapses while remembering the
+    /// current mode.
+    pub const fn toggle_open(&mut self) -> TerminalPanelMode {
+        if self.mode.is_open() {
+            self.minimize()
+        } else {
+            self.mode = self.last_open;
+            self.mode
+        }
+    }
+
+    /// Ensures the panel is open, restoring the last open mode if currently `Collapsed`.
+    pub const fn open(&mut self) -> TerminalPanelMode {
+        if !self.mode.is_open() {
+            self.mode = self.last_open;
+        }
+        self.mode
+    }
+
+    /// Drops from `Maximized` back to `Split` when the user opens a file in the editor.
+    ///
+    /// Leaves `Split` and `Collapsed` unchanged and returns `true` only when a transition occurred.
+    pub const fn unmaximize_for_editor(&mut self) -> bool {
+        if matches!(self.mode, TerminalPanelMode::Maximized) {
+            self.mode = TerminalPanelMode::Split;
+            self.last_open = TerminalPanelMode::Split;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// Stable identifier of a terminal tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -126,6 +260,10 @@ impl TerminalTabs {
 pub enum TerminalDockEvent {
     /// The last tab was closed; the workspace hides the terminal.
     AllClosed,
+    /// User toggled maximize/restore via the header button (`⤢`/`⤡`) or tab-strip double-click.
+    ToggleMaximize,
+    /// User minimized/collapsed the terminal panel via the header button (`—`).
+    Minimize,
 }
 
 /// Headless per-worktree terminal session store keyed by physical worktree root (`KOVA-120`).
@@ -212,13 +350,14 @@ impl WorktreeTerminalSessions {
     }
 }
 
-/// Multi-tab terminal container shown in the bottom panel.
+/// Multi-tab terminal container shown in the right worktree panel or bottom dock.
 pub struct TerminalDock {
     tabs: TerminalTabs,
     views: HashMap<TerminalTabId, (Entity<TerminalView>, Subscription)>,
     launch: TerminalLaunch,
     focus_handle: FocusHandle,
     renaming: Option<(TerminalTabId, String)>,
+    is_maximized: bool,
 }
 
 impl std::fmt::Debug for TerminalDock {
@@ -226,6 +365,7 @@ impl std::fmt::Debug for TerminalDock {
         f.debug_struct("TerminalDock")
             .field("tabs", &self.tabs)
             .field("renaming", &self.renaming)
+            .field("is_maximized", &self.is_maximized)
             .finish_non_exhaustive()
     }
 }
@@ -241,9 +381,24 @@ impl TerminalDock {
             launch,
             focus_handle: cx.focus_handle(),
             renaming: None,
+            is_maximized: false,
         };
         dock.spawn_tab(cx);
         dock
+    }
+
+    /// Returns whether the dock header currently displays the maximized state (`⤡`).
+    #[must_use]
+    pub const fn is_maximized(&self) -> bool {
+        self.is_maximized
+    }
+
+    /// Updates the maximized header indicator (`⤢` vs `⤡`).
+    pub fn set_maximized(&mut self, maximized: bool, cx: &mut Context<'_, Self>) {
+        if self.is_maximized != maximized {
+            self.is_maximized = maximized;
+            cx.notify();
+        }
     }
 
     fn spawn_tab(&mut self, cx: &mut Context<'_, Self>) -> TerminalTabId {
@@ -477,6 +632,66 @@ impl TerminalDock {
                 .child("×"),
         )
     }
+
+    fn render_window_controls(
+        &self,
+        text_primary: gpui::Hsla,
+        text_muted: gpui::Hsla,
+        hover: gpui::Hsla,
+        cx: &Context<'_, Self>,
+    ) -> impl IntoElement {
+        let maximize_glyph = if self.is_maximized { "⤡" } else { "⤢" };
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .pr(px(6.0))
+            .child(
+                div()
+                    .id("terminal-toggle-maximize")
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.0))
+                    .text_color(text_muted)
+                    .cursor_pointer()
+                    .hover(move |s| s.text_color(text_primary).bg(hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|_dock, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                        cx.emit(TerminalDockEvent::ToggleMaximize);
+                    }))
+                    .child(maximize_glyph),
+            )
+            .child(
+                div()
+                    .id("terminal-minimize")
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .text_color(text_muted)
+                    .cursor_pointer()
+                    .hover(move |s| s.text_color(text_primary).bg(hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|_dock, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                        cx.emit(TerminalDockEvent::Minimize);
+                    }))
+                    .child("—"),
+            )
+    }
 }
 
 impl Render for TerminalDock {
@@ -509,6 +724,23 @@ impl Render for TerminalDock {
             .hover(|s| s.text_color(text_primary).bg(hover))
             .on_click(cx.listener(|dock, _: &ClickEvent, window, cx| dock.new_tab(window, cx)))
             .child("+");
+
+        let spacer = div()
+            .id("terminal-tab-strip-spacer")
+            .flex_1()
+            .min_w(px(12.0))
+            .h_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_dock, event: &MouseDownEvent, _window, cx| {
+                    if event.click_count >= 2 {
+                        cx.stop_propagation();
+                        cx.emit(TerminalDockEvent::ToggleMaximize);
+                    }
+                }),
+            );
+
+        let window_controls = self.render_window_controls(text_primary, text_muted, hover, cx);
 
         let body = self.active_view().map(|view| {
             div()
@@ -543,7 +775,9 @@ impl Render for TerminalDock {
                     .border_b_1()
                     .border_color(border)
                     .children(tabs)
-                    .child(new_tab),
+                    .child(new_tab)
+                    .child(spacer)
+                    .child(window_controls),
             )
             .children(body)
     }
@@ -678,5 +912,72 @@ mod tests {
         assert!(sessions.remove(&proj2_main));
         assert!(sessions.is_empty());
         assert!(!sessions.remove(&proj2_main));
+    }
+
+    #[test]
+    fn terminal_panel_mode_toggle_maximize_transitions() {
+        let mut state = TerminalPanelState::default();
+        assert_eq!(state.mode(), TerminalPanelMode::Split);
+        assert!(state.is_open());
+        assert!(!state.is_maximized());
+
+        // Split <-> Maximized
+        assert_eq!(state.toggle_maximize(), TerminalPanelMode::Maximized);
+        assert!(state.is_open());
+        assert!(state.is_maximized());
+
+        assert_eq!(state.toggle_maximize(), TerminalPanelMode::Split);
+        assert!(state.is_open());
+        assert!(!state.is_maximized());
+
+        // Collapsed -> Maximized
+        assert_eq!(state.minimize(), TerminalPanelMode::Collapsed);
+        assert!(!state.is_open());
+        assert_eq!(state.toggle_maximize(), TerminalPanelMode::Maximized);
+        assert!(state.is_maximized());
+    }
+
+    #[test]
+    fn terminal_panel_mode_minimize_and_toggle_open_remember_last_open_mode() {
+        let mut state = TerminalPanelState::default();
+
+        // Minimize from Split -> ToggleOpen restores Split
+        assert_eq!(state.minimize(), TerminalPanelMode::Collapsed);
+        assert_eq!(state.last_open_mode(), TerminalPanelMode::Split);
+        assert_eq!(state.toggle_open(), TerminalPanelMode::Split);
+        assert_eq!(state.mode(), TerminalPanelMode::Split);
+
+        // Minimize from Maximized -> ToggleOpen restores Maximized
+        assert_eq!(state.toggle_maximize(), TerminalPanelMode::Maximized);
+        assert_eq!(state.minimize(), TerminalPanelMode::Collapsed);
+        assert_eq!(state.last_open_mode(), TerminalPanelMode::Maximized);
+        // Repeated minimize while Collapsed does not overwrite last_open_mode
+        assert_eq!(state.minimize(), TerminalPanelMode::Collapsed);
+        assert_eq!(state.last_open_mode(), TerminalPanelMode::Maximized);
+        assert_eq!(state.toggle_open(), TerminalPanelMode::Maximized);
+
+        // ToggleOpen while open collapses and remembers Maximized
+        assert_eq!(state.toggle_open(), TerminalPanelMode::Collapsed);
+        assert_eq!(state.open(), TerminalPanelMode::Maximized);
+    }
+
+    #[test]
+    fn terminal_panel_mode_unmaximize_for_editor_only_affects_maximized() {
+        let mut state = TerminalPanelState::default();
+
+        // Split is unchanged
+        assert!(!state.unmaximize_for_editor());
+        assert_eq!(state.mode(), TerminalPanelMode::Split);
+
+        // Maximized transitions to Split and updates remembered open state
+        state.toggle_maximize();
+        assert!(state.unmaximize_for_editor());
+        assert_eq!(state.mode(), TerminalPanelMode::Split);
+        assert_eq!(state.last_open_mode(), TerminalPanelMode::Split);
+
+        // Collapsed is unchanged
+        state.minimize();
+        assert!(!state.unmaximize_for_editor());
+        assert_eq!(state.mode(), TerminalPanelMode::Collapsed);
     }
 }

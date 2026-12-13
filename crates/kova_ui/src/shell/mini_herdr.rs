@@ -6,9 +6,8 @@
 //! preserving the [`MiniHerdrPanelModel`] host bridge for headless session/blocked-queue routing.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, InteractiveElement as _, IntoElement as _,
-    MouseButton, MouseDownEvent, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px,
+    AnyElement, Context, InteractiveElement as _, IntoElement as _, MouseButton, MouseDownEvent,
+    ParentElement as _, Styled as _, Window, div, px,
 };
 use kova_core::{WorktreeContextKey, project_display_name};
 use kova_tools::herdr::{BlockedKind, SessionId, SessionLifecycle, SessionSnapshot};
@@ -20,13 +19,16 @@ use crate::mini_herdr::{
     MentionContext, MiniHerdrHostCommand, MiniHerdrHostSink, MiniHerdrPanelModel,
     build_db_mention_sources, resolve_path_and_line_in_worktree,
 };
+use crate::terminal::TerminalPanelMode;
 
-/// Minimum width of the right terminal panel in logical pixels (`300 px`).
-const MINI_HERDR_MIN_WIDTH_PX: f32 = 300.0;
-/// Default width of the right terminal panel in logical pixels (`340 px`).
-const MINI_HERDR_DEFAULT_WIDTH_PX: f32 = 340.0;
-/// Maximum width of the right terminal panel in logical pixels (`440 px`).
-const MINI_HERDR_MAX_WIDTH_PX: f32 = 440.0;
+/// Minimum width of the right terminal panel in `Split` mode (`300 px`, `KOVA-122`).
+pub(super) const RIGHT_TERMINAL_MIN_WIDTH_PX: f32 = 300.0;
+/// Default width of the right terminal panel in `Split` mode (`480 px`, `KOVA-122`).
+pub(super) const RIGHT_TERMINAL_DEFAULT_WIDTH_PX: f32 = 480.0;
+/// Maximum share of viewport width allowed for the right terminal panel in `Split` mode (`70%`).
+const RIGHT_TERMINAL_MAX_VIEWPORT_RATIO: f32 = 0.70;
+/// Fallback upper bound before the first viewport size is measured.
+const RIGHT_TERMINAL_FALLBACK_MAX_WIDTH_PX: f32 = 960.0;
 
 impl WorkspaceShell {
     /// Returns a read-only reference to the per-worktree [`MiniHerdrPanelModel`].
@@ -45,21 +47,117 @@ impl WorkspaceShell {
         self.mini_herdr_host_sink = Some(sink);
     }
 
+    /// Returns the current 3-state display mode of the right terminal panel (`KOVA-122`).
+    #[must_use]
+    pub const fn terminal_panel_mode(&self) -> TerminalPanelMode {
+        self.terminal_panel_state.mode()
+    }
+
+    /// Maximum allowed width for the right terminal panel in `Split` mode (`70%` of viewport).
+    #[must_use]
+    pub(super) fn right_terminal_max_width_px(&self) -> f32 {
+        let viewport_w = self.viewport_px.0;
+        if viewport_w > 0.0 {
+            (viewport_w * RIGHT_TERMINAL_MAX_VIEWPORT_RATIO).max(RIGHT_TERMINAL_MIN_WIDTH_PX)
+        } else {
+            RIGHT_TERMINAL_FALLBACK_MAX_WIDTH_PX
+        }
+    }
+
+    /// Clamped width of the right terminal panel in `Split` mode (`300 px ..= 70% viewport`).
+    #[must_use]
+    pub(super) fn clamped_right_terminal_width_px(&self) -> f32 {
+        self.right_terminal_width_px.clamp(
+            RIGHT_TERMINAL_MIN_WIDTH_PX,
+            self.right_terminal_max_width_px(),
+        )
+    }
+
+    /// Updates the right terminal panel width in `Split` mode, clamping to `300 px ..= 70% viewport`.
+    pub(super) fn set_right_terminal_width(&mut self, width: f32) {
+        if width.is_finite() {
+            self.right_terminal_width_px = width.clamp(
+                RIGHT_TERMINAL_MIN_WIDTH_PX,
+                self.right_terminal_max_width_px(),
+            );
+        }
+    }
+
+    /// Synchronizes `mini_herdr` open state and every worktree [`TerminalDock`]'s `is_maximized`
+    /// header glyph with `self.terminal_panel_state`.
+    pub(super) fn sync_terminal_panel_state(&mut self, cx: &mut Context<'_, Self>) {
+        let is_open = self.terminal_panel_state.is_open();
+        let is_maximized = self.terminal_panel_state.is_maximized();
+        self.mini_herdr.set_open(is_open);
+        for (dock, _) in self.worktree_terminals.values() {
+            dock.update(cx, |dock, cx| dock.set_maximized(is_maximized, cx));
+        }
+    }
+
+    /// Toggles the right terminal panel between `Collapsed` and its last open mode (`Split` /
+    /// `Maximized`), focusing the terminal when opening or the editor when collapsing (`KOVA-122`).
+    pub fn toggle_right_terminal(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.terminal_panel_state.toggle_open();
+        self.sync_terminal_panel_state(cx);
+        if self.terminal_panel_state.is_open() {
+            self.focus_dock(FocusedRegion::StructureDock, window, cx);
+        } else {
+            self.focus_active_editor(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Toggles the right terminal panel between `Split` and `Maximized` (`Collapsed` →
+    /// `Maximized`), focusing the terminal when maximized (`KOVA-122`).
+    pub fn toggle_maximize_right_terminal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.terminal_panel_state.toggle_maximize();
+        self.sync_terminal_panel_state(cx);
+        if self.terminal_panel_state.is_maximized() {
+            self.focus_dock(FocusedRegion::StructureDock, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Collapses the right terminal panel while keeping all worktree PTY sessions alive in the
+    /// background, returning focus to the active editor (`KOVA-122`).
+    pub fn minimize_right_terminal(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.terminal_panel_state.minimize();
+        self.sync_terminal_panel_state(cx);
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    /// Automatically transitions a `Maximized` right terminal back to `Split` when a file is
+    /// opened so the editor becomes immediately visible alongside the terminal (`KOVA-122`).
+    pub fn unmaximize_terminal_for_editor(&mut self, cx: &mut Context<'_, Self>) {
+        if self.terminal_panel_state.unmaximize_for_editor() {
+            self.sync_terminal_panel_state(cx);
+            cx.notify();
+        }
+    }
+
     /// Toggles visibility of the right terminal panel.
     pub fn toggle_mini_herdr(&mut self, cx: &mut Context<'_, Self>) {
-        self.mini_herdr.toggle_open();
+        self.terminal_panel_state.toggle_open();
+        self.sync_terminal_panel_state(cx);
         cx.notify();
     }
 
     /// Opens the right terminal panel.
     pub fn open_mini_herdr(&mut self, cx: &mut Context<'_, Self>) {
-        self.mini_herdr.set_open(true);
+        self.terminal_panel_state.open();
+        self.sync_terminal_panel_state(cx);
         cx.notify();
     }
 
     /// Opens the right panel and focuses `session_id` inside the active worktree.
     pub fn focus_mini_herdr_session(&mut self, session_id: &str, cx: &mut Context<'_, Self>) {
-        self.mini_herdr.set_open(true);
+        self.terminal_panel_state.open();
+        self.sync_terminal_panel_state(cx);
         let id = SessionId::new(session_id);
         let _ = self.mini_herdr.focus_session(&id);
         cx.notify();
@@ -202,115 +300,20 @@ impl WorkspaceShell {
         }
     }
 
-    /// Returns a compact label identifying the active worktree (branch name or directory basename).
-    fn active_worktree_terminal_label(&self) -> Option<String> {
-        if let Some(key) = &self.active_worktree
-            && let Some(item) = self
-                .worktree_bar
-                .items()
-                .iter()
-                .find(|item| item.worktree_id == key.worktree_id)
-            && !item.branch.trim().is_empty()
-        {
-            return Some(item.branch.clone());
-        }
-        self.project.root().and_then(|root| {
-            root.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        })
-    }
-
-    /// Renders the compact header bar of the right worktree terminal panel.
-    fn render_right_terminal_header(
-        worktree_label: Option<String>,
-        p: Palette,
-        cx: &Context<'_, Self>,
-    ) -> gpui::Div {
-        div()
-            .h(px(28.0))
-            .px(px(8.0))
-            .flex_none()
-            .bg(p.island)
-            .border_b_1()
-            .border_color(p.border_subtle)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .min_w(px(0.0))
-                    .flex_1()
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("Terminal"),
-                    )
-                    .children(worktree_label.map(|label| {
-                        div()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(3.0))
-                            .bg(p.input)
-                            .text_size(px(10.5))
-                            .text_color(p.text_muted)
-                            .child(label)
-                    })),
-            )
-            .child(
-                div()
-                    .id("mini-herdr-close-btn")
-                    .flex_none()
-                    .w(px(20.0))
-                    .h(px(20.0))
-                    .rounded(px(4.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(12.0))
-                    .text_color(p.text_muted)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p.hover).text_color(p.text_primary))
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.mini_herdr.set_open(false);
-                        this.focus_active_editor(window, cx);
-                        cx.notify();
-                    }))
-                    .child("×"),
-            )
-    }
-
-    /// Renders the right worktree terminal panel when open (`KOVA-120`).
+    /// Renders the right worktree terminal panel when `Split` or `Maximized` (`KOVA-120`,
+    /// `KOVA-122`).
     ///
     /// Hosts the active worktree's live multi-tab [`TerminalDock`](crate::terminal::TerminalDock)
-    /// directly inside the right island (`300..=440 px`).
+    /// with its single-row 34px tab strip and maximize/minimize controls.
     pub(super) fn render_mini_herdr_panel(
         &self,
         p: Palette,
         cx: &Context<'_, Self>,
     ) -> Option<AnyElement> {
-        if !self.mini_herdr.is_open() {
+        let mode = self.terminal_panel_state.mode();
+        if !mode.is_open() {
             return None;
         }
-        let width = if self.dock_layout.right_width < MINI_HERDR_MIN_WIDTH_PX {
-            MINI_HERDR_DEFAULT_WIDTH_PX
-        } else {
-            self.dock_layout
-                .right_width
-                .clamp(MINI_HERDR_MIN_WIDTH_PX, MINI_HERDR_MAX_WIDTH_PX)
-        };
-        let header =
-            Self::render_right_terminal_header(self.active_worktree_terminal_label(), p, cx);
 
         let body = if let Some(dock) = self.active_worktree_terminal() {
             div()
@@ -338,12 +341,10 @@ impl WorkspaceShell {
                 .child("Open a project to start a terminal")
         };
 
-        let panel = self
+        let mut panel = self
             .island(FocusedRegion::StructureDock, p)
             .id("mini-herdr-right-panel")
-            .w(px(width))
             .h_full()
-            .flex_none()
             .overflow_hidden()
             .bg(p.input)
             .relative()
@@ -355,8 +356,15 @@ impl WorkspaceShell {
                     this.focus_dock(FocusedRegion::StructureDock, window, cx);
                 }),
             )
-            .child(header)
             .child(body);
+
+        panel = match mode {
+            TerminalPanelMode::Maximized => panel.flex_1().min_w(px(0.0)),
+            TerminalPanelMode::Split => panel
+                .w(px(self.clamped_right_terminal_width_px()))
+                .flex_none(),
+            TerminalPanelMode::Collapsed => return None,
+        };
 
         Some(panel.into_any_element())
     }

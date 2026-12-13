@@ -190,7 +190,9 @@ use crate::settings::{
 };
 use crate::terminal::terminal_dock::TerminalDockEvent;
 use crate::terminal::{
-    TerminalDock, TerminalLaunch, TerminalShortcut, TerminalView, terminal_shortcut,
+    TerminalDock, TerminalLaunch, TerminalPanelMode, TerminalPanelState, TerminalShortcut,
+    TerminalView, is_toggle_terminal_backtick_shortcut, is_toggle_terminal_maximize_shortcut,
+    terminal_shortcut,
 };
 use crate::test_runner::test_runner_panel::{self, TestRunnerHandler};
 use crate::test_runner::{
@@ -757,6 +759,12 @@ pub struct WorkspaceShell {
     worktree_host_sink: Option<WorktreeHostSink>,
     /// Per-worktree Mini-Herdr right-panel model (`KOVA-103`).
     mini_herdr: crate::mini_herdr::MiniHerdrPanelModel,
+    /// 3-state display mode (`Collapsed` | `Split` | `Maximized`) for the right terminal panel
+    /// (`KOVA-122`).
+    terminal_panel_state: TerminalPanelState,
+    /// User-dragged width of the right terminal panel in `Split` mode (`300 px ..= 70% viewport`,
+    /// `KOVA-122`).
+    right_terminal_width_px: f32,
     /// Host callback routing Mini-Herdr Agent/Shell actions, blocked Y/N, and `File:line` (`KOVA-103`).
     mini_herdr_host_sink: Option<crate::mini_herdr::MiniHerdrHostSink>,
     /// Per-worktree Batch Review stepper and comment basket store (`KOVA-100`).
@@ -1089,6 +1097,8 @@ impl WorkspaceShell {
                 model.set_open(true);
                 model
             },
+            terminal_panel_state: TerminalPanelState::default(),
+            right_terminal_width_px: mini_herdr::RIGHT_TERMINAL_DEFAULT_WIDTH_PX,
             mini_herdr_host_sink: None,
             batch_review: crate::git::BatchReviewStore::new(),
             batch_review_host_sink: None,
@@ -2782,7 +2792,7 @@ impl WorkspaceShell {
         {
             let dock = self.ensure_terminal(window, cx);
             dock.read(cx).focus_active(window, cx);
-        } else if region == FocusedRegion::StructureDock && self.mini_herdr.is_open() {
+        } else if region == FocusedRegion::StructureDock && self.terminal_panel_state.is_open() {
             if let Some(dock) = self.ensure_worktree_terminal(window, cx) {
                 dock.read(cx).focus_active(window, cx);
             } else {
@@ -2809,7 +2819,12 @@ impl WorkspaceShell {
             return Some(dock.clone());
         }
         let launch = TerminalLaunch::from_settings(Some(root.clone()), &self.applied_settings);
-        let dock = cx.new(|cx| TerminalDock::new(launch, cx));
+        let initial_maximized = self.terminal_panel_state.is_maximized();
+        let dock = cx.new(|cx| {
+            let mut dock = TerminalDock::new(launch, cx);
+            dock.set_maximized(initial_maximized, cx);
+            dock
+        });
         let close_root = root.clone();
         let subscription =
             cx.subscribe_in(
@@ -2818,6 +2833,12 @@ impl WorkspaceShell {
                 move |this, _dock, event, window, cx| match event {
                     TerminalDockEvent::AllClosed => {
                         this.close_worktree_terminal(&close_root, window, cx);
+                    }
+                    TerminalDockEvent::ToggleMaximize => {
+                        this.toggle_maximize_right_terminal(window, cx);
+                    }
+                    TerminalDockEvent::Minimize => {
+                        this.minimize_right_terminal(window, cx);
                     }
                 },
             );
@@ -2842,8 +2863,7 @@ impl WorkspaceShell {
     ) {
         self.worktree_terminals.remove(worktree_root);
         if self.project.root_owned().as_deref() == Some(worktree_root) {
-            self.mini_herdr.set_open(false);
-            self.focus_active_editor(window, cx);
+            self.minimize_right_terminal(window, cx);
         }
         cx.notify();
     }
@@ -2886,6 +2906,13 @@ impl WorkspaceShell {
                 window,
                 |this, _dock, event, window, cx| match event {
                     TerminalDockEvent::AllClosed => this.close_terminal(window, cx),
+                    TerminalDockEvent::Minimize => {
+                        this.dock_layout
+                            .toggle_tool(DockToolId::Terminal, this.active_pane);
+                        this.focus_active_editor(window, cx);
+                        cx.notify();
+                    }
+                    TerminalDockEvent::ToggleMaximize => {}
                 },
             );
         self.terminal = Some((dock.clone(), subscription));
@@ -2910,7 +2937,7 @@ impl WorkspaceShell {
         window: &Window,
         cx: &Context<'_, Self>,
     ) -> Option<Entity<TerminalDock>> {
-        if self.mini_herdr.is_open()
+        if self.terminal_panel_state.is_open()
             && let Some(dock) = self
                 .active_worktree_terminal()
                 .filter(|dock| dock.read(cx).contains_focus(window, cx))
@@ -2937,8 +2964,7 @@ impl WorkspaceShell {
         match shortcut {
             TerminalShortcut::Hide => {
                 if is_right_panel {
-                    self.mini_herdr.set_open(false);
-                    self.focus_active_editor(window, cx);
+                    self.minimize_right_terminal(window, cx);
                 } else {
                     self.toggle_tool(DockToolId::Terminal, window, cx);
                 }
@@ -2970,6 +2996,7 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.unmaximize_terminal_for_editor(cx);
         if let Some(buffer) = self.documents.get(rel_path).cloned() {
             self.show_document(rel_path, buffer, position, window, cx);
             return;
@@ -3034,6 +3061,7 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.unmaximize_terminal_for_editor(cx);
         self.close_completion_popup(cx);
         self.close_hover_doc(cx);
         self.close_parameter_info(cx);
@@ -3618,6 +3646,10 @@ impl WorkspaceShell {
     }
 
     fn toggle_tool(&mut self, tool: DockToolId, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if tool == DockToolId::Terminal {
+            self.toggle_right_terminal(window, cx);
+            return;
+        }
         if tool == DockToolId::BuildTools {
             self.open_build_tools_in_center_host(BuildToolsEntryPoint::FindAction, window, cx);
             return;
@@ -3965,17 +3997,8 @@ impl WorkspaceShell {
         if self.handle_find_bar_capture(keystroke, window, cx) {
             return true;
         }
-        // Terminal focused: its own shortcuts first, `Cmd` chords to the IDE keymap, every
-        // other key bubbles to the session (`Ctrl+C`, `Ctrl+W`, `Esc`, `j`/`k` …).
-        if let Some(dock) = self.terminal_focused(window, cx) {
-            if let Some(shortcut) = terminal_shortcut(keystroke, cfg!(target_os = "macos")) {
-                self.run_terminal_shortcut(shortcut, &dock, window, cx);
-                cx.stop_propagation();
-                return true;
-            }
-            if !keystroke.modifiers.platform {
-                return true;
-            }
+        if self.handle_terminal_key_capture(keystroke, window, cx) {
+            return true;
         }
         if self.handle_refactor_key_capture(keystroke, window, cx) {
             return true;
@@ -3992,6 +4015,38 @@ impl WorkspaceShell {
             return true;
         }
         self.handle_parameter_info_key_capture(keystroke, cx)
+    }
+
+    /// Handles global right-terminal 3-state shortcuts (`KOVA-122`) and focused-terminal keys.
+    fn handle_terminal_key_capture(
+        &mut self,
+        keystroke: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if is_toggle_terminal_maximize_shortcut(keystroke, cfg!(target_os = "macos")) {
+            self.toggle_maximize_right_terminal(window, cx);
+            cx.stop_propagation();
+            return true;
+        }
+        if is_toggle_terminal_backtick_shortcut(keystroke, cfg!(target_os = "macos")) {
+            self.toggle_right_terminal(window, cx);
+            cx.stop_propagation();
+            return true;
+        }
+        // Terminal focused: its own shortcuts first, `Cmd` chords to the IDE keymap, every
+        // other key bubbles to the session (`Ctrl+C`, `Ctrl+W`, `Esc`, `j`/`k` …).
+        if let Some(dock) = self.terminal_focused(window, cx) {
+            if let Some(shortcut) = terminal_shortcut(keystroke, cfg!(target_os = "macos")) {
+                self.run_terminal_shortcut(shortcut, &dock, window, cx);
+                cx.stop_propagation();
+                return true;
+            }
+            if !keystroke.modifiers.platform {
+                return true;
+            }
+        }
+        false
     }
 
     /// Routes a key to the open Query History overlay (`KOVA-068`). Returns `true` when the
@@ -7124,7 +7179,14 @@ impl WorkspaceShell {
     ) {
         let (start_mouse, start_value) = match target {
             DragTarget::LeftDock => (f32::from(event.position.x), self.dock_layout.left_width),
-            DragTarget::RightDock => (f32::from(event.position.x), self.dock_layout.right_width),
+            DragTarget::RightDock => {
+                let width = if self.terminal_panel_state.mode() == TerminalPanelMode::Split {
+                    self.clamped_right_terminal_width_px()
+                } else {
+                    self.dock_layout.right_width
+                };
+                (f32::from(event.position.x), width)
+            }
             DragTarget::BottomPanel => {
                 (f32::from(event.position.y), self.dock_layout.bottom_height)
             }
@@ -7153,9 +7215,14 @@ impl WorkspaceShell {
             DragTarget::LeftDock => self
                 .dock_layout
                 .set_left_width(drag.start_value + (x - drag.start_mouse)),
-            DragTarget::RightDock => self
-                .dock_layout
-                .set_right_width(drag.start_value - (x - drag.start_mouse)),
+            DragTarget::RightDock => {
+                let next = drag.start_value - (x - drag.start_mouse);
+                if self.terminal_panel_state.mode() == TerminalPanelMode::Split {
+                    self.set_right_terminal_width(next);
+                } else {
+                    self.dock_layout.set_right_width(next);
+                }
+            }
             DragTarget::BottomPanel => self
                 .dock_layout
                 .set_bottom_height(drag.start_value - (y - drag.start_mouse)),
@@ -9427,20 +9494,26 @@ impl WorkspaceShell {
                 cx,
             ));
         }
-        row = row.child(center);
-        let right_panel = self
-            .render_mini_herdr_panel(p, cx)
-            .or_else(|| self.render_right_dock(p, cx));
-        if let Some(right) = right_panel {
-            row = row
-                .child(Self::splitter(
-                    "right-splitter",
-                    true,
-                    DragTarget::RightDock,
-                    gap,
-                    cx,
-                ))
-                .child(right);
+        if self.terminal_panel_state.mode() == TerminalPanelMode::Maximized {
+            if let Some(right) = self.render_mini_herdr_panel(p, cx) {
+                row = row.child(right);
+            }
+        } else {
+            row = row.child(center);
+            let right_panel = self
+                .render_mini_herdr_panel(p, cx)
+                .or_else(|| self.render_right_dock(p, cx));
+            if let Some(right) = right_panel {
+                row = row
+                    .child(Self::splitter(
+                        "right-splitter",
+                        true,
+                        DragTarget::RightDock,
+                        gap,
+                        cx,
+                    ))
+                    .child(right);
+            }
         }
         row
     }
@@ -9465,7 +9538,7 @@ impl Render for WorkspaceShell {
         if self.terminal.is_none() && self.dock_layout.bottom_open == Some(DockToolId::Terminal) {
             self.ensure_terminal(window, cx);
         }
-        if self.mini_herdr.is_open() && self.project.root_owned().is_some() {
+        if self.terminal_panel_state.is_open() && self.project.root_owned().is_some() {
             self.ensure_worktree_terminal(window, cx);
         }
 
