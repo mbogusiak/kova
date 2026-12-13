@@ -251,6 +251,8 @@ pub struct ProjectRailModel {
     pub hovered_project: Option<usize>,
     /// Currently hovered left-panel mode button in the bottom island, if any.
     pub hovered_mode: Option<LeftPanelMode>,
+    /// Currently hovered bottom-drawer tool button (`Run` / `Debug`) in the bottom island, if any.
+    pub hovered_bottom_tool: Option<DockToolId>,
 }
 
 impl ProjectRailModel {
@@ -258,6 +260,12 @@ impl ProjectRailModel {
     #[must_use]
     pub const fn bottom_modes() -> &'static [LeftPanelMode; 3] {
         &LeftPanelMode::ALL
+    }
+
+    /// Returns the fixed ordered bottom-drawer tools (`Run`, `Debug`) in the 5-icon Tool Stripe.
+    #[must_use]
+    pub const fn bottom_drawer_tools() -> &'static [DockToolId; 2] {
+        &[DockToolId::Run, DockToolId::Debug]
     }
 
     /// Returns the currently active project entry, if any.
@@ -463,62 +471,159 @@ impl Render for ProjectRailTooltip {
     }
 }
 
-/// Renders a crisp `28×28 px` vector SVG-style project tile with stack accent and status badge.
+/// Visual tech-stack family used to color and draw each project tile icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectStackVisual {
+    Jvm,
+    ReactTs,
+    FlutterDart,
+    Rust,
+    Neutral,
+}
+
+impl ProjectStackVisual {
+    fn detect(entry: &ProjectRailEntry) -> Self {
+        match entry.stack {
+            BuildSystemKind::Maven | BuildSystemKind::Gradle | BuildSystemKind::Mixed => Self::Jvm,
+            BuildSystemKind::Flutter | BuildSystemKind::Dart => Self::FlutterDart,
+            BuildSystemKind::Cargo => Self::Rust,
+            BuildSystemKind::Unknown => {
+                if entry.root.join("package.json").is_file()
+                    || entry.root.join("tsconfig.json").is_file()
+                {
+                    Self::ReactTs
+                } else {
+                    Self::Neutral
+                }
+            }
+        }
+    }
+
+    fn brand_color(self, theme: &KovaTheme) -> Hsla {
+        match self {
+            Self::Jvm => rgb_hex(0xF8_98_20),
+            Self::ReactTs => rgb_hex(0x61_DA_FB),
+            Self::FlutterDart => rgb_hex(0x42_A5_F5),
+            Self::Rust => rgb_hex(0xDE_A5_84),
+            Self::Neutral => hsla_from_rgba(theme.text().secondary),
+        }
+    }
+}
+
+fn rgb_hex(hex: u32) -> Hsla {
+    let [_, r, g, b] = hex.to_be_bytes();
+    gpui::Rgba {
+        r: f32::from(r) / 255.0,
+        g: f32::from(g) / 255.0,
+        b: f32::from(b) / 255.0,
+        a: 1.0,
+    }
+    .into()
+}
+
+/// Renders a crisp `28×28 px` vector SVG-style project tile with stack icon and status badge.
 #[must_use]
 pub fn render_project_tile(
     entry: &ProjectRailEntry,
     is_hovered: bool,
     theme: &KovaTheme,
 ) -> AnyElement {
-    let badge_color = entry.status.badge_color(theme);
+    render_project_tile_with_blocked(entry, is_hovered, 0, theme)
+}
+
+/// Renders a crisp `28×28 px` project tile with a tech-stack brand icon and top-right status
+/// badge (amber count pill when `blocked_count > 0`, blue dot for working, green dot for ready).
+#[must_use]
+pub fn render_project_tile_with_blocked(
+    entry: &ProjectRailEntry,
+    is_hovered: bool,
+    blocked_count: usize,
+    theme: &KovaTheme,
+) -> AnyElement {
+    let dock_bg = hsla_from_rgba(theme.surfaces().canvas);
     let tile_bg = if entry.is_active {
-        hsla_from_rgba(theme.surfaces().active)
+        rgb_hex(0x2B_2D_30)
     } else if is_hovered {
         hsla_from_rgba(theme.surfaces().hover)
     } else {
-        hsla_from_rgba(theme.surfaces().elevated)
+        rgb_hex(0x1A_1C_20)
     };
     let border_color = if entry.is_active {
-        hsla_from_rgba(theme.borders().focus)
+        rgb_hex(0x3E_42_49)
     } else {
-        hsla_from_rgba(theme.borders().subtle)
+        rgb_hex(0x2D_30_36)
     };
-    let fg_color = if entry.hibernated {
-        hsla_from_rgba(theme.text().muted)
-    } else if entry.is_active {
-        hsla_from_rgba(theme.text().primary)
-    } else {
-        hsla_from_rgba(theme.text().secondary)
-    };
-    let stack = entry.stack;
+    let visual_stack = ProjectStackVisual::detect(entry);
+    let mut icon_color = visual_stack.brand_color(theme);
+    if entry.hibernated {
+        icon_color.a *= 0.55;
+    }
     let monogram = entry.monogram();
-    let island_bg = hsla_from_rgba(theme.surfaces().island);
 
     let tile_canvas = vector_icon(
         PROJECT_TILE_SIZE_PX,
         PROJECT_TILE_SIZE_PX,
         move |ox, oy, window| {
-            paint_rounded_rect(window, (ox, oy), (0.5, 0.5, 27.0, 27.0), 6.0, tile_bg);
+            paint_rounded_rect(window, (ox, oy), (0.5, 0.5, 27.0, 27.0), 7.0, tile_bg);
             paint_outlined_rounded_rect(
                 window,
                 (ox, oy),
                 (0.5, 0.5, 27.0, 27.0),
-                6.0,
+                7.0,
                 1.0,
                 border_color,
             );
-            paint_stack_corner_mark(ox, oy, window, stack, fg_color);
+            paint_stack_symbol(ox, oy, window, visual_stack, icon_color);
         },
     );
 
-    div()
+    let show_blocked_pill = blocked_count > 0 || entry.status == ProjectHealthStatus::Blocked;
+    let status_badge: AnyElement = if show_blocked_pill {
+        let count_text = blocked_count.max(1).to_string();
+        div()
+            .absolute()
+            .right(px(-3.0))
+            .top(px(-3.0))
+            .min_w(px(13.0))
+            .h(px(13.0))
+            .px(px(3.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.5))
+            .bg(hsla_from_rgba(theme.status().blocked_staging))
+            .border_1()
+            .border_color(dock_bg)
+            .text_size(px(8.5))
+            .font_weight(FontWeight::BOLD)
+            .text_color(dock_bg)
+            .child(count_text)
+            .into_any_element()
+    } else {
+        let badge_color = entry.status.badge_color(theme);
+        div()
+            .absolute()
+            .right(px(-2.0))
+            .top(px(-2.0))
+            .size(px(PROJECT_BADGE_SIZE_PX))
+            .rounded(px(PROJECT_BADGE_SIZE_PX / 2.0))
+            .bg(badge_color)
+            .border_1()
+            .border_color(dock_bg)
+            .into_any_element()
+    };
+
+    let mut tile = div()
         .relative()
         .size(px(PROJECT_TILE_SIZE_PX))
+        .rounded(px(7.0))
         .flex()
         .items_center()
         .justify_center()
-        .child(tile_canvas)
-        .child(
+        .child(tile_canvas);
+
+    if visual_stack == ProjectStackVisual::Neutral {
+        tile = tile.child(
             div()
                 .absolute()
                 .inset_0()
@@ -527,21 +632,12 @@ pub fn render_project_tile(
                 .justify_center()
                 .text_size(px(10.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(fg_color)
+                .text_color(icon_color)
                 .child(monogram),
-        )
-        .child(
-            div()
-                .absolute()
-                .right(px(-1.0))
-                .bottom(px(-1.0))
-                .size(px(PROJECT_BADGE_SIZE_PX))
-                .rounded(px(PROJECT_BADGE_SIZE_PX / 2.0))
-                .bg(badge_color)
-                .border_1()
-                .border_color(island_bg),
-        )
-        .into_any_element()
+        );
+    }
+
+    tile.child(status_badge).into_any_element()
 }
 
 /// Renders a crisp `14×14 px` plus vector icon for the `Add Project` button on the Project Rail.
@@ -559,42 +655,76 @@ pub fn render_add_project_icon(color: Hsla) -> AnyElement {
     })
 }
 
-fn paint_stack_corner_mark(
+fn paint_stack_symbol(
     ox: f32,
     oy: f32,
     window: &mut Window,
-    stack: BuildSystemKind,
+    stack: ProjectStackVisual,
     color: Hsla,
 ) {
-    let mut accent = color;
-    accent.a *= 0.45;
-    let mut builder = PathBuilder::stroke(px(1.1));
+    let mut builder = PathBuilder::stroke(px(1.5));
     match stack {
-        BuildSystemKind::Maven | BuildSystemKind::Mixed => {
-            builder.move_to(pt(ox, oy, 4.0, 6.0));
-            builder.line_to(pt(ox, oy, 6.0, 4.0));
-            builder.line_to(pt(ox, oy, 8.0, 6.0));
+        ProjectStackVisual::Jvm => {
+            // Crisp Java coffee cup + steam strokes in #f89820.
+            builder.move_to(pt(ox, oy, 9.0, 13.0));
+            builder.line_to(pt(ox, oy, 9.0, 19.0));
+            builder.line_to(pt(ox, oy, 17.5, 19.0));
+            builder.line_to(pt(ox, oy, 17.5, 13.0));
+            builder.line_to(pt(ox, oy, 9.0, 13.0));
+            // Cup handle
+            builder.move_to(pt(ox, oy, 17.5, 14.0));
+            builder.line_to(pt(ox, oy, 20.0, 14.0));
+            builder.line_to(pt(ox, oy, 20.0, 17.5));
+            builder.line_to(pt(ox, oy, 17.5, 17.5));
+            // Saucer
+            builder.move_to(pt(ox, oy, 7.5, 21.0));
+            builder.line_to(pt(ox, oy, 19.5, 21.0));
+            // Steam lines
+            builder.move_to(pt(ox, oy, 11.5, 10.5));
+            builder.line_to(pt(ox, oy, 12.5, 7.5));
+            builder.move_to(pt(ox, oy, 15.0, 10.5));
+            builder.line_to(pt(ox, oy, 16.0, 7.5));
         }
-        BuildSystemKind::Gradle => {
-            builder.move_to(pt(ox, oy, 4.0, 5.0));
-            builder.line_to(pt(ox, oy, 8.0, 5.0));
-            builder.move_to(pt(ox, oy, 4.0, 7.0));
-            builder.line_to(pt(ox, oy, 7.0, 7.0));
+        ProjectStackVisual::ReactTs => {
+            // Crisp React-style atom diamond + nucleus in #61dafb.
+            builder.move_to(pt(ox, oy, 14.0, 7.5));
+            builder.line_to(pt(ox, oy, 20.5, 14.0));
+            builder.line_to(pt(ox, oy, 14.0, 20.5));
+            builder.line_to(pt(ox, oy, 7.5, 14.0));
+            builder.line_to(pt(ox, oy, 14.0, 7.5));
+            // Inner cross orbit
+            builder.move_to(pt(ox, oy, 9.5, 9.5));
+            builder.line_to(pt(ox, oy, 18.5, 18.5));
+            builder.move_to(pt(ox, oy, 18.5, 9.5));
+            builder.line_to(pt(ox, oy, 9.5, 18.5));
         }
-        BuildSystemKind::Cargo => {
-            builder.move_to(pt(ox, oy, 4.0, 4.0));
-            builder.line_to(pt(ox, oy, 7.5, 4.0));
-            builder.line_to(pt(ox, oy, 7.5, 7.5));
-            builder.line_to(pt(ox, oy, 4.0, 7.5));
-            builder.line_to(pt(ox, oy, 4.0, 4.0));
+        ProjectStackVisual::FlutterDart => {
+            // Crisp Flutter double chevron in #42a5f5.
+            builder.move_to(pt(ox, oy, 16.5, 7.0));
+            builder.line_to(pt(ox, oy, 9.5, 14.0));
+            builder.line_to(pt(ox, oy, 12.5, 17.0));
+            builder.move_to(pt(ox, oy, 18.5, 13.0));
+            builder.line_to(pt(ox, oy, 13.0, 18.5));
+            builder.line_to(pt(ox, oy, 16.5, 22.0));
         }
-        BuildSystemKind::Flutter | BuildSystemKind::Dart => {
-            builder.move_to(pt(ox, oy, 4.0, 6.5));
-            builder.line_to(pt(ox, oy, 7.0, 3.5));
+        ProjectStackVisual::Rust => {
+            // Crisp Cargo crate / hexagonal emblem in #dea584.
+            builder.move_to(pt(ox, oy, 14.0, 7.5));
+            builder.line_to(pt(ox, oy, 20.0, 11.0));
+            builder.line_to(pt(ox, oy, 20.0, 17.5));
+            builder.line_to(pt(ox, oy, 14.0, 21.0));
+            builder.line_to(pt(ox, oy, 8.0, 17.5));
+            builder.line_to(pt(ox, oy, 8.0, 11.0));
+            builder.line_to(pt(ox, oy, 14.0, 7.5));
+            builder.move_to(pt(ox, oy, 8.0, 11.0));
+            builder.line_to(pt(ox, oy, 14.0, 14.5));
+            builder.line_to(pt(ox, oy, 20.0, 11.0));
+            builder.move_to(pt(ox, oy, 14.0, 14.5));
+            builder.line_to(pt(ox, oy, 14.0, 21.0));
         }
-        BuildSystemKind::Unknown => return,
+        ProjectStackVisual::Neutral => return,
     }
     if let Ok(path) = builder.build() {
-        window.paint_path(path, accent);
+        window.paint_path(path, color);
     }
 }

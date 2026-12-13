@@ -96,7 +96,7 @@ fn assert_layout_geometry_valid(
         "{label}: compute_region_rects returned no regions"
     );
 
-    let expected_top = TITLEBAR_HEIGHT_PX + WORKTREE_BAR_HEIGHT_PX;
+    let expected_top = WORKTREE_BAR_HEIGHT_PX;
     let max_bottom = viewport_h - STATUSBAR_HEIGHT_PX + 1.0;
 
     for (region, rect) in &rects {
@@ -138,8 +138,8 @@ fn assert_layout_geometry_valid(
 
 #[test]
 fn ui_smoke_small_and_large_windows_verify_layout_tokens_and_startup_defaults() {
-    // Fixed shell chrome dimensions (AC 2).
-    assert!((TITLEBAR_HEIGHT_PX - 36.0).abs() < f32::EPSILON);
+    // Fixed shell chrome dimensions (AC 2): single unified 44px top context bar.
+    assert!((TITLEBAR_HEIGHT_PX - 44.0).abs() < f32::EPSILON);
     assert!((WORKTREE_BAR_HEIGHT_PX - 44.0).abs() < f32::EPSILON);
     assert!((STATUSBAR_HEIGHT_PX - 26.0).abs() < f32::EPSILON);
     assert!((PROJECT_RAIL_WIDTH_PX - 48.0).abs() < f32::EPSILON);

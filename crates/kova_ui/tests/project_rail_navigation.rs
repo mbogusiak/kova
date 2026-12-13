@@ -23,7 +23,7 @@ use kova_ui::dock::{
     DockLayoutState, DockSide, DockToolId, FocusedRegion, LayoutDensity, LeftPanelMode,
     PROJECT_RAIL_WIDTH_PX, PROJECT_TILE_SIZE_PX, PaneId, ProjectHealthStatus, ProjectRailEntry,
     ProjectRailModel, ProjectRailTooltip, SplitTree, compute_region_rects, render_add_project_icon,
-    render_project_tile,
+    render_project_tile, render_project_tile_with_blocked,
 };
 use kova_ui::keymap::{DispatchContext, DispatchOutcome, KeyDispatchLayer, ShellAction};
 use kova_ui::{KovaTheme, hsla_from_rgba};
@@ -79,12 +79,13 @@ fn project_rail_dimensions_tiles_badges_tooltips_and_bottom_modes() {
         let _color = status.badge_color(&theme);
         drop(render_project_tile(&copy, false, &theme));
         drop(render_project_tile(&copy, true, &theme));
+        drop(render_project_tile_with_blocked(&copy, false, 2, &theme));
     }
     drop(render_add_project_icon(hsla_from_rgba(
         theme.text().secondary,
     )));
 
-    // Bottom island exposes exactly Files, Git, DB without duplicates.
+    // Bottom island exposes Files/Git/DB on top and Run/Debug on the bottom (5-icon Tool Stripe).
     let modes = ProjectRailModel::bottom_modes();
     assert_eq!(
         modes,
@@ -93,6 +94,10 @@ fn project_rail_dimensions_tiles_badges_tooltips_and_bottom_modes() {
             LeftPanelMode::Git,
             LeftPanelMode::Database,
         ]
+    );
+    assert_eq!(
+        ProjectRailModel::bottom_drawer_tools(),
+        &[DockToolId::Run, DockToolId::Debug]
     );
     assert_eq!(LeftPanelMode::Files.label(), "Files");
     assert_eq!(LeftPanelMode::Git.label(), "Git");

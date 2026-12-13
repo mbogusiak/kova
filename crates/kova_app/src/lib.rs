@@ -1223,9 +1223,7 @@ fn handle_process_event(event: ProcessEvent, cx: &mut App) {
         }
         ProcessEvent::ProjectHost(command) => handle_project_host_command(command, cx),
         ProcessEvent::WindowProjectChanged { window_id, root } => {
-            cx.global_mut::<AppHostState>()
-                .registry
-                .set_project_root(window_id, Some(root));
+            handle_window_project_changed(window_id, &root, cx);
         }
         ProcessEvent::UpdateHost(command) => updater::handle_update_command(command, cx),
         ProcessEvent::UpdateWorker(worker_event) => updater::handle_worker_event(worker_event, cx),
@@ -1760,6 +1758,37 @@ fn handle_worktree_host_command(
     broadcast_blocked_queue_snapshot(&blocked_snapshot, cx);
 }
 
+fn handle_window_project_changed(window_id: WindowId, root: &Path, cx: &mut App) {
+    let target_window = {
+        let host = cx.global_mut::<AppHostState>();
+        host.registry
+            .set_project_root(window_id, Some(root.to_path_buf()));
+        host.registry.slot_for(window_id).map(|slot| slot.window)
+    };
+    if let Some(window) = target_window {
+        sync_window_worktree_bar(window, root, cx);
+    }
+}
+
+fn sync_window_worktree_bar(window: WindowHandle<WorkspaceShell>, root: &Path, cx: &mut App) {
+    let snapshot = {
+        let host = cx.global_mut::<AppHostState>();
+        host.worktree_coordinator
+            .open_project(root)
+            .ok()
+            .and_then(|project_id| {
+                host.worktree_coordinator
+                    .build_worktree_bar_snapshot(&project_id)
+                    .ok()
+            })
+    };
+    if let Some(snapshot) = snapshot {
+        drop(window.update(cx, |shell, _, cx| {
+            shell.apply_worktree_bar_snapshot(snapshot, cx);
+        }));
+    }
+}
+
 fn broadcast_blocked_queue_snapshot(snapshot: &BlockedQueueSnapshot, cx: &mut App) {
     let windows: Vec<WindowHandle<WorkspaceShell>> = cx
         .global::<AppHostState>()
@@ -1868,8 +1897,11 @@ pub fn open_workspace_window(
         window.window_id(),
         window,
         events_tx,
-        initial_project_root,
+        initial_project_root.clone(),
     );
+    if let Some(ref root) = initial_project_root {
+        sync_window_worktree_bar(window, root, cx);
+    }
     cx.spawn(async move |cx| {
         pump_window_events(window, events_rx, cx).await;
     })
@@ -2098,8 +2130,11 @@ fn launch_initial_app(
                 window.window_id(),
                 window,
                 events_tx.clone(),
-                initial_project_root,
+                initial_project_root.clone(),
             );
+            if let Some(ref root) = initial_project_root {
+                sync_window_worktree_bar(window, root, cx);
+            }
             cx.spawn(async move |cx| {
                 pump_window_events(window, events_rx, cx).await;
             })

@@ -26,7 +26,7 @@ use super::{Palette, TITLEBAR_LEFT_PADDING_PX, WorkspaceShell};
 use crate::app_menu::{
     ClearRecentProjects, OpenProject, OpenProjectInNewWindow, OpenRecentProject,
 };
-use crate::dock::focus::TITLEBAR_HEIGHT_PX;
+use crate::dock::focus::WORKTREE_BAR_HEIGHT_PX;
 use crate::theme::{KovaTheme, hsla_from_rgba};
 
 /// Preferred width of the dropdown card in logical pixels.
@@ -240,9 +240,10 @@ pub fn abbreviate_home(path: &Path, home: Option<&Path>) -> String {
 /// Top-left origin and width of the card anchored under `pill` inside `viewport`.
 #[must_use]
 pub fn dropdown_origin(pill: Option<Bounds<Pixels>>, viewport: (f32, f32)) -> (f32, f32, f32) {
-    let (anchor_x, anchor_y) = pill.map_or((TITLEBAR_LEFT_PADDING_PX, TITLEBAR_HEIGHT_PX), |b| {
-        (f32::from(b.origin.x), f32::from(b.bottom()))
-    });
+    let (anchor_x, anchor_y) = pill
+        .map_or((TITLEBAR_LEFT_PADDING_PX, WORKTREE_BAR_HEIGHT_PX), |b| {
+            (f32::from(b.origin.x), f32::from(b.bottom()))
+        });
     let width = PROJECT_DROPDOWN_WIDTH_PX.min((viewport.0 - 2.0 * VIEWPORT_MARGIN_PX).max(160.0));
     let max_x = (viewport.0 - width - VIEWPORT_MARGIN_PX).max(VIEWPORT_MARGIN_PX);
     (

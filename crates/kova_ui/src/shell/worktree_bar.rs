@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
@@ -18,14 +19,17 @@ use gpui::{
     Window, div, px,
 };
 use kova_config::{
-    ChildProcessEnvironment, contains_url_credentials, is_secret_key_name, redact_sensitive_text,
+    ChildProcessEnvironment, KovaPaths, contains_url_credentials, is_secret_key_name,
+    redact_sensitive_text,
 };
+use kova_core::project::BuildSystemKind;
 use kova_core::{ProjectId, WorktreeId};
 use kova_theme::{RgbaColor, StatusState, StatusTokens, WorktreeSlot, WorktreeTokens};
 
 use super::finish_menu::FinishActionKind;
-use super::{Palette, WorkspaceShell};
-use crate::dock::focus::{TITLEBAR_HEIGHT_PX, WORKTREE_BAR_HEIGHT_PX};
+use super::{Palette, TITLEBAR_LEFT_PADDING_PX, WorkspaceShell};
+use crate::app_menu::CommandPalette;
+use crate::dock::focus::WORKTREE_BAR_HEIGHT_PX;
 use crate::theme::{KovaTheme, hsla_from_rgba};
 
 /// Estimated minimum width of one worktree pill used for single-row overflow calculation.
@@ -936,6 +940,12 @@ impl WorkspaceShell {
         &self.worktree_bar
     }
 
+    /// Returns the currently open `+ Task` modal state, if any.
+    #[must_use]
+    pub const fn new_task_modal(&self) -> Option<&NewTaskWorktreeModal> {
+        self.new_task_modal.as_ref()
+    }
+
     /// Emits a [`WorktreeHostCommand`] if a host sink is attached.
     pub(crate) fn emit_worktree_command(&self, command: WorktreeHostCommand) {
         if let Some(sink) = &self.worktree_host_sink {
@@ -1008,20 +1018,29 @@ impl WorkspaceShell {
     }
 
     /// Opens the `+ Task` (`⌘N`) modal for the active project.
-    pub(crate) fn open_new_task_modal(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(project_id) = self
-            .worktree_bar
-            .current_project_id()
-            .cloned()
-            .or_else(|| self.active_worktree.as_ref().map(|k| k.project_id.clone()))
-        else {
+    ///
+    /// Resolves the target [`ProjectId`] from the bound worktree top bar, the active worktree
+    /// context, or falls back to deriving it from `self.project.root()` so clicking `+ Task`
+    /// works even before the first worktree snapshot arrives.
+    pub fn open_new_task_modal(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(project_id) = resolve_new_task_project_id(
+            self.worktree_bar.current_project_id(),
+            self.active_worktree.as_ref().map(|k| &k.project_id),
+            self.project.root(),
+        ) else {
             return;
         };
+        if self.worktree_bar.current_project_id().is_none() {
+            let _ = self.worktree_bar.set_project(project_id.clone());
+        }
         let default_base = self
             .worktree_bar
             .items()
             .first()
-            .map(|item| item.branch.clone());
+            .map(|item| item.branch.clone())
+            .or_else(|| {
+                (!self.status_bar.git_branch.is_empty()).then(|| self.status_bar.git_branch.clone())
+            });
         let existing_branches: Vec<String> = self
             .worktree_bar
             .items()
@@ -1042,10 +1061,13 @@ impl WorkspaceShell {
     pub(super) fn new_task_worktree_action(
         &mut self,
         _: &crate::app_menu::NewTaskWorktree,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         self.open_new_task_modal(cx);
+        if self.new_task_modal.is_some() {
+            window.focus(&self.focus_handle);
+        }
     }
 
     /// GPUI action handler for `⌘J` / `Ctrl+J` (`Blocked Queue`).
@@ -1122,68 +1144,249 @@ impl WorkspaceShell {
         }
     }
 
-    /// Renders the single-row 44px worktree top bar directly below the title bar.
+    /// Renders the unified single-row 44px top context bar (`#232529`) combining the macOS
+    /// traffic-light inset, project stack & name, recessed worktree tray (`⌂ main BASE`, linked
+    /// worktree pills, `+ Task`), global blocked queue, `⌘K`, and conditional `Finish ▾`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "declarative GPUI unified 44px top context bar"
+    )]
     pub(crate) fn render_worktree_bar(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
         let theme = cx.global::<KovaTheme>();
-        let mut items_row = div()
-            .id("worktree-bar-items")
-            .flex_1()
-            .min_w(px(0.0))
-            .h_full()
+        let active_accent_slot = self
+            .worktree_bar
+            .active_item()
+            .map_or(WorktreeAccentSlot::Main, |item| item.accent);
+        let active_accent_color = hsla_from_rgba(active_accent_slot.color(theme.worktree()));
+        let panel_bg = hsla_from_rgba(theme.surfaces().island);
+        let recessed_bg = hsla_from_rgba(theme.surfaces().input);
+        let status = *theme.status();
+
+        // Left: project stack icon + semibold project name (triggers project dropdown) + `›`
+        let active_stack = self
+            .project_rail
+            .entries
+            .iter()
+            .find(|entry| entry.is_active)
+            .map(|entry| entry.stack)
+            .or_else(|| self.project.root().map(BuildSystemKind::detect))
+            .unwrap_or(BuildSystemKind::Unknown);
+        let (stack_badge, stack_color) = stack_badge_and_color(active_stack, theme);
+        let pill_bounds = Rc::clone(&self.project_pill_bounds);
+        let dropdown_open = self.project_dropdown.is_some();
+
+        let project_context = div()
+            .flex_none()
             .flex()
             .flex_row()
             .flex_nowrap()
             .items_center()
             .gap(px(6.0))
-            .overflow_x_scroll();
-
-        if self.worktree_bar.items().is_empty() {
-            items_row = items_row.child(
+            .child(
                 div()
-                    .h(px(30.0))
-                    .px(px(10.0))
+                    .id("titlebar-open-project")
+                    .relative()
+                    .h(px(28.0))
+                    .px(px(8.0))
                     .rounded(px(6.0))
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.island)
+                    .bg(if dropdown_open { p.hover } else { panel_bg })
+                    .hover(move |style| style.bg(p.hover))
                     .flex()
                     .flex_row()
                     .flex_nowrap()
                     .items_center()
                     .gap(px(6.0))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.toggle_project_dropdown(window, cx);
+                    }))
                     .child(
                         div()
-                            .w(px(2.0))
-                            .h(px(16.0))
-                            .rounded(px(1.0))
-                            .bg(hsla_from_rgba(theme.worktree().main)),
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(recessed_bg)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(stack_color)
+                            .child(stack_badge),
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
+                            .max_w(px(180.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child("main BASE"),
+                            .child(self.project.name().to_owned()),
+                    )
+                    .child(
+                        gpui::canvas(
+                            move |bounds, _, _| pill_bounds.set(Some(bounds)),
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
                     ),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(p.text_muted)
+                    .child("›"),
             );
-        } else {
-            for (idx, item) in self.worktree_bar.items().iter().enumerate() {
-                items_row = items_row.child(self.render_worktree_pill(idx, item, p, cx));
-            }
-        }
 
-        div()
-            .w_full()
-            .h(px(WORKTREE_BAR_HEIGHT_PX))
-            .px(px(12.0))
+        // Center-Left: recessed worktree tray (`#16171a`, border `#2d3036`, radius 8px, padding 3px)
+        let mut items_row = div()
+            .id("worktree-bar-items")
+            .min_w(px(0.0))
+            .flex_shrink()
             .flex()
             .flex_row()
             .flex_nowrap()
             .items_center()
-            .gap(px(10.0))
-            .border_b_1()
+            .gap(px(4.0))
+            .overflow_x_scroll();
+
+        if self.worktree_bar.items().is_empty() {
+            items_row = items_row.child(
+                div()
+                    .flex_none()
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(hsla_from_rgba(theme.worktree().main))
+                    .bg(p.active)
+                    .flex()
+                    .flex_row()
+                    .flex_nowrap()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.text_secondary)
+                            .child("⌂"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("main"),
+                    )
+                    .child(
+                        div()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .bg(recessed_bg)
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_muted)
+                            .child("BASE"),
+                    ),
+            );
+        } else {
+            let items = self.worktree_bar.items();
+            for (idx, item) in items.iter().enumerate() {
+                if idx == 1 && items[0].is_main_base {
+                    items_row = items_row.child(
+                        div()
+                            .flex_none()
+                            .w(px(1.0))
+                            .h(px(16.0))
+                            .mx(px(2.0))
+                            .bg(p.border_subtle),
+                    );
+                }
+                items_row = items_row.child(self.render_worktree_pill(idx, item, p, cx));
+            }
+        }
+
+        let new_task_btn = div()
+            .id("worktree-new-task-btn")
+            .flex_none()
+            .h(px(26.0))
+            .px(px(8.0))
+            .rounded(px(5.0))
+            .border_1()
             .border_color(p.border_subtle)
+            .bg(panel_bg)
+            .hover(move |style| style.bg(p.hover))
+            .flex()
+            .flex_row()
+            .flex_nowrap()
+            .items_center()
+            .gap(px(4.0))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.open_new_task_modal(cx);
+                if this.new_task_modal.is_some() {
+                    window.focus(&this.focus_handle);
+                }
+            }))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla_from_rgba(status.ready_running_connected_add))
+                    .child("+ Task"),
+            )
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(p.text_muted)
+                    .child("⌘N"),
+            );
+
+        let worktree_tray = div()
+            .min_w(px(0.0))
+            .flex_shrink()
+            .p(px(3.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_subtle)
+            .bg(recessed_bg)
+            .flex()
+            .flex_row()
+            .flex_nowrap()
+            .items_center()
+            .gap(px(4.0))
             .child(items_row)
+            .child(new_task_btn);
+
+        div()
+            .w_full()
+            .h(px(WORKTREE_BAR_HEIGHT_PX))
+            .flex_none()
+            .pl(px(TITLEBAR_LEFT_PADDING_PX))
+            .pr(px(12.0))
+            .bg(panel_bg)
+            .border_b_2()
+            .border_color(active_accent_color)
+            .flex()
+            .flex_row()
+            .flex_nowrap()
+            .items_center()
+            .gap(px(8.0))
+            .overflow_hidden()
+            .child(project_context)
+            .child(worktree_tray)
+            .child(div().flex_1().h_full().min_w(px(12.0)))
             .child(self.render_worktree_right_controls(p, cx))
     }
 
@@ -1202,21 +1405,17 @@ impl WorkspaceShell {
         let is_active = self.worktree_bar.active_worktree_id() == Some(&item.worktree_id);
         let accent_color = hsla_from_rgba(item.accent.color(theme.worktree()));
         let status_color = hsla_from_rgba(item.status.color(theme.status(), theme.text().muted));
+        let recessed_bg = hsla_from_rgba(theme.surfaces().input);
         let project_id = item.project_id.clone();
         let worktree_id = item.worktree_id.clone();
         let menu_wt_id = item.worktree_id.clone();
-        let label = if item.is_main_base {
-            format!("{} BASE", item.branch)
-        } else {
-            item.branch.clone()
-        };
 
         let mut pill = div()
             .id(("worktree-pill", idx))
             .flex_shrink_0()
-            .h(px(30.0))
+            .h(px(26.0))
             .px(px(8.0))
-            .rounded(px(6.0))
+            .rounded(px(5.0))
             .border_1()
             .border_color(if is_active {
                 accent_color
@@ -1229,8 +1428,11 @@ impl WorkspaceShell {
             .flex_row()
             .flex_nowrap()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(5.0))
             .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                 this.worktree_bar.close_item_menu();
                 this.emit_worktree_command(WorktreeHostCommand::SelectWorktree {
@@ -1238,41 +1440,72 @@ impl WorkspaceShell {
                     worktree_id: worktree_id.clone(),
                 });
                 cx.notify();
-            }))
-            .child(
-                div()
-                    .w(px(2.0))
-                    .h(px(16.0))
-                    .rounded(px(1.0))
-                    .bg(accent_color),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(p.text_secondary)
-                    .child(item.agent_glyph),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(status_color)
-                    .child(item.status.glyph()),
-            )
-            .child(
-                div()
-                    .max_w(px(160.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(12.0))
-                    .font_weight(if is_active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(p.text_primary)
-                    .child(label),
-            );
+            }));
+
+        if item.is_main_base {
+            pill = pill
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.text_secondary)
+                        .child("⌂"),
+                )
+                .child(
+                    div()
+                        .max_w(px(175.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.0))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(p.text_primary)
+                        .child(item.branch.clone()),
+                )
+                .child(
+                    div()
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(recessed_bg)
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_muted)
+                        .child("BASE"),
+                );
+        } else {
+            pill = pill
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(status_color)
+                        .child(item.status.glyph()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.text_secondary)
+                        .child(item.agent_glyph),
+                )
+                .child(
+                    div()
+                        .max_w(px(175.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.0))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(p.text_primary)
+                        .child(item.branch.clone()),
+                );
+        }
 
         if item.changed_count > 0 {
             pill = pill.child(
@@ -1280,37 +1513,41 @@ impl WorkspaceShell {
                     .px(px(5.0))
                     .py(px(1.0))
                     .rounded(px(4.0))
-                    .bg(p.input)
+                    .bg(recessed_bg)
                     .text_size(px(10.0))
                     .text_color(hsla_from_rgba(theme.status().working_modified_active_tool))
                     .child(item.changed_count.to_string()),
             );
         }
 
-        pill.child(
-            div()
-                .id(("worktree-pill-menu", idx))
-                .px(px(4.0))
-                .py(px(1.0))
-                .rounded(px(4.0))
-                .text_size(px(11.0))
-                .text_color(p.text_muted)
-                .hover(move |style| style.bg(p.hover).text_color(p.text_primary))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.finish_menu.close();
-                    this.worktree_bar.toggle_item_menu(menu_wt_id.clone());
-                    cx.notify();
-                }))
-                .child("⋯"),
-        )
+        if !item.is_main_base {
+            pill = pill.child(
+                div()
+                    .id(("worktree-pill-menu", idx))
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .hover(move |style| style.bg(p.hover).text_color(p.text_primary))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        this.finish_menu.close();
+                        this.worktree_bar.toggle_item_menu(menu_wt_id.clone());
+                        cx.notify();
+                    }))
+                    .child("⋯"),
+            );
+        }
+
+        pill
     }
 
     #[allow(
         clippy::too_many_lines,
-        reason = "declarative GPUI worktree bar controls builder"
+        reason = "declarative GPUI worktree bar right-side controls builder"
     )]
     fn render_worktree_right_controls(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
         let theme = cx.global::<KovaTheme>();
@@ -1320,58 +1557,30 @@ impl WorkspaceShell {
         let blocked_surface = if blocked_is_alert {
             hsla_from_rgba(status.blocked_staging)
         } else {
-            p.island
+            hsla_from_rgba(theme.surfaces().input)
         };
         let blocked_text = if blocked_is_alert {
             hsla_from_rgba(theme.text().inverse)
         } else {
-            p.text_secondary
+            p.text_muted
+        };
+        let blocked_label = if blocked_is_alert {
+            format!("▲ {blocked_count} blocked · ⌘J")
+        } else {
+            "✓ 0".to_owned()
         };
         let can_finish = self
             .worktree_bar
             .active_item()
             .is_some_and(|item| !item.is_main_base);
 
-        div()
+        let mut controls = div()
             .flex_shrink_0()
             .flex()
             .flex_row()
             .flex_nowrap()
             .items_center()
             .gap(px(6.0))
-            .child(
-                div()
-                    .id("worktree-new-task-btn")
-                    .h(px(28.0))
-                    .px(px(9.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.island)
-                    .hover(move |style| style.bg(p.hover))
-                    .flex()
-                    .flex_row()
-                    .flex_nowrap()
-                    .items_center()
-                    .gap(px(4.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                        this.open_new_task_modal(cx);
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(hsla_from_rgba(status.ready_running_connected_add))
-                            .child("+ Task"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(p.text_muted)
-                            .child("⌘N"),
-                    ),
-            )
             .child(
                 div()
                     .id("worktree-blocked-queue-btn")
@@ -1392,24 +1601,50 @@ impl WorkspaceShell {
                     .items_center()
                     .gap(px(4.0))
                     .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                         this.toggle_blocked_queue(cx);
                     }))
                     .child(
                         div()
                             .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(if blocked_is_alert {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
                             .text_color(blocked_text)
-                            .child(format!("Blocked {blocked_count}")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(blocked_text)
-                            .child("⌘J"),
+                            .child(blocked_label),
                     ),
             )
             .child(
+                div()
+                    .id("topbar-command-palette-btn")
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .bg(hsla_from_rgba(theme.surfaces().input))
+                    .hover(move |style| style.bg(p.hover))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .text_color(p.text_secondary)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(CommandPalette), cx);
+                    })
+                    .child("⌘K"),
+            );
+
+        if can_finish {
+            controls = controls.child(
                 div()
                     .id("worktree-finish-btn")
                     .h(px(28.0))
@@ -1418,7 +1653,7 @@ impl WorkspaceShell {
                     .border_1()
                     .border_color(p.border_subtle)
                     .bg(p.island)
-                    .when(can_finish, |el| el.hover(move |style| style.bg(p.hover)))
+                    .hover(move |style| style.bg(p.hover))
                     .flex()
                     .flex_row()
                     .flex_nowrap()
@@ -1435,14 +1670,13 @@ impl WorkspaceShell {
                         div()
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if can_finish {
-                                p.text_primary
-                            } else {
-                                p.text_muted
-                            })
+                            .text_color(p.text_primary)
                             .child("Finish ▾"),
                     ),
-            )
+            );
+        }
+
+        controls
     }
 
     /// Renders the per-worktree item context menu overlay when open.
@@ -1464,7 +1698,7 @@ impl WorkspaceShell {
         let mut card = div()
             .id("worktree-item-menu-card")
             .absolute()
-            .top(px(TITLEBAR_HEIGHT_PX + WORKTREE_BAR_HEIGHT_PX + 4.0))
+            .top(px(WORKTREE_BAR_HEIGHT_PX + 4.0))
             .left(px(16.0))
             .w(px(220.0))
             .py(px(6.0))
@@ -1581,53 +1815,67 @@ impl WorkspaceShell {
                     .child("New Task Worktree"),
             )
             .child(render_new_task_field(
+                NewTaskField::Branch,
                 "Branch name",
                 &modal.branch,
                 "feat/task-name",
                 modal.active_field == NewTaskField::Branch,
                 p,
+                cx,
             ))
             .child(render_new_task_field(
+                NewTaskField::BaseRef,
                 "Base ref",
                 &modal.base_ref,
                 "main",
                 modal.active_field == NewTaskField::BaseRef,
                 p,
+                cx,
             ))
             .child(render_new_task_field(
+                NewTaskField::AgentProvider,
                 "Agent provider (optional)",
                 modal.agent_provider.as_deref().unwrap_or(""),
                 "none (claude / codex / gemini)",
                 modal.active_field == NewTaskField::AgentProvider,
                 p,
+                cx,
             ))
             .child(render_new_task_field(
+                NewTaskField::SymlinkAllowlist,
                 "Symlink allowlist (absolute paths, comma-separated)",
                 &modal.symlink_allowlist_input,
                 "/opt/shared-sdk",
                 modal.active_field == NewTaskField::SymlinkAllowlist,
                 p,
+                cx,
             ))
             .child(render_new_task_field(
+                NewTaskField::EnvOverrides,
                 "Environment (KEY=VALUE, non-secret)",
                 &modal.env_overrides_input,
                 "SPRING_PROFILES_ACTIVE=dev",
                 modal.active_field == NewTaskField::EnvOverrides,
                 p,
+                cx,
             ))
             .child(render_new_task_field(
+                NewTaskField::PortOffset,
                 "Port offset (1..=9999)",
                 &modal.port_offset_input,
                 "auto",
                 modal.active_field == NewTaskField::PortOffset,
                 p,
+                cx,
             ))
             .child(render_new_task_field(
+                NewTaskField::BasePort,
                 "Base port (optional, >= 1024)",
                 &modal.base_port_input,
                 "8080",
                 modal.active_field == NewTaskField::BasePort,
                 p,
+                cx,
             ));
 
         if let Some(err) = &modal.error {
@@ -1710,12 +1958,48 @@ impl WorkspaceShell {
     }
 }
 
+/// Resolves the target [`ProjectId`] for opening the `+ Task` modal.
+///
+/// Prefers the worktree bar's bound project, then the active worktree context, and finally
+/// derives the [`ProjectId`] from `project_root` so `+ Task` works immediately on any opened
+/// project even before a worktree snapshot has arrived.
+#[must_use]
+pub fn resolve_new_task_project_id(
+    bar_project_id: Option<&ProjectId>,
+    active_worktree_project_id: Option<&ProjectId>,
+    project_root: Option<&Path>,
+) -> Option<ProjectId> {
+    bar_project_id
+        .cloned()
+        .or_else(|| active_worktree_project_id.cloned())
+        .or_else(|| {
+            let root = project_root?;
+            let paths = KovaPaths::resolve().ok()?;
+            ProjectId::from_root(root, &paths).ok()
+        })
+}
+
+fn stack_badge_and_color(stack: BuildSystemKind, theme: &KovaTheme) -> (&'static str, gpui::Hsla) {
+    match stack {
+        BuildSystemKind::Gradle | BuildSystemKind::Maven | BuildSystemKind::Mixed => {
+            ("JVM", hsla_from_rgba(theme.status().blocked_staging))
+        }
+        BuildSystemKind::Flutter | BuildSystemKind::Dart => {
+            ("FLT", hsla_from_rgba(theme.worktree().wt4))
+        }
+        BuildSystemKind::Cargo => ("RS", hsla_from_rgba(theme.worktree().wt1)),
+        BuildSystemKind::Unknown => ("PRJ", hsla_from_rgba(theme.text().secondary)),
+    }
+}
+
 fn render_new_task_field(
+    field: NewTaskField,
     label: &'static str,
     value: &str,
     placeholder: &'static str,
     focused: bool,
     p: Palette,
+    cx: &Context<'_, WorkspaceShell>,
 ) -> Div {
     div()
         .flex()
@@ -1741,12 +2025,24 @@ fn render_new_task_field(
                 .bg(p.input)
                 .flex()
                 .items_center()
+                .cursor_text()
                 .text_size(px(12.0))
                 .text_color(if value.is_empty() {
                     p.text_muted
                 } else {
                     p.text_primary
                 })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        if let Some(modal) = &mut this.new_task_modal {
+                            modal.active_field = field;
+                            window.focus(&this.focus_handle);
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }),
+                )
                 .child(if value.is_empty() {
                     placeholder.to_owned()
                 } else {

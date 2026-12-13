@@ -4,7 +4,7 @@
 //! plus a cached index of the currently visible rows, so GPUI only materializes the rows
 //! inside the viewport (`O(viewport)`) and filtering never touches the filesystem.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
@@ -100,6 +100,7 @@ pub struct PinnedChangedFilesModel {
     worktree_id: Option<WorktreeId>,
     epoch: u64,
     entries: Vec<FileStatus>,
+    line_stats: HashMap<String, (usize, usize)>,
     selected_index: Option<usize>,
     collapsed: bool,
 }
@@ -183,8 +184,20 @@ impl PinnedChangedFilesModel {
         self.worktree_id = worktree_id;
         self.epoch = self.epoch.wrapping_add(1);
         self.entries.clear();
+        self.line_stats.clear();
         self.selected_index = None;
         self.epoch
+    }
+
+    /// Stores optional per-file `(additions, deletions)` line counts for the active worktree.
+    pub fn set_line_stats(&mut self, stats: HashMap<String, (usize, usize)>) {
+        self.line_stats = stats;
+    }
+
+    /// Returns `(additions, deletions)` for `path`, if known.
+    #[must_use]
+    pub fn line_stats_for(&self, path: &str) -> Option<(usize, usize)> {
+        self.line_stats.get(path).copied()
     }
 
     /// Applies `entries` only when `(worktree_id, epoch)` matches the active context.

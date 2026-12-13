@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use gpui::{App, Context, Div, Stateful, UniformListScrollHandle, Window};
 use kova_buffer::Buffer;
+use kova_config::KovaPaths;
 use kova_core::project::is_safe_relative_path;
-use kova_core::{MAX_RECENT_FILES, OpenTabState, SessionLayoutState, WorkspaceSession};
+use kova_core::{MAX_RECENT_FILES, OpenTabState, ProjectId, SessionLayoutState, WorkspaceSession};
 
 use super::open_project_modal::{
     OpenProjectActionCallback, OpenProjectButton, OpenProjectCancelCallback, OpenProjectDirtyEntry,
@@ -205,6 +206,24 @@ pub(crate) fn apply_session_layout(
             pane_exists,
         );
     }
+}
+
+/// Evaluates a click on a project tile in the left 48px Project Rail (UI Spec §5).
+///
+/// Never returns [`OpenProjectPlan::OpenModal`]: switching projects from the rail is always
+/// immediate in the current window (zero confirmation dialog).
+#[must_use]
+pub(crate) fn plan_project_rail_switch(
+    current_root: Option<&Path>,
+    target_root: PathBuf,
+) -> OpenProjectPlan {
+    if !target_root.is_dir() {
+        return OpenProjectPlan::NotADirectory(target_root);
+    }
+    if current_root.is_some_and(|current| paths_match(current, &target_root)) {
+        return OpenProjectPlan::AlreadyOpenClean(target_root);
+    }
+    OpenProjectPlan::SwitchImmediately(target_root)
 }
 
 /// Evaluates the *Open Project* decision matrix for `target_root`.
@@ -849,6 +868,39 @@ impl WorkspaceShell {
         }
     }
 
+    /// Immediately switches the active project in this window when clicking a tile in the left
+    /// 48px Project Rail (UI Spec §5 — zero confirmation modal).
+    pub fn switch_project_from_rail(
+        &mut self,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> OpenProjectRequestOutcome {
+        if self.pending_project_switch.is_some() {
+            return OpenProjectRequestOutcome::SaveInProgress;
+        }
+        match plan_project_rail_switch(self.project.root(), root) {
+            OpenProjectPlan::NotADirectory(root) => {
+                self.set_notice(
+                    StatusKind::Error,
+                    format!("Cannot open project: {} is not a directory", root.display()),
+                    cx,
+                );
+                self.emit_project_host(ProjectHostCommand::RemoveRecent(root));
+                OpenProjectRequestOutcome::NotADirectory
+            }
+            OpenProjectPlan::AlreadyOpenClean(_) | OpenProjectPlan::AlreadyOpenDirty => {
+                self.focus_active_editor(window, cx);
+                OpenProjectRequestOutcome::AlreadyOpenClean
+            }
+            OpenProjectPlan::SwitchImmediately(root) => {
+                self.execute_project_switch(root, Some(window), cx);
+                OpenProjectRequestOutcome::SwitchedImmediately
+            }
+            OpenProjectPlan::OpenModal(_) => unreachable!("Project Rail never opens a modal"),
+        }
+    }
+
     fn execute_project_switch(
         &mut self,
         root: PathBuf,
@@ -859,6 +911,12 @@ impl WorkspaceShell {
         self.project.switch_to(root.clone());
         self.build_tools.reload(Some(root.clone()));
         self.reset_project_state(cx);
+        if let Ok(paths) = KovaPaths::resolve()
+            && let Ok(project_id) = ProjectId::from_root(&root, &paths)
+        {
+            self.switch_worktree_bar_project(project_id, cx);
+        }
+        self.sync_project_rail();
         self.load_project(cx);
         self.clear_notice(cx);
         if let Some(window) = window {
@@ -2086,5 +2144,31 @@ mod tests {
         assert!(!restored_focus.is_focus_mode());
         assert_eq!(restored_layout.left_open, Some(DockToolId::Commit));
         assert_eq!(restored_layout.bottom_open, Some(DockToolId::Terminal));
+    }
+
+    #[test]
+    fn project_rail_switch_never_opens_confirmation_modal() {
+        let temp = TempDir::new().expect("tempdir");
+        let proj_a = temp.path().join("orders-jvm");
+        let proj_b = temp.path().join("payments-integration-api");
+        let missing = temp.path().join("does-not-exist");
+        std::fs::create_dir(&proj_a).expect("proj_a");
+        std::fs::create_dir(&proj_b).expect("proj_b");
+
+        // Switching from project A to project B is immediate — never opens OpenProjectModal.
+        assert_eq!(
+            super::plan_project_rail_switch(Some(&proj_a), proj_b.clone()),
+            OpenProjectPlan::SwitchImmediately(proj_b)
+        );
+        // Clicking the already active project keeps it focused without a modal.
+        assert_eq!(
+            super::plan_project_rail_switch(Some(&proj_a), proj_a.clone()),
+            OpenProjectPlan::AlreadyOpenClean(proj_a)
+        );
+        // Missing directories still report NotADirectory.
+        assert_eq!(
+            super::plan_project_rail_switch(None, missing.clone()),
+            OpenProjectPlan::NotADirectory(missing)
+        );
     }
 }

@@ -12,8 +12,8 @@ use crate::dock::split::{PaneId, PaneRect, SplitTree};
 /// Axis-aligned island rectangle in logical window pixels.
 pub type LayoutRect = PaneRect;
 
-/// Height of the integrated title bar in logical pixels.
-pub const TITLEBAR_HEIGHT_PX: f32 = 36.0;
+/// Height of the unified single-row top context bar in logical pixels (`44 px`).
+pub const TITLEBAR_HEIGHT_PX: f32 = 44.0;
 /// Fixed single-row height of the project worktree top bar in logical pixels (`KOVA-097`).
 pub const WORKTREE_BAR_HEIGHT_PX: f32 = 44.0;
 /// Height of the single-row status bar island in logical pixels (`KOVA-113`).
@@ -315,7 +315,7 @@ pub fn compute_region_rects(
 ) -> Vec<(FocusedRegion, LayoutRect)> {
     let margin = density.outer_margin_px();
     let gap = density.island_gap_px();
-    let top = TITLEBAR_HEIGHT_PX + WORKTREE_BAR_HEIGHT_PX;
+    let top = WORKTREE_BAR_HEIGHT_PX;
     let bottom = (viewport_height - margin - STATUSBAR_HEIGHT_PX - gap).max(top);
     let height = bottom - top;
 
