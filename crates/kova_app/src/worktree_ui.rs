@@ -291,7 +291,37 @@ impl WorktreeUiCoordinator {
             self.project_names
                 .insert(project_id.clone(), project_display_name(&project.root));
         }
+        self.sync_discovered_worktrees(&project_id);
         Ok(project_id)
+    }
+
+    /// Registers any existing, non-prunable Git linked worktrees for `project_id` into
+    /// `self.contexts` so clicking a discovered worktree pill in the top bar can activate it
+    /// immediately even across app restarts or CLI-created worktrees.
+    fn sync_discovered_worktrees(&mut self, project_id: &ProjectId) {
+        let Some(project_root) = self
+            .contexts
+            .projects
+            .get(project_id)
+            .map(|p| p.root.clone())
+        else {
+            return;
+        };
+        let Ok(repo) = GitRepository::discover(&project_root) else {
+            return;
+        };
+        let Ok(entries) = repo.list_worktrees() else {
+            return;
+        };
+        for entry in entries {
+            if entry.is_prunable || !entry.root.is_dir() {
+                continue;
+            }
+            drop(
+                self.contexts
+                    .register_worktree(project_id, &entry.root, &self.paths),
+            );
+        }
     }
 
     /// Records the latest Herdr session snapshots for `(project_id, worktree_id)`.
@@ -345,6 +375,7 @@ impl WorktreeUiCoordinator {
         &mut self,
         project_id: &ProjectId,
     ) -> Result<WorktreeBarSnapshot, WorktreeUiError> {
+        self.sync_discovered_worktrees(project_id);
         let project = self.contexts.projects.get(project_id).ok_or_else(|| {
             ProjectError::InvalidWorkspaceContext {
                 message: format!("project `{project_id}` is not registered"),
@@ -504,6 +535,7 @@ impl WorktreeUiCoordinator {
                 project_id,
                 worktree_id,
             } => {
+                self.sync_discovered_worktrees(&project_id);
                 let active = self
                     .contexts
                     .activate(&self.paths, &project_id, &worktree_id)?
