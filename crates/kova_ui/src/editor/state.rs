@@ -21,6 +21,7 @@ use kova_core::diagnostics::{DiagnosticSeverity, EditorDiagnostic};
 use kova_core::navigation::SourceLanguageKind;
 
 use crate::editor::input::split_paste_for_cursors;
+use crate::editor::jsx::{is_jsx_tag_name_byte, jsx_auto_close_tag, jsx_find_matching_tag_range};
 use crate::editor::shared::SharedBuffer;
 use crate::editor::syntax::EditorSyntax;
 
@@ -46,6 +47,7 @@ pub struct EditorState {
     marked_range: Option<Range<usize>>,
     motion_config: MotionConfig,
     read_only: bool,
+    jsx_tags_enabled: bool,
     selection_stack: Vec<(BufferVersion, Selection)>,
     occurrence_stack: Vec<(BufferVersion, SelectionSet)>,
     diagnostics: Vec<EditorDiagnostic>,
@@ -71,6 +73,7 @@ impl EditorState {
             marked_range: None,
             motion_config: MotionConfig::default(),
             read_only: false,
+            jsx_tags_enabled: false,
             selection_stack: Vec::new(),
             occurrence_stack: Vec::new(),
             diagnostics: Vec::new(),
@@ -300,10 +303,52 @@ impl EditorState {
 
     // ----------------------------------------------------------------- editing
 
+    /// Enables or disables JSX/HTML auto-closing and linked open/close tag rename (`KOVA-130`).
+    pub const fn set_jsx_tags_enabled(&mut self, enabled: bool) {
+        self.jsx_tags_enabled = enabled;
+    }
+
+    /// Returns `true` when JSX/HTML auto-closing and linked tag rename are active.
+    #[must_use]
+    pub const fn jsx_tags_enabled(&self) -> bool {
+        self.jsx_tags_enabled
+    }
+
     /// Replaces every selection with `text` (typing, `Enter`, `Tab`). Returns `true` if the buffer changed.
     pub fn insert_text(&mut self, text: &str) -> bool {
         self.sync_external_edits();
         self.marked_range = None;
+        if !self.read_only && self.jsx_tags_enabled && self.selections.len() == 1 {
+            let sel = *self.selections.primary();
+            if text == ">" && sel.is_empty() {
+                let caret = sel.head();
+                let snap = self.buffer.snapshot();
+                let win_start = snap.clamp_byte_to_char_boundary(caret.saturating_sub(4096));
+                let win_end = snap
+                    .clamp_byte_to_char_boundary(caret.saturating_add(256).min(snap.len_bytes()));
+                if let Ok(slice) = snap.slice_bytes(win_start..win_end) {
+                    let mut preview = slice.to_string();
+                    let rel_caret = caret - win_start;
+                    preview.insert(rel_caret, '>');
+                    if let Some(closing) = jsx_auto_close_tag(&preview, rel_caret + 1) {
+                        let combined = format!(">{closing}");
+                        let edits = [TextEdit::new(caret..caret, combined)];
+                        let changed = self.record(&edits, EditOrigin::Typing);
+                        if changed {
+                            self.selections = SelectionSet::caret(caret + 1);
+                        }
+                        return changed;
+                    }
+                }
+            }
+            if !text.is_empty()
+                && text.bytes().all(is_jsx_tag_name_byte)
+                && let Some(changed) =
+                    self.try_linked_jsx_replace(sel.range(), text, EditOrigin::Typing)
+            {
+                return changed;
+            }
+        }
         let edits: Vec<TextEdit> = self
             .selections
             .as_slice()
@@ -315,6 +360,23 @@ impl EditorState {
 
     /// Deletes each selection, or one grapheme before each empty caret (`Backspace`).
     pub fn delete_backward(&mut self) -> bool {
+        if !self.read_only && self.jsx_tags_enabled && self.selections.len() == 1 {
+            self.sync_external_edits();
+            self.marked_range = None;
+            let snap = self.buffer.snapshot();
+            let sel = *self.selections.primary();
+            let del_range = if sel.is_empty() {
+                prev_grapheme_boundary(&snap, sel.head())..sel.head()
+            } else {
+                sel.range()
+            };
+            if !del_range.is_empty()
+                && let Some(changed) =
+                    self.try_linked_jsx_replace(del_range, "", EditOrigin::DeleteBackward)
+            {
+                return changed;
+            }
+        }
         self.delete_with(EditOrigin::DeleteBackward, |snap, sel| {
             if sel.is_empty() {
                 prev_grapheme_boundary(snap, sel.head())..sel.head()
@@ -326,6 +388,23 @@ impl EditorState {
 
     /// Deletes each selection, or one grapheme after each empty caret (`Delete`).
     pub fn delete_forward(&mut self) -> bool {
+        if !self.read_only && self.jsx_tags_enabled && self.selections.len() == 1 {
+            self.sync_external_edits();
+            self.marked_range = None;
+            let snap = self.buffer.snapshot();
+            let sel = *self.selections.primary();
+            let del_range = if sel.is_empty() {
+                sel.head()..next_grapheme_boundary(&snap, sel.head())
+            } else {
+                sel.range()
+            };
+            if !del_range.is_empty()
+                && let Some(changed) =
+                    self.try_linked_jsx_replace(del_range, "", EditOrigin::DeleteForward)
+            {
+                return changed;
+            }
+        }
         self.delete_with(EditOrigin::DeleteForward, |snap, sel| {
             if sel.is_empty() {
                 sel.head()..next_grapheme_boundary(snap, sel.head())
@@ -1263,6 +1342,71 @@ impl EditorState {
     fn clear_selection_stacks(&mut self) {
         self.selection_stack.clear();
         self.occurrence_stack.clear();
+    }
+
+    /// Applies `replacement` to `range` and mirrors the same relative edit onto the matched
+    /// JSX/HTML closing or opening tag name in a single undoable transaction (`KOVA-130`).
+    fn try_linked_jsx_replace(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        origin: EditOrigin,
+    ) -> Option<bool> {
+        let full = self.buffer.snapshot().text();
+        let pair = jsx_find_matching_tag_range(&full, range.start)?;
+        let in_open =
+            range.start >= pair.open_name_range.start && range.end <= pair.open_name_range.end;
+        let in_close =
+            range.start >= pair.close_name_range.start && range.end <= pair.close_name_range.end;
+        if !in_open && !in_close {
+            return None;
+        }
+
+        let (edits, new_caret) = if in_open {
+            let rel_start = range.start - pair.open_name_range.start;
+            let rel_end = range.end - pair.open_name_range.start;
+            let mirror =
+                (pair.close_name_range.start + rel_start)..(pair.close_name_range.start + rel_end);
+            if range.end > mirror.start {
+                return None;
+            }
+            let caret = range.start + replacement.len();
+            (
+                [
+                    TextEdit::new(range, replacement),
+                    TextEdit::new(mirror, replacement),
+                ],
+                caret,
+            )
+        } else {
+            let rel_start = range.start - pair.close_name_range.start;
+            let rel_end = range.end - pair.close_name_range.start;
+            let mirror =
+                (pair.open_name_range.start + rel_start)..(pair.open_name_range.start + rel_end);
+            if mirror.end > range.start {
+                return None;
+            }
+            let deleted_len = range.end - range.start;
+            let adjusted_start = if replacement.len() >= deleted_len {
+                range.start + (replacement.len() - deleted_len)
+            } else {
+                range.start.checked_sub(deleted_len - replacement.len())?
+            };
+            let caret = adjusted_start + replacement.len();
+            (
+                [
+                    TextEdit::new(mirror, replacement),
+                    TextEdit::new(range, replacement),
+                ],
+                caret,
+            )
+        };
+
+        let changed = self.record(&edits, origin);
+        if changed {
+            self.selections = SelectionSet::caret(new_caret);
+        }
+        Some(changed)
     }
 
     fn record(&mut self, edits: &[TextEdit], origin: EditOrigin) -> bool {
@@ -2204,5 +2348,44 @@ mod tests {
         assert_eq!(st.cursor_count(), 3);
         assert!(st.unselect_occurrence());
         assert_eq!(st.cursor_count(), 1);
+    }
+
+    #[test]
+    fn jsx_auto_close_inserts_closing_tag_and_keeps_caret_between_tags() {
+        let mut st = EditorState::from_text("<Button");
+        st.set_jsx_tags_enabled(true);
+        st.set_caret(7);
+        assert!(st.insert_text(">"));
+        assert_eq!(text(&st), "<Button></Button>");
+        assert_eq!(st.primary_head(), 8);
+
+        // Typing inside the newly closed tag places text between open and close.
+        assert!(st.insert_text("Save"));
+        assert_eq!(text(&st), "<Button>Save</Button>");
+
+        // Undo reverts the auto-close cleanly.
+        assert!(st.undo());
+        assert_eq!(text(&st), "<Button");
+    }
+
+    #[test]
+    fn jsx_linked_rename_updates_closing_tag_on_typing_and_backspace() {
+        let mut st = EditorState::from_text("<Old><span>hi</span></Old>");
+        st.set_jsx_tags_enabled(true);
+        // Select `Old` in `<Old>` and replace with `New`.
+        st.set_selection(1, 4);
+        assert!(st.insert_text("New"));
+        assert_eq!(text(&st), "<New><span>hi</span></New>");
+        assert_eq!(st.primary_head(), 4);
+
+        // Append `Card` to `<New>` -> `<NewCard>...</NewCard>`.
+        assert!(st.insert_text("Card"));
+        assert_eq!(text(&st), "<NewCard><span>hi</span></NewCard>");
+        assert_eq!(st.primary_head(), 8);
+
+        // Backspace removes from both open and close tags.
+        assert!(st.delete_backward());
+        assert_eq!(text(&st), "<NewCar><span>hi</span></NewCar>");
+        assert_eq!(st.primary_head(), 7);
     }
 }

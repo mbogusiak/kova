@@ -10,6 +10,7 @@ pub mod highlight;
 pub mod hover_doc;
 pub mod ime;
 pub mod input;
+pub mod jsx;
 pub mod line_cache;
 pub mod parameter_info;
 pub mod quick_fix;
@@ -46,6 +47,9 @@ use crate::editor::element::EditorCanvasElement;
 use crate::editor::find::{FindBarField, FindBarState, FindKeyOutcome, render_find_bar};
 use crate::editor::folding::{FoldMap, VisualLineMapping};
 use crate::editor::input::{EditorKeyCommand, InputLatencyStats, KeyMods, map_editor_key};
+pub use crate::editor::jsx::{
+    JsxTagPair, jsx_auto_close_tag, jsx_find_matching_tag_range, supports_jsx_tags,
+};
 use crate::editor::line_cache::ShapedLineCache;
 pub use crate::editor::shared::SharedBuffer;
 use crate::editor::state::EditorState;
@@ -366,6 +370,17 @@ impl EditorView {
     #[must_use]
     pub const fn language_hint(&self) -> SourceLanguageKind {
         self.language_hint
+    }
+
+    /// Enables or disables JSX/HTML auto-closing and linked open/close tag rename (`KOVA-130`).
+    pub const fn set_jsx_tags_enabled(&mut self, enabled: bool) {
+        self.state.set_jsx_tags_enabled(enabled);
+    }
+
+    /// Returns `true` when JSX/HTML tag helpers are enabled for this view.
+    #[must_use]
+    pub const fn jsx_tags_enabled(&self) -> bool {
+        self.state.jsx_tags_enabled()
     }
 
     /// Returns `true` when this buffer is read-only (e.g. a decompiled class).

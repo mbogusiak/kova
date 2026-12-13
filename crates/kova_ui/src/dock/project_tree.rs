@@ -94,6 +94,20 @@ pub fn is_read_only_tree_path(path: &Path) -> bool {
     read_only_root_kind(path).is_some()
 }
 
+/// Returns `true` when `path` is a TypeScript declaration file (`.d.ts`, `.d.mts`, `.d.cts`)
+/// located inside a `node_modules` tree (`KOVA-130`).
+#[must_use]
+pub fn is_node_modules_dts_path(path: &Path) -> bool {
+    if read_only_root_kind(path) != Some(ReadOnlyTreeRootKind::NodeModules) {
+        return false;
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts")
+}
+
 /// Headless model for the pinned *Changed files* section rendered above the scrollable
 /// physical worktree tree (`KOVA-098`).
 ///
@@ -1877,5 +1891,28 @@ mod tests {
                 PathBuf::from("docs/README.md"),
             ]
         );
+    }
+
+    #[test]
+    fn node_modules_and_dts_paths_are_detected_read_only() {
+        let react_dts = Path::new("node_modules/@types/react/index.d.ts");
+        assert!(is_read_only_tree_path(react_dts));
+        assert!(is_node_modules_dts_path(react_dts));
+
+        let abs_dts = Path::new("/workspace/apps/web/node_modules/zod/lib/types.d.ts");
+        assert!(is_read_only_tree_path(abs_dts));
+        assert!(is_node_modules_dts_path(abs_dts));
+
+        let mts_dts = Path::new("node_modules/pkg/dist/index.d.mts");
+        assert!(is_read_only_tree_path(mts_dts));
+        assert!(is_node_modules_dts_path(mts_dts));
+
+        let js_dep = Path::new("node_modules/lodash/index.js");
+        assert!(is_read_only_tree_path(js_dep));
+        assert!(!is_node_modules_dts_path(js_dep));
+
+        let local_dts = Path::new("src/types/env.d.ts");
+        assert!(!is_read_only_tree_path(local_dts));
+        assert!(!is_node_modules_dts_path(local_dts));
     }
 }

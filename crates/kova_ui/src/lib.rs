@@ -70,7 +70,8 @@ pub use dock::{
     StatusBarPortState, StatusBarState, StructureModel, StructureSymbolItem, TITLEBAR_HEIGHT_PX,
     TabBarRunContext, TabBarRunWidgetModel, TabGroupModel, TabId, TabItem, TreeActivation,
     VimModeBadge, WORKTREE_BAR_HEIGHT_PX, WorktreeDocumentEntry, WorktreeEditorManager,
-    WorktreeEditorState, format_breadcrumb_label, is_read_only_tree_path, read_only_root_kind,
+    WorktreeEditorState, format_breadcrumb_label, is_node_modules_dts_path, is_read_only_tree_path,
+    read_only_root_kind,
 };
 pub use document::{
     CompletionOutcome, CompletionRequest, CompletionSink, DefinitionOutcome, DefinitionRequest,
@@ -84,7 +85,10 @@ pub use editor::hover_doc::HoverPopupState;
 pub use editor::parameter_info::ParameterInfoState;
 pub use editor::quick_fix::QuickFixPopupState;
 pub use editor::shared::SharedBuffer;
-pub use editor::{EditorDiagnostic, EditorEvent, EditorView, is_go_to_def_modifiers};
+pub use editor::{
+    EditorDiagnostic, EditorEvent, EditorView, JsxTagPair, is_go_to_def_modifiers,
+    jsx_auto_close_tag, jsx_find_matching_tag_range, supports_jsx_tags,
+};
 pub use git::{
     AiCommitMessageRequest, AiCommitMessageSink, BatchReviewDiffSnapshot, BatchReviewDraft,
     BatchReviewError, BatchReviewFile, BatchReviewHandoffOutcome, BatchReviewHandoffPayload,
