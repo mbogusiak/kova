@@ -47,7 +47,7 @@ use kova_core::sql_console::{
 use kova_syntax::{
     Highlighter, LanguageRegistry, SyntaxEngine, SyntaxEngineConfig, detect_language,
 };
-use kova_theme::{RgbaColor, StatusState, SyntaxLanguage, WorktreeSlot};
+use kova_theme::{RgbaColor, StatusState, SyntaxLanguage};
 
 mod agent_handoff;
 mod blocked_queue;
@@ -144,14 +144,15 @@ use crate::dock::structure::{STRUCTURE_ROW_HEIGHT_PX, kind_icon};
 use crate::dock::{
     BadgeVariant, BottomPanelModel, BottomTab, BuildLogKind, BuildRunStatus, Direction,
     DockLayoutState, DockToolId, FileIconKind, FocusModeVariant, FocusTilingController,
-    FocusToggle, FocusedRegion, LayoutDensity, LeftPanelMode, PROJECT_RAIL_WIDTH_PX, PaneId,
-    PinnedChangedFilesModel, PortBadgeViewModel, ProblemEntry, ProblemRow, ProblemSeverity,
-    ProjectIconPalette, ProjectNode, ProjectNodeKind, ProjectRailModel, ProjectRailTooltip,
-    ProjectTreeModel, SplitAxis, SplitTree, StatusBarState, StructureModel, TabBarRunWidgetModel,
-    TabGroupModel, TabId, TabItem, ToolStripeTooltip, TreeActivation, VimModeBadge,
-    format_breadcrumb_label, render_add_project_icon, render_build_hammer_icon, render_file_icon,
-    render_kova_brand_icon, render_project_tile, render_run_play_icon, render_run_tests_icon,
-    render_stop_icon, render_tool_icon, stripe_icon_color,
+    FocusToggle, FocusedRegion, LayoutDensity, LeftPanelMode, LspStatusState,
+    PROJECT_RAIL_WIDTH_PX, PaneId, PinnedChangedFilesModel, PortBadgeViewModel, ProblemEntry,
+    ProblemRow, ProblemSeverity, ProjectIconPalette, ProjectNode, ProjectNodeKind,
+    ProjectRailModel, ProjectRailTooltip, ProjectTreeModel, PullMainState, SplitAxis, SplitTree,
+    StatusBarContextSnapshot, StatusBarPortState, StatusBarState, StructureModel,
+    TabBarRunWidgetModel, TabGroupModel, TabId, TabItem, ToolStripeTooltip, TreeActivation,
+    VimModeBadge, format_breadcrumb_label, render_add_project_icon, render_build_hammer_icon,
+    render_file_icon, render_kova_brand_icon, render_project_tile, render_run_play_icon,
+    render_run_tests_icon, render_stop_icon, render_tool_icon, stripe_icon_color,
 };
 use crate::document::{
     CompletionSink, DefinitionOutcome, DefinitionRequest, DefinitionSink, DefinitionTargetKind,
@@ -829,6 +830,8 @@ pub struct WorkspaceShell {
     ai_commit_message_sink: Option<crate::git::AiCommitMessageSink>,
     /// Background Git discovery task when opening a standalone file.
     git_discover_task: Option<Task<()>>,
+    /// Background `Pull main` task initiated from the status bar (`KOVA-113`).
+    pull_main_task: Option<Task<()>>,
     /// `Cmd+K` Commit panel entity and subscription (`KOVA-043`).
     commit_panel: Option<(Entity<CommitPanel>, Subscription)>,
     /// Whether the `Cmd+K` Commit modal overlay is open.
@@ -1116,6 +1119,7 @@ impl WorkspaceShell {
             git_repo: None,
             ai_commit_message_sink: None,
             git_discover_task: None,
+            pull_main_task: None,
             commit_panel: None,
             commit_panel_open: false,
             branches_popup: None,
@@ -2208,7 +2212,110 @@ impl WorkspaceShell {
             return;
         }
         self.active_port_badge = badge;
+        self.status_bar.port_state =
+            StatusBarPortState::from_badge(self.active_port_badge.as_ref());
         cx.notify();
+    }
+
+    /// Updates the real LSP lifecycle status for `context` (`KOVA-113`).
+    ///
+    /// If `context` targets an inactive worktree, the update is stored in that worktree's live
+    /// snapshot so switching restores it; stale updates for unknown contexts are ignored.
+    pub fn set_lsp_status(
+        &mut self,
+        context: Option<&kova_core::WorktreeContextKey>,
+        lsp: LspStatusState,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(ctx) = context
+            && self.active_worktree.as_ref() != Some(ctx)
+        {
+            if let Some(snapshot) = self.worktree_snapshots.get_mut(ctx) {
+                snapshot.lsp_status = lsp;
+            }
+            return;
+        }
+        self.status_bar.lsp_status = lsp;
+        cx.notify();
+    }
+
+    /// Atomically applies a full [`StatusBarContextSnapshot`] to the status bar (`KOVA-113`).
+    pub fn apply_status_bar_context_snapshot(
+        &mut self,
+        snapshot: StatusBarContextSnapshot,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.status_bar.switch_context(snapshot);
+        cx.notify();
+    }
+
+    /// Runs `git pull --ff-only` for the active worktree from the status bar `Pull main` action
+    /// (`KOVA-113`), guarding against stale updates if the user switches worktrees while pulling.
+    pub fn pull_main_from_status_bar(&mut self, cx: &mut Context<'_, Self>) {
+        if matches!(self.status_bar.pull_main_state, PullMainState::Pulling) {
+            return;
+        }
+        let Some(repo) = self.git_repo.clone() else {
+            self.status_bar.pull_main_state = PullMainState::Failed("No Git repository".to_owned());
+            self.set_notice(
+                StatusKind::Warning,
+                "Pull main unavailable: no Git repository".to_owned(),
+                cx,
+            );
+            return;
+        };
+        let expected_context = self.active_worktree.clone();
+        self.status_bar.pull_main_state = PullMainState::Pulling;
+        cx.notify();
+
+        let job = cx.background_executor().spawn(async move { repo.pull() });
+        self.pull_main_task = Some(cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ignored = this.update(cx, |shell, cx| {
+                shell.pull_main_task = None;
+                if shell.active_worktree != expected_context {
+                    return;
+                }
+                match result {
+                    Ok(summary) => {
+                        shell.status_bar.git_branch = Self::format_head_state(&summary.head);
+                        shell.status_bar.pull_main_state =
+                            PullMainState::Succeeded(summary.message.clone());
+                        shell.set_notice(StatusKind::Info, summary.message, cx);
+                    }
+                    Err(err) => {
+                        let msg = kova_config::redact_sensitive_text(&err.to_string());
+                        shell.status_bar.pull_main_state = PullMainState::Failed(msg.clone());
+                        shell.set_notice(
+                            StatusKind::Warning,
+                            format!("Pull main failed: {msg}"),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Opens `config.toml` (or the active `settings.toml`) from the status bar `config.toml`
+    /// action (`KOVA-113`).
+    pub fn open_config_toml_from_status_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let path = self
+            .status_bar
+            .config_toml_path
+            .clone()
+            .or_else(|| {
+                self.settings_source
+                    .as_ref()
+                    .map(|src| src.settings_path.clone())
+            })
+            .unwrap_or_else(|| PathBuf::from("config.toml"));
+        self.open_config_file(path, window, cx);
     }
 
     /// Opens the active worktree's confirmed listening service URL in the system browser.
@@ -8873,7 +8980,8 @@ impl WorkspaceShell {
             )
     }
 
-    /// Builds the status-bar model for the active pane, tab, cursor and focused island.
+    /// Builds the status-bar model for the active pane, tab, worktree context, cursor and
+    /// focused island (`KOVA-113`).
     fn current_status(&self, cx: &Context<'_, Self>) -> StatusBarState {
         let active_tab = self
             .panes
@@ -8883,11 +8991,44 @@ impl WorkspaceShell {
             || ("—".to_owned(), "Text".to_owned()),
             |tab| (tab.title.clone(), tab.language_label.clone()),
         );
+        let (_, doc_status_text) = self.document_status();
         let mut status = self.status_bar.clone();
+        status.context.clone_from(&self.active_worktree);
+        if status.worktree_path.is_none() {
+            status.worktree_path = self.project.root_owned();
+        }
+        if let Some(active_wt) = &self.active_worktree
+            && let Some(item) = self
+                .worktree_bar
+                .items()
+                .iter()
+                .find(|item| item.worktree_id == active_wt.worktree_id)
+        {
+            status.worktree_slot = item.accent;
+        }
+        status.port_state = StatusBarPortState::from_badge(self.active_port_badge.as_ref());
+        status.file_save_status = doc_status_text;
         status.focused_region = self.dock_layout.focused;
         status.active_file = file;
         status.language_label = language;
         status.sleeping_projects = self.project_rail.sleeping_project_count();
+        if let Some(entry) = self
+            .project_rail
+            .entries
+            .iter()
+            .find(|entry| entry.is_active)
+        {
+            status.project_health = entry.status;
+            if status.active_project_ram_mb.is_none() {
+                status.active_project_ram_mb = entry.ram_mb.map(u64::from);
+            }
+        }
+        if status.config_toml_path.is_none() {
+            status.config_toml_path = self
+                .settings_source
+                .as_ref()
+                .map(|src| src.settings_path.clone());
+        }
         if let Some(editor) = self.active_editor() {
             let editor = editor.read(cx);
             let (line, col) = editor.primary_cursor_position();
@@ -8967,7 +9108,8 @@ impl WorkspaceShell {
             .child(vim_label)
     }
 
-    /// Left part of the status bar: Vim pill plus either the Ex line or the file context.
+    /// Left part of the 26 px status bar: Vim pill, physical worktree path with non-alarming
+    /// accent indicator, Git branch, `Pull main` action, active file, and file-save status.
     fn render_status_left(
         &self,
         status: &StatusBarState,
@@ -8975,11 +9117,18 @@ impl WorkspaceShell {
         p: Palette,
         cx: &Context<'_, Self>,
     ) -> Div {
-        let left = div().flex().items_center().gap(px(12.0)).child(vim_pill);
+        let left = div()
+            .flex()
+            .flex_nowrap()
+            .items_center()
+            .gap(px(8.0))
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .child(vim_pill);
         if let Some(line) = &self.ex_line {
             return left.child(Self::render_ex_line(line, p, cx));
         }
-        let (doc_status_kind, doc_status_text) = self.document_status();
+        let (doc_status_kind, _) = self.document_status();
         let kind_color = |kind: StatusKind| match kind {
             StatusKind::Info => p.text_secondary,
             StatusKind::Warning => p.warning,
@@ -8990,41 +9139,70 @@ impl WorkspaceShell {
             .clone()
             .map(|(kind, text)| div().text_color(kind_color(kind)).child(text));
         let theme = cx.global::<KovaTheme>();
-        let worktree_main = theme.worktree_indicator(WorktreeSlot::Main);
+        let worktree_indicator = theme.worktree_indicator(status.worktree_slot.to_theme_slot());
         let text_informational = hsla_from_rgba(theme.text().informational);
-        left.child(
+        let worktree_path_el = status.format_worktree_path().map(|path_label| {
             div()
-                .id("statusbar-git-branch")
+                .id("statusbar-worktree-path")
                 .pl(px(6.0))
                 .pr(px(4.0))
                 .py(px(1.0))
-                .border_l(px(f32::from(worktree_main.width_px)))
-                .border_color(hsla_from_rgba(worktree_main.color))
+                .border_l(px(f32::from(worktree_indicator.width_px)))
+                .border_color(hsla_from_rgba(worktree_indicator.color))
                 .rounded(px(2.0))
                 .text_color(p.text_secondary)
-                .cursor_pointer()
-                .hover(|style| style.bg(p.hover).text_color(p.text_primary))
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.toggle_branches_popup(window, cx);
-                }))
-                .child(format!("git: {}", status.git_branch)),
-        )
-        .child(
-            div()
-                .text_color(p.text_primary)
-                .child(status.active_file.clone()),
-        )
-        .child(
-            div()
-                .text_color(text_informational)
-                .child(self.status_focus_label(status.focused_region)),
-        )
-        .child(
-            div()
-                .text_color(kind_color(doc_status_kind))
-                .child(doc_status_text),
-        )
-        .children(config_notice)
+                .font_family("JetBrains Mono")
+                .child(path_label)
+        });
+        let pull_label = status.pull_main_state.button_label();
+        left.children(worktree_path_el)
+            .child(
+                div()
+                    .id("statusbar-git-branch")
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(2.0))
+                    .text_color(p.text_secondary)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover).text_color(p.text_primary))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.toggle_branches_popup(window, cx);
+                    }))
+                    .child(format!("git: {}", status.git_branch)),
+            )
+            .child(
+                div()
+                    .id("statusbar-pull-main")
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(p.border_island)
+                    .text_color(p.text_secondary)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover).text_color(p.text_primary))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.pull_main_from_status_bar(cx);
+                    }))
+                    .child(pull_label),
+            )
+            .child(
+                div()
+                    .text_color(p.text_primary)
+                    .child(status.active_file.clone()),
+            )
+            .child(
+                div()
+                    .text_color(text_informational)
+                    .child(self.status_focus_label(status.focused_region)),
+            )
+            .child(
+                div()
+                    .id("statusbar-file-save")
+                    .text_color(kind_color(doc_status_kind))
+                    .child(status.format_file_save_label()),
+            )
+            .children(config_notice)
     }
 
     const fn status_focus_label(&self, region: FocusedRegion) -> &'static str {
@@ -9039,9 +9217,30 @@ impl WorkspaceShell {
         }
     }
 
-    fn render_statusbar(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
-        let status = self.current_status(cx);
-        let vim_pill = Self::vim_pill(&status);
+    /// Renders a compact coloured pill for status-bar lifecycle indicators (`Port`, `LSP`).
+    fn status_pill(id: &'static str, label: String, variant: BadgeVariant) -> Stateful<Div> {
+        let (bg, border, fg) = variant.colors_rgb();
+        div()
+            .id(id)
+            .h(px(18.0))
+            .px(px(6.0))
+            .flex()
+            .items_center()
+            .rounded(px(3.0))
+            .bg(rgb_hex(bg))
+            .border_1()
+            .border_color(rgb_hex(border))
+            .text_size(px(10.0))
+            .text_color(rgb_hex(fg))
+            .child(label)
+    }
+
+    fn render_status_right(
+        &self,
+        status: &StatusBarState,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> Div {
         let fps_color = if status.vim_mode.variant() == BadgeVariant::Accent {
             p.tab_indicator
         } else {
@@ -9052,6 +9251,87 @@ impl WorkspaceShell {
             Some(false) => p.warning,
             None => p.text_muted,
         };
+        let mut port_pill = Self::status_pill(
+            "statusbar-port",
+            status.format_port_label(),
+            status.port_state.badge_variant(),
+        );
+        if status.port_state.is_listening() && status.port_state.open_url().is_some() {
+            port_pill =
+                port_pill
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.open_listening_service_action(cx);
+                    }));
+        }
+        let lsp_pill = Self::status_pill(
+            "statusbar-lsp",
+            status.format_lsp_label(),
+            status.lsp_status.state.badge_variant(),
+        );
+        let ram_sleeping_label = status.format_ram_and_sleeping_label();
+
+        div()
+            .flex()
+            .flex_nowrap()
+            .items_center()
+            .gap(px(10.0))
+            .flex_none()
+            .child(
+                div()
+                    .text_color(p.text_secondary)
+                    .child(status.vim_sequence.clone()),
+            )
+            .child(port_pill)
+            .child(lsp_pill)
+            .child(
+                div()
+                    .id("statusbar-ram-sleeping")
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(p.hover)
+                    .text_color(p.text_muted)
+                    .child(ram_sleeping_label),
+            )
+            .child(
+                div()
+                    .id("statusbar-config-toml")
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(p.border_island)
+                    .text_color(p.text_secondary)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover).text_color(p.text_primary))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_config_toml_from_status_bar(window, cx);
+                    }))
+                    .child("config.toml"),
+            )
+            .child(div().text_color(p.text_muted).child(self.layout_label()))
+            .child(
+                div()
+                    .text_color(p.text_primary)
+                    .child(status.format_cursor_position()),
+            )
+            .child(
+                div()
+                    .text_color(p.text_secondary)
+                    .child(status.language_label.clone()),
+            )
+            .child(
+                div()
+                    .text_color(start_color)
+                    .child(self.metrics.format_start_label()),
+            )
+            .child(div().text_color(fps_color).child(status.fps_label.clone()))
+    }
+
+    fn render_statusbar(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
+        let status = self.current_status(cx);
+        let vim_pill = Self::vim_pill(&status);
 
         div()
             .h(px(STATUSBAR_HEIGHT_PX))
@@ -9059,8 +9339,10 @@ impl WorkspaceShell {
             .flex_none()
             .px(px(8.0))
             .flex()
+            .flex_nowrap()
             .items_center()
             .justify_between()
+            .overflow_hidden()
             .rounded(px(STATUSBAR_RADIUS_PX))
             .border_1()
             .border_color(p.border_island)
@@ -9069,49 +9351,7 @@ impl WorkspaceShell {
             ))
             .text_size(px(11.0))
             .child(self.render_status_left(&status, vim_pill, p, cx))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(14.0))
-                    .child(
-                        div()
-                            .text_color(p.text_secondary)
-                            .child(status.vim_sequence.clone()),
-                    )
-                    .child(div().text_color(p.text_muted).child(self.layout_label()))
-                    .child(
-                        div()
-                            .text_color(p.text_primary)
-                            .child(status.format_cursor_position()),
-                    )
-                    .child(
-                        div()
-                            .text_color(p.text_secondary)
-                            .child(status.indent_label.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_color(p.text_secondary)
-                            .child(status.language_label.clone()),
-                    )
-                    .children(status.format_sleeping_projects_label().map(|label| {
-                        div()
-                            .id("statusbar-sleeping-projects")
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(p.hover)
-                            .text_color(p.text_muted)
-                            .child(label)
-                    }))
-                    .child(
-                        div()
-                            .text_color(start_color)
-                            .child(self.metrics.format_start_label()),
-                    )
-                    .child(div().text_color(fps_color).child(status.fps_label)),
-            )
+            .child(self.render_status_right(&status, p, cx))
     }
 
     /// `.http` response island split to the right of the editor area while an `.http` tab

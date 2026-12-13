@@ -989,6 +989,15 @@ impl WorkspaceShell {
             ));
         }
         self.git_discover_task = None;
+        self.pull_main_task = None;
+        self.status_bar.context = None;
+        self.status_bar.worktree_path = None;
+        self.status_bar.worktree_slot = super::WorktreeAccentSlot::Main;
+        self.status_bar.project_health = crate::dock::ProjectHealthStatus::Active;
+        self.status_bar.pull_main_state = crate::dock::PullMainState::Idle;
+        self.status_bar.port_state = crate::dock::StatusBarPortState::None;
+        self.status_bar.lsp_status = crate::dock::LspStatusState::none();
+        self.status_bar.active_project_ram_mb = None;
         self.status_bar.git_branch.clear();
         self.set_git_repo(None, None, cx);
     }

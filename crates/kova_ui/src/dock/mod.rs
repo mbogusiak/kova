@@ -22,8 +22,8 @@ pub use bottom_panel::{
 };
 pub use focus::{
     Direction, DockRestoreSnapshot, FocusModeVariant, FocusTilingController, FocusToggle,
-    LayoutDensity, LayoutRect, TITLEBAR_HEIGHT_PX, WORKTREE_BAR_HEIGHT_PX, compute_region_rects,
-    find_neighbor_pane, region_visible,
+    LayoutDensity, LayoutRect, STATUSBAR_HEIGHT_PX, TITLEBAR_HEIGHT_PX, WORKTREE_BAR_HEIGHT_PX,
+    compute_region_rects, find_neighbor_pane, region_visible,
 };
 pub use layout::{
     DockLayoutState, DockSide, DockToolId, FocusedRegion, LEFT_STRIPE_BOTTOM_TOOLS,
@@ -46,7 +46,10 @@ pub use project_tree::{
     is_read_only_tree_path, read_only_root_kind,
 };
 pub use split::{PaneId, PaneRect, SplitAxis, SplitTree};
-pub use status_bar::{BadgeVariant, StatusBarState, VimModeBadge};
+pub use status_bar::{
+    BadgeVariant, LspStatusIndicator, LspStatusState, PullMainState, StatusBarContextSnapshot,
+    StatusBarPortState, StatusBarState, VimModeBadge,
+};
 pub use structure::{StructureModel, StructureSymbolItem};
 pub use tabs::{TabGroupModel, TabId, TabItem};
 pub use tool_icons::{ToolStripeTooltip, render_tool_icon, stripe_icon_color};
