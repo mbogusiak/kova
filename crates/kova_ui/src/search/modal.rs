@@ -161,6 +161,16 @@ impl SearchEverywhereState {
         self.selected = 0;
     }
 
+    /// Appends asynchronously indexed candidate entries while keeping the current query, scope,
+    /// and selection intact, then recomputes ranked hits.
+    pub fn append_entries(&mut self, extra: Vec<SearchEntry>) {
+        if !self.open || self.recent_files_mode || extra.is_empty() {
+            return;
+        }
+        self.entries.extend(extra);
+        self.recompute();
+    }
+
     /// Switches the active scope tab while keeping the typed query and resets selection to `0`.
     pub fn set_scope(&mut self, scope: SearchScope) {
         if self.scope != scope {
@@ -415,6 +425,11 @@ impl SearchEverywhereModal {
     pub fn close(&mut self) -> Option<FocusHandle> {
         self.state.close();
         self.return_focus.take()
+    }
+
+    /// Appends asynchronously indexed candidate entries into the open modal and recomputes hits.
+    pub fn append_entries(&mut self, extra: Vec<SearchEntry>) {
+        self.state.append_entries(extra);
     }
 
     /// Switches to `scope` while keeping the query and saved `return_focus`.

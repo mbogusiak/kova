@@ -7,6 +7,7 @@
 pub mod engine;
 pub mod find_in_files;
 pub mod modal;
+pub mod symbols;
 
 use std::path::PathBuf;
 
@@ -18,6 +19,10 @@ pub use find_in_files::{
     MAX_FIND_IN_FILES_HITS, search_text_in_buffers_and_paths,
 };
 pub use modal::{SearchEverywhereModal, SearchEverywhereState, SearchKeyOutcome};
+pub use symbols::{
+    MAX_INDEXED_JS_TS_FILES, MAX_INDEXED_JS_TS_SYMBOLS, append_structure_search_entries,
+    index_js_ts_project_symbols, is_js_ts_source_path, is_type_like_symbol_kind,
+};
 
 use crate::keymap::ShellAction;
 

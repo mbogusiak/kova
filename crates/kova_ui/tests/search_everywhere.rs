@@ -6,6 +6,7 @@
     reason = "integration test harness aborts on invalid test fixtures"
 )]
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -15,8 +16,8 @@ use kova_ui::keymap::{
     DispatchContext, DispatchOutcome, KeyDispatchLayer, ShellAction, shortcut_stroke,
 };
 use kova_ui::search::{
-    SearchEntry, SearchEntryKind, SearchEverywhereState, SearchKeyOutcome, SearchScope,
-    SearchTarget, char_indices_to_byte_ranges,
+    SearchEngine, SearchEntry, SearchEntryKind, SearchEverywhereState, SearchKeyOutcome,
+    SearchScope, SearchTarget, char_indices_to_byte_ranges, index_js_ts_project_symbols,
 };
 
 fn ks(source: &str) -> gpui::Keystroke {
@@ -563,5 +564,128 @@ fn typing_uppercase_without_key_char_filters_actions_and_all_scopes() {
             .hits()
             .iter()
             .any(|h| h.entry.title == "WebClientProcessor.java")
+    );
+}
+
+#[test]
+fn indexes_and_searches_react_components_hooks_and_ts_symbols_across_open_and_disk_files() {
+    let temp_root =
+        std::env::temp_dir().join(format!("kova_132_search_symbols_{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&temp_root));
+    let src_dir = temp_root.join("src");
+    let hooks_dir = src_dir.join("hooks");
+    let nm_dir = temp_root.join("node_modules/pkg");
+    std::fs::create_dir_all(&hooks_dir).expect("create hooks dir");
+    std::fs::create_dir_all(&nm_dir).expect("create node_modules dir");
+
+    let hook_rel = PathBuf::from("src/hooks/useOrders.ts");
+    let hook_src = r#"export interface OrderItem {
+  id: string;
+}
+
+export type OrderStatus = "open" | "closed";
+
+export function useOrders(status: OrderStatus): OrderItem[] {
+  return [];
+}
+"#;
+    std::fs::write(temp_root.join(&hook_rel), hook_src).expect("write useOrders.ts");
+
+    let nm_rel = PathBuf::from("node_modules/pkg/index.tsx");
+    std::fs::write(
+        temp_root.join(&nm_rel),
+        "export const ShouldIgnoreNodeModules = () => <div/>;\n",
+    )
+    .expect("write node_modules file");
+
+    let open_rel = PathBuf::from("src/components/OrderCard.tsx");
+    let open_src = r"export const OrderCard = () => <section>Card</section>;
+
+export function OrderList() {
+  return <div><OrderCard /></div>;
+}
+";
+
+    let open_buffers = vec![(open_rel.clone(), open_src.to_owned())];
+    let workspace_files = vec![open_rel.clone(), hook_rel.clone(), nm_rel];
+    let skip_paths = HashSet::new();
+
+    let entries = index_js_ts_project_symbols(
+        &open_buffers,
+        Some(&temp_root),
+        &workspace_files,
+        &skip_paths,
+        None,
+    );
+
+    drop(std::fs::remove_dir_all(&temp_root));
+
+    let mut engine = SearchEngine::new();
+
+    // React component from open buffer appears in Symbols and All with exact file:line target.
+    let card_hits = engine.search(&entries, SearchScope::Symbols, "OrderCard");
+    assert!(!card_hits.is_empty(), "expected OrderCard in Symbols scope");
+    assert_eq!(card_hits[0].entry.title, "OrderCard");
+    assert!(card_hits[0].entry.subtitle.contains("Component"));
+    assert_eq!(
+        card_hits[0].entry.target,
+        SearchTarget::Symbol {
+            path: Some(open_rel),
+            line: 1,
+            col: 14,
+        }
+    );
+
+    // Custom hook from disk file appears in Symbols and All with exact file:line target.
+    let hook_hits = engine.search(&entries, SearchScope::Symbols, "useOrders");
+    assert!(!hook_hits.is_empty(), "expected useOrders in Symbols scope");
+    assert_eq!(hook_hits[0].entry.title, "useOrders");
+    assert!(hook_hits[0].entry.subtitle.contains("Hook"));
+    assert_eq!(
+        hook_hits[0].entry.target,
+        SearchTarget::Symbol {
+            path: Some(hook_rel.clone()),
+            line: 7,
+            col: 17,
+        }
+    );
+
+    // TypeScript interface and type alias are also searchable in All and Symbols.
+    let iface_hits = engine.search(&entries, SearchScope::All, "OrderItem");
+    assert!(
+        iface_hits.iter().any(|h| {
+            h.entry.title == "OrderItem"
+                && h.entry.kind == SearchEntryKind::Symbol
+                && h.entry.target
+                    == SearchTarget::Symbol {
+                        path: Some(hook_rel.clone()),
+                        line: 1,
+                        col: 18,
+                    }
+        }),
+        "expected OrderItem interface in All scope"
+    );
+
+    let type_hits = engine.search(&entries, SearchScope::Symbols, "OrderStatus");
+    assert!(
+        type_hits.iter().any(|h| h.entry.title == "OrderStatus"),
+        "expected OrderStatus type alias in Symbols scope"
+    );
+
+    // Async append_entries updates an already-open SearchEverywhereState live.
+    let mut modal = SearchEverywhereState::new();
+    modal.open_with_scope(Vec::new(), SearchScope::Symbols);
+    assert_eq!(modal.hits(), []);
+    modal.append_entries(entries);
+    assert!(
+        modal.hits().iter().any(|h| h.entry.title == "useOrders"),
+        "append_entries should populate useOrders into open modal"
+    );
+    assert!(
+        !modal
+            .hits()
+            .iter()
+            .any(|h| h.entry.title == "ShouldIgnoreNodeModules"),
+        "node_modules symbols must be excluded"
     );
 }
