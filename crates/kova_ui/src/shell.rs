@@ -1439,9 +1439,27 @@ impl WorkspaceShell {
     // ---------------------------------------------------------------------------------------
 
     fn load_project(&mut self, cx: &mut Context<'_, Self>) {
-        let (Some(root), Some(generation)) = (self.project.root_owned(), self.project.begin_load())
-        else {
+        self.load_project_with_mode(false, cx);
+    }
+
+    /// Silently refreshes the active worktree's file tree, Git repository/status, and run
+    /// configurations in the background without flipping `ActiveProject` into `Loading` (so a
+    /// restored snapshot stays visible with zero `Loading…` flicker, `KOVA-123`).
+    pub(super) fn refresh_worktree_in_background(&mut self, cx: &mut Context<'_, Self>) {
+        self.load_project_with_mode(true, cx);
+    }
+
+    fn load_project_with_mode(&mut self, silent: bool, cx: &mut Context<'_, Self>) {
+        let Some(root) = self.project.root_owned() else {
             return;
+        };
+        let generation = if silent {
+            self.project.generation()
+        } else {
+            let Some(generation) = self.project.begin_load() else {
+                return;
+            };
+            generation
         };
         let active_worktree_id = self.active_worktree_id();
         let pinned_epoch = self
@@ -1481,6 +1499,9 @@ impl WorkspaceShell {
                     Ok(mut tree) => {
                         tree.set_show_git_ignored(this.project_tree.show_git_ignored());
                         if let Some(expanded) = this.pending_expanded_dirs.take() {
+                            tree.apply_expanded_dirs(&expanded);
+                        } else if silent && this.project_tree.node_count() > 0 {
+                            let expanded = this.project_tree.expanded_dir_paths();
                             tree.apply_expanded_dirs(&expanded);
                         }
                         this.test_runner

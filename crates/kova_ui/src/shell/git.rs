@@ -68,16 +68,23 @@ impl WorkspaceShell {
 
     /// Resets and reloads worktree-bound Git, Files tree, pinned changed files, and `BuildTools`
     /// state so no previous repository or worktree data leaks during or after switching.
+    ///
+    /// When `restored_from_snapshot` is `true`, keeps the restored `ProjectTreeModel`, branch
+    /// display, and `BuildToolsState` visible immediately without `Loading…` flicker and refreshes
+    /// them silently in the background (`KOVA-123`).
     pub(super) fn switch_worktree_git_and_files(
         &mut self,
         ctx: &ActiveWorkspaceContext,
+        restored_from_snapshot: bool,
         cx: &mut Context<'_, Self>,
     ) {
         let worktree_id = Some(ctx.worktree_id.clone());
         self.git_discover_task = None;
         self.branch_reload_task = None;
         self.git_repo = None;
-        self.status_bar.git_branch.clear();
+        if !restored_from_snapshot {
+            self.status_bar.git_branch.clear();
+        }
         self.pinned_changed_files
             .reset_for_worktree(worktree_id.clone());
         if let Some((panel, _)) = &self.commit_panel {
@@ -93,8 +100,12 @@ impl WorkspaceShell {
                 log.attach_repo_for_worktree(worktree_id, None, cx);
             });
         }
-        self.build_tools.reload(Some(ctx.worktree_root.clone()));
-        self.load_project(cx);
+        if restored_from_snapshot {
+            self.refresh_worktree_in_background(cx);
+        } else {
+            self.build_tools.reload(Some(ctx.worktree_root.clone()));
+            self.load_project(cx);
+        }
     }
 
     /// Whether the `Cmd+K` Commit modal overlay is open.

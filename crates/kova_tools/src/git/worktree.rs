@@ -180,6 +180,55 @@ struct RawPorcelainWorktree {
 }
 
 impl GitRepository {
+    /// Lists canonical physical root paths of all live, non-bare, non-prunable worktrees
+    /// belonging to this repository without inspecting `HEAD` or working-tree status.
+    ///
+    /// The primary repository (`main BASE`) is always returned at index `0` when present on disk,
+    /// followed by linked worktrees sorted deterministically by canonical root path.
+    ///
+    /// # Errors
+    /// Fails when the primary repository workdir cannot be resolved or
+    /// `git worktree list --porcelain` fails.
+    pub fn list_worktree_roots(&self) -> GitResult<Vec<PathBuf>> {
+        let main_root = self.main_workdir()?;
+        let output = run_worktree_git(
+            &main_root,
+            "worktree list",
+            &["worktree", "list", "--porcelain"],
+        )?;
+        let raw_entries = parse_porcelain_worktrees(&output);
+
+        let mut has_main = false;
+        let mut linked_roots: Vec<PathBuf> = Vec::new();
+
+        for raw in raw_entries {
+            if raw.bare || raw.prunable {
+                continue;
+            }
+            let Some(raw_path) = raw.path else {
+                continue;
+            };
+            let root = canonicalize_lenient(&raw_path);
+            if !root.is_dir() {
+                continue;
+            }
+            if root == main_root {
+                has_main = true;
+            } else {
+                linked_roots.push(root);
+            }
+        }
+
+        linked_roots.sort();
+
+        let mut result = Vec::with_capacity(linked_roots.len() + 1);
+        if has_main || main_root.is_dir() {
+            result.push(main_root);
+        }
+        result.extend(linked_roots);
+        Ok(result)
+    }
+
     /// Lists all worktrees belonging to this repository.
     ///
     /// The primary repository (`main BASE`, [`WorktreeRole::MainBase`]) is always returned at

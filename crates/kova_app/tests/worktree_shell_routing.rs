@@ -366,3 +366,111 @@ fn finish_local_merge_merges_clean_task_branch_into_main_base() {
         "local merge must bring feature.txt into main BASE"
     );
 }
+
+#[test]
+fn select_worktree_uses_cached_bar_snapshot_and_switches_active_id_immediately() {
+    let temp = TempDir::new().unwrap();
+    let paths = KovaPaths::from_roots(
+        temp.path().join("config"),
+        temp.path().join("data"),
+        temp.path().join("cache"),
+    )
+    .unwrap();
+    let repo_dir = temp.path().join("instant-switch");
+    init_repo(&repo_dir);
+
+    let mut coord = WorktreeUiCoordinator::new(WorkspaceContexts::default(), paths);
+    let proj_id = coord.open_project(&repo_dir).unwrap();
+    let main_wt_id = coord
+        .contexts()
+        .projects
+        .get(&proj_id)
+        .unwrap()
+        .main_worktree_id()
+        .unwrap();
+
+    let created = coord
+        .handle_command(WorktreeHostCommand::CreateTaskWorktree {
+            project_id: proj_id.clone(),
+            branch: "feat/instant".to_owned(),
+            base: Some("main".to_owned()),
+            agent_provider: None,
+            symlink_allowlist: Vec::new(),
+            env_overrides: std::collections::BTreeMap::new(),
+            port_offset: None,
+            base_port: None,
+        })
+        .unwrap();
+    let WorktreeUiDispatchOutcome::WorktreeCreated {
+        active: linked_active,
+        bar_snapshot: created_snapshot,
+    } = created
+    else {
+        panic!("expected WorktreeCreated");
+    };
+    let linked_wt_id = linked_active.worktree_id.clone();
+    assert_eq!(created_snapshot.active_worktree_id, linked_wt_id);
+    assert!(coord.cached_bar_snapshot(&proj_id).is_some());
+
+    // Dirty the linked worktree on disk AFTER the snapshot was cached.
+    fs::write(linked_active.worktree_root.join("untracked.txt"), "dirty\n").unwrap();
+
+    // Switching to main BASE must serve from cache immediately without running `git status`,
+    // updating `active_worktree_id` while keeping the cached dirty count (0) until background refresh.
+    let to_main = coord
+        .handle_command(WorktreeHostCommand::SelectWorktree {
+            project_id: proj_id.clone(),
+            worktree_id: main_wt_id.clone(),
+        })
+        .unwrap();
+    let WorktreeUiDispatchOutcome::Activated {
+        active: main_active,
+        bar_snapshot: main_snapshot,
+    } = to_main
+    else {
+        panic!("expected Activated");
+    };
+    assert_eq!(main_active.worktree_id, main_wt_id);
+    assert_eq!(main_snapshot.active_worktree_id, main_wt_id);
+    let linked_item_cached = main_snapshot
+        .items
+        .iter()
+        .find(|item| item.worktree_id == linked_wt_id)
+        .unwrap();
+    assert_eq!(
+        linked_item_cached.changed_count, 0,
+        "hot-path SelectWorktree must reuse cached snapshot without synchronous git status"
+    );
+
+    // Second switch back to the linked worktree also uses cache and flips active_worktree_id.
+    let to_linked = coord
+        .handle_command(WorktreeHostCommand::SelectWorktree {
+            project_id: proj_id.clone(),
+            worktree_id: linked_wt_id.clone(),
+        })
+        .unwrap();
+    let WorktreeUiDispatchOutcome::Activated {
+        active: back_active,
+        bar_snapshot: back_snapshot,
+    } = to_linked
+    else {
+        panic!("expected Activated");
+    };
+    assert_eq!(back_active.worktree_id, linked_wt_id);
+    assert_eq!(back_snapshot.active_worktree_id, linked_wt_id);
+
+    // Background refresh updates changed_count while preserving the current active_worktree_id.
+    let repo = kova_tools::git::GitRepository::discover(&repo_dir).unwrap();
+    let fresh_entries = repo.list_worktrees().unwrap();
+    let refreshed = coord
+        .apply_refreshed_worktree_entries(&proj_id, fresh_entries)
+        .unwrap();
+    assert_eq!(refreshed.active_worktree_id, linked_wt_id);
+    let linked_item_refreshed = refreshed
+        .items
+        .iter()
+        .find(|item| item.worktree_id == linked_wt_id)
+        .unwrap();
+    assert_eq!(linked_item_refreshed.changed_count, 1);
+    assert!(linked_item_refreshed.is_dirty);
+}
