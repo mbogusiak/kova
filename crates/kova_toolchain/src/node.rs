@@ -24,7 +24,13 @@ use crate::error::ToolchainError;
 /// `node_modules/.bin/typescript-language-server` and `node_modules/typescript/lib/tsserver.js`.
 pub const MAX_MONOREPO_PARENT_LEVELS: usize = 3;
 
+/// Environment variable overriding the path to `js-debug`'s `dapDebugServer.js` (`KOVA-131`).
+pub const JS_DEBUG_PATH_ENV: &str = "KOVA_JS_DEBUG_PATH";
+
 const TS_LANGUAGE_SERVER_BIN: &str = "typescript-language-server";
+const JS_DEBUG_SERVER_SCRIPT: &str = "dapDebugServer.js";
+const VSCODE_JS_DEBUG_PREFIX: &str = "ms-vscode.js-debug-";
+const VSCODE_JS_DEBUG_COMPANION_PREFIX: &str = "ms-vscode.js-debug-companion";
 const NODE_BIN: &str = "node";
 const NPM_BIN: &str = "npm";
 const BIOME_BIN: &str = "biome";
@@ -156,6 +162,179 @@ pub struct TsLanguageServerResolution {
 #[must_use]
 pub fn omakase_ts_lsp_dir(paths: &KovaPaths) -> PathBuf {
     paths.cache_dir().join("tools").join("ts-lsp")
+}
+
+/// Origin of a resolved `js-debug` (`dapDebugServer.js`) installation (`KOVA-131`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsDebugSource {
+    /// Resolved from [`JS_DEBUG_PATH_ENV`] (`KOVA_JS_DEBUG_PATH`).
+    EnvVar,
+    /// Resolved from Kova's Omakase cache (`<cache_dir>/tools/js-debug/src/dapDebugServer.js`).
+    OmakaseCache,
+    /// Resolved from project- or monorepo-local `node_modules`.
+    ProjectLocal,
+    /// Resolved from a VS Code extension directory (`~/.vscode/extensions/ms-vscode.js-debug-*`).
+    VsCodeExtension,
+}
+
+/// Complete launch resolution for `js-debug` (`dapDebugServer.js`) (`KOVA-131`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsDebugResolution {
+    /// Absolute path to `dapDebugServer.js`.
+    pub server_script: PathBuf,
+    /// Where `server_script` was discovered.
+    pub source: JsDebugSource,
+    /// Resolved `node` executable used to launch `dapDebugServer.js`, if found.
+    pub node_program: Option<PathBuf>,
+    /// Directory containing the resolved `node` executable, if found.
+    pub node_bin_dir: Option<PathBuf>,
+    /// Deduplicated `PATH` containing discovered Node bin dirs.
+    pub augmented_path: OsString,
+}
+
+/// Returns Kova's Omakase cache directory for `js-debug`: `<cache_dir>/tools/js-debug` (`KOVA-131`).
+#[must_use]
+pub fn omakase_js_debug_dir(paths: &KovaPaths) -> PathBuf {
+    paths.cache_dir().join("tools").join("js-debug")
+}
+
+/// Resolves `js-debug` (`dapDebugServer.js`) and the `node` runtime executable (`KOVA-131`).
+///
+/// Resolution priority:
+/// 1. [`JS_DEBUG_PATH_ENV`] (`KOVA_JS_DEBUG_PATH`) environment variable
+/// 2. Omakase cache `<cache_dir>/tools/js-debug/src/dapDebugServer.js`
+/// 3. Project- or monorepo-local `node_modules` (up to [`MAX_MONOREPO_PARENT_LEVELS`] parents)
+/// 4. VS Code extensions (`~/.vscode/extensions/ms-vscode.js-debug-*/src/dapDebugServer.js`,
+///    highest semver first)
+#[must_use]
+pub fn resolve_js_debug(
+    project_root: Option<&Path>,
+    paths: &KovaPaths,
+    extra_bin_dirs: &[PathBuf],
+) -> Option<JsDebugResolution> {
+    let env_override = std::env::var_os(JS_DEBUG_PATH_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let base_path = std::env::var_os("PATH");
+    resolve_js_debug_with_env(
+        project_root,
+        paths,
+        extra_bin_dirs,
+        env_override.as_deref(),
+        home.as_deref(),
+        base_path.as_deref(),
+    )
+}
+
+/// Deterministic, environment-injectable variant of [`resolve_js_debug`] for tests (`KOVA-131`).
+#[must_use]
+pub fn resolve_js_debug_with_env(
+    project_root: Option<&Path>,
+    paths: &KovaPaths,
+    extra_bin_dirs: &[PathBuf],
+    env_override: Option<&Path>,
+    home: Option<&Path>,
+    base_path: Option<&OsStr>,
+) -> Option<JsDebugResolution> {
+    let search_dirs = combined_node_bin_dirs(extra_bin_dirs, home, base_path);
+    let node_bin_dir = find_bin_dir_for_executable(&search_dirs, NODE_BIN);
+    let node_program = node_bin_dir
+        .as_deref()
+        .and_then(|dir| find_executable_in_dir(dir, NODE_BIN));
+    let augmented_path = build_node_augmented_path(node_bin_dir.as_deref(), &search_dirs);
+
+    let finish = |server_script: PathBuf, source: JsDebugSource| JsDebugResolution {
+        server_script,
+        source,
+        node_program: node_program.clone(),
+        node_bin_dir: node_bin_dir.clone(),
+        augmented_path: augmented_path.clone(),
+    };
+
+    // Priority 1: KOVA_JS_DEBUG_PATH environment override
+    if let Some(override_path) = env_override
+        && let Some(script) = find_js_debug_script_at(override_path)
+    {
+        return Some(finish(script, JsDebugSource::EnvVar));
+    }
+
+    // Priority 2: Omakase cache (<cache_dir>/tools/js-debug/src/dapDebugServer.js)
+    if let Some(script) = find_js_debug_script_at(&omakase_js_debug_dir(paths)) {
+        return Some(finish(script, JsDebugSource::OmakaseCache));
+    }
+
+    // Priority 3: project- or monorepo-local node_modules
+    if let Some(root) = project_root {
+        for dir in candidate_monorepo_dirs(root) {
+            for package_dir in [
+                dir.join("node_modules").join("js-debug"),
+                dir.join("node_modules").join("@vscode").join("js-debug"),
+                dir.join("node_modules").join("vscode-js-debug"),
+            ] {
+                if let Some(script) = find_js_debug_script_at(&package_dir) {
+                    return Some(finish(script, JsDebugSource::ProjectLocal));
+                }
+            }
+        }
+    }
+
+    // Priority 4: VS Code extensions (~/.vscode/extensions/ms-vscode.js-debug-*/src/dapDebugServer.js)
+    if let Some(home_dir) = home {
+        for extensions_root in [
+            home_dir.join(".vscode").join("extensions"),
+            home_dir.join(".vscode-insiders").join("extensions"),
+        ] {
+            if let Some(script) = find_vscode_js_debug_extension(&extensions_root) {
+                return Some(finish(script, JsDebugSource::VsCodeExtension));
+            }
+        }
+    }
+
+    None
+}
+
+fn find_js_debug_script_at(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    if !path.is_dir() {
+        return None;
+    }
+    [
+        path.join("src").join(JS_DEBUG_SERVER_SCRIPT),
+        path.join("dist").join("src").join(JS_DEBUG_SERVER_SCRIPT),
+        path.join(JS_DEBUG_SERVER_SCRIPT),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
+fn find_vscode_js_debug_extension(extensions_root: &Path) -> Option<PathBuf> {
+    let Ok(read_dir) = fs::read_dir(extensions_root) else {
+        return None;
+    };
+    let mut candidates: Vec<((u64, u64, u64), String, PathBuf)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with(VSCODE_JS_DEBUG_COMPANION_PREFIX) {
+            continue;
+        }
+        let Some(version_str) = name_str.strip_prefix(VSCODE_JS_DEBUG_PREFIX) else {
+            continue;
+        };
+        let semver = parse_node_semver(version_str).unwrap_or((0, 0, 0));
+        if let Some(script) = find_js_debug_script_at(&entry.path()) {
+            candidates.push((semver, name_str.to_owned(), script));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    candidates.into_iter().next().map(|(_, _, path)| path)
 }
 
 /// Discovers candidate Node/npm binary directories outside macOS `.app`'s default `PATH`.
@@ -1171,5 +1350,119 @@ mod tests {
         assert!(tools_bin.biome.is_none());
         assert!(tools_bin.prettier.is_none());
         assert!(tools_bin.eslint.is_none());
+    }
+
+    #[test]
+    fn resolve_js_debug_respects_env_omakase_local_and_vscode_priority() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = test_kova_paths(tmp.path());
+        let project = tmp.path().join("project");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&project).expect("project dir");
+        fs::create_dir_all(&home).expect("home dir");
+
+        let node_dir = tmp.path().join("node-bin");
+        let node_bin = node_dir.join(bin_name(NODE_BIN));
+        create_fake_executable(&node_bin, "#!/bin/sh\nexit 0\n");
+
+        // Nothing installed yet -> None
+        assert!(
+            resolve_js_debug_with_env(
+                Some(&project),
+                &paths,
+                std::slice::from_ref(&node_dir),
+                None,
+                Some(&home),
+                Some(OsStr::new("/usr/bin:/bin")),
+            )
+            .is_none()
+        );
+
+        // 4. VS Code extension (highest semver wins, companion ignored)
+        let vscode_old =
+            home.join(".vscode/extensions/ms-vscode.js-debug-1.90.0/src/dapDebugServer.js");
+        let vscode_new =
+            home.join(".vscode/extensions/ms-vscode.js-debug-1.97.2/src/dapDebugServer.js");
+        let vscode_companion = home
+            .join(".vscode/extensions/ms-vscode.js-debug-companion-1.1.3/src/dapDebugServer.js");
+        for file in [&vscode_old, &vscode_new, &vscode_companion] {
+            fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+            fs::write(file, "// js-debug").expect("write");
+        }
+        let resolved_vscode = resolve_js_debug_with_env(
+            Some(&project),
+            &paths,
+            std::slice::from_ref(&node_dir),
+            None,
+            Some(&home),
+            Some(OsStr::new("/usr/bin:/bin")),
+        )
+        .expect("should resolve from VS Code extensions");
+        assert_eq!(resolved_vscode.source, JsDebugSource::VsCodeExtension);
+        assert_eq!(resolved_vscode.server_script, vscode_new);
+        assert_eq!(resolved_vscode.node_program, Some(node_bin.clone()));
+        assert_eq!(resolved_vscode.node_bin_dir, Some(node_dir.clone()));
+
+        // 3. Project-local node_modules overrides VS Code extension
+        let local_script = project.join("node_modules/@vscode/js-debug/src/dapDebugServer.js");
+        fs::create_dir_all(local_script.parent().expect("parent")).expect("mkdir");
+        fs::write(&local_script, "// local js-debug").expect("write");
+        let resolved_local = resolve_js_debug_with_env(
+            Some(&project),
+            &paths,
+            std::slice::from_ref(&node_dir),
+            None,
+            Some(&home),
+            Some(OsStr::new("/usr/bin:/bin")),
+        )
+        .expect("should resolve from project-local node_modules");
+        assert_eq!(resolved_local.source, JsDebugSource::ProjectLocal);
+        assert_eq!(resolved_local.server_script, local_script);
+
+        // 2. Omakase cache overrides project-local and VS Code
+        let omakase_script = omakase_js_debug_dir(&paths).join("src/dapDebugServer.js");
+        fs::create_dir_all(omakase_script.parent().expect("parent")).expect("mkdir");
+        fs::write(&omakase_script, "// omakase js-debug").expect("write");
+        let resolved_omakase = resolve_js_debug_with_env(
+            Some(&project),
+            &paths,
+            std::slice::from_ref(&node_dir),
+            None,
+            Some(&home),
+            Some(OsStr::new("/usr/bin:/bin")),
+        )
+        .expect("should resolve from Omakase cache");
+        assert_eq!(resolved_omakase.source, JsDebugSource::OmakaseCache);
+        assert_eq!(resolved_omakase.server_script, omakase_script);
+
+        // 1. KOVA_JS_DEBUG_PATH env override takes highest priority (file or directory)
+        let env_dir = tmp.path().join("custom-js-debug");
+        let env_script = env_dir.join("src/dapDebugServer.js");
+        fs::create_dir_all(env_script.parent().expect("parent")).expect("mkdir");
+        fs::write(&env_script, "// env js-debug").expect("write");
+
+        let resolved_env_file = resolve_js_debug_with_env(
+            Some(&project),
+            &paths,
+            std::slice::from_ref(&node_dir),
+            Some(&env_script),
+            Some(&home),
+            Some(OsStr::new("/usr/bin:/bin")),
+        )
+        .expect("should resolve from KOVA_JS_DEBUG_PATH file");
+        assert_eq!(resolved_env_file.source, JsDebugSource::EnvVar);
+        assert_eq!(resolved_env_file.server_script, env_script);
+
+        let resolved_env_dir = resolve_js_debug_with_env(
+            Some(&project),
+            &paths,
+            std::slice::from_ref(&node_dir),
+            Some(&env_dir),
+            Some(&home),
+            Some(OsStr::new("/usr/bin:/bin")),
+        )
+        .expect("should resolve from KOVA_JS_DEBUG_PATH directory");
+        assert_eq!(resolved_env_dir.source, JsDebugSource::EnvVar);
+        assert_eq!(resolved_env_dir.server_script, env_script);
     }
 }

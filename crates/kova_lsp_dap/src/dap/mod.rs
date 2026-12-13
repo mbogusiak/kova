@@ -19,8 +19,9 @@ pub mod protocol;
 pub mod session;
 
 pub use adapters::{
-    DART_DAP_ADAPTER_ENV, DartAttachConfig, DartLaunchConfig, DebugAdapterKind,
-    JVM_DAP_ADAPTER_ENV, NODE_DAP_ADAPTER_ENV, NodeAttachConfig, NodeLaunchConfig,
+    BrowserDebugConfig, BrowserDebugMode, DART_DAP_ADAPTER_ENV, DartAttachConfig, DartLaunchConfig,
+    DebugAdapterKind, JVM_DAP_ADAPTER_ENV, JestDebugConfig, NODE_DAP_ADAPTER_ENV, NodeAttachConfig,
+    NodeLaunchConfig, VitestDebugConfig, default_resolve_source_map_locations,
 };
 
 pub use client::{DEFAULT_DAP_REQUEST_TIMEOUT, DapClient, PendingRequest};

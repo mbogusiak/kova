@@ -33,12 +33,13 @@ pub use jdk::{
 };
 pub use jdtls::{JdtlsLaunchOptions, JdtlsLaunchSpec, build_jdtls_launch_spec};
 pub use node::{
-    DiscoveredJsTool, JsProjectTools, MAX_MONOREPO_PARENT_LEVELS, NodeJsToolKind,
-    TsLanguageServerResolution, TsLanguageServerSource, build_node_tool_path,
-    build_node_tool_path_with_env, discover_js_project_tools, discover_js_project_tools_with_env,
-    discover_local_node_bin, discover_node_bin_dirs, discover_node_bin_dirs_with_path,
-    discover_project_tsserver, ensure_omakase_ts_language_server,
-    ensure_omakase_ts_language_server_with_env, omakase_ts_lsp_dir, resolve_ts_language_server,
+    DiscoveredJsTool, JS_DEBUG_PATH_ENV, JsDebugResolution, JsDebugSource, JsProjectTools,
+    MAX_MONOREPO_PARENT_LEVELS, NodeJsToolKind, TsLanguageServerResolution, TsLanguageServerSource,
+    build_node_tool_path, build_node_tool_path_with_env, discover_js_project_tools,
+    discover_js_project_tools_with_env, discover_local_node_bin, discover_node_bin_dirs,
+    discover_node_bin_dirs_with_path, discover_project_tsserver, ensure_omakase_ts_language_server,
+    ensure_omakase_ts_language_server_with_env, omakase_js_debug_dir, omakase_ts_lsp_dir,
+    resolve_js_debug, resolve_js_debug_with_env, resolve_ts_language_server,
     resolve_ts_language_server_with_env,
 };
 pub use omakase::{

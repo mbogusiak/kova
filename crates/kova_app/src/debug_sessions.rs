@@ -20,13 +20,17 @@ use kova_config::{
     ChildProcessEnvironment, ProjectBuildTool, ProjectConfig, WorktreePathBoundary,
     redact_sensitive_text,
 };
-use kova_core::WorktreeId;
-use kova_lsp_dap::bsp::{apply_submodule_scope, resolve_submodule_for_file};
+use kova_core::{NodePackageManager, WorktreeId, detect_node_dev_base_port};
+use kova_lsp_dap::bsp::{
+    JsTestFramework, apply_submodule_scope, detect_js_test_framework, resolve_node_package_root,
+    resolve_submodule_for_file,
+};
 use kova_lsp_dap::dap::{
-    BreakpointStore, DapClient, DapScope, DapStackFrame, DapVariable, DartLaunchConfig,
-    DebugAdapterKind, DebugEvent, DebugSession, DebugTarget, EvaluateContext, JVM_DAP_ADAPTER_ENV,
-    JavaAttachConfig, JavaLaunchConfig, NodeAttachConfig, NodeLaunchConfig, OutputCategory,
-    SourceBreakpoint, StepKind, VariablesFilter, VariablesPage,
+    BreakpointStore, BrowserDebugConfig, DapClient, DapScope, DapStackFrame, DapVariable,
+    DartLaunchConfig, DebugAdapterKind, DebugEvent, DebugSession, DebugTarget, EvaluateContext,
+    JVM_DAP_ADAPTER_ENV, JavaAttachConfig, JavaLaunchConfig, JestDebugConfig, NodeAttachConfig,
+    NodeLaunchConfig, OutputCategory, SourceBreakpoint, StepKind, VariablesFilter, VariablesPage,
+    VitestDebugConfig,
 };
 use kova_toolchain::{ToolchainEnvOptions, resolve_executable, resolve_toolchain_env};
 use kova_tools::junit::{BuildTool, TestCommand, build_test_command};
@@ -123,7 +127,9 @@ fn debug_command_sink_with_resolver(
 const fn adapter_kind_for_request(request: &DebugLaunchRequest) -> DebugAdapterKind {
     match request.target_kind {
         DebugTargetKind::MainClass | DebugTargetKind::JvmTest => DebugAdapterKind::Jvm,
-        DebugTargetKind::NodeScript => DebugAdapterKind::Node,
+        DebugTargetKind::NodeScript | DebugTargetKind::JsTest | DebugTargetKind::ReactBrowser => {
+            DebugAdapterKind::Node
+        }
         DebugTargetKind::DartApp | DebugTargetKind::DartTest => DebugAdapterKind::Dart,
     }
 }
@@ -397,7 +403,84 @@ fn build_debug_target(
             }
             .target(),
         },
-        DebugAdapterKind::Node => match attach_port {
+        DebugAdapterKind::Node => build_node_debug_target(request, attach_port),
+        DebugAdapterKind::Dart => DartLaunchConfig {
+            name: request.label.clone(),
+            program: request
+                .target_file
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(&request.main_class)),
+            cwd: request.project_root.clone(),
+            is_test: request.target_kind == DebugTargetKind::DartTest,
+            ..DartLaunchConfig::default()
+        }
+        .target(),
+    }
+}
+
+fn build_node_debug_target(request: &DebugLaunchRequest, attach_port: Option<u16>) -> DebugTarget {
+    match request.target_kind {
+        DebugTargetKind::ReactBrowser => {
+            let web_root = request
+                .project_root
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("."));
+            let mut config = if request.main_class.starts_with("http://")
+                || request.main_class.starts_with("https://")
+            {
+                let mut cfg = BrowserDebugConfig::react_localhost(5173, web_root);
+                cfg.name.clone_from(&request.label);
+                cfg.url.clone_from(&request.main_class);
+                cfg
+            } else {
+                let base_port = detect_node_dev_base_port(&web_root, None);
+                BrowserDebugConfig::react_worktree(
+                    base_port,
+                    request.worktree_id.as_ref().map(WorktreeId::as_str),
+                    web_root,
+                )
+            };
+            if let Some(port) = attach_port {
+                config = config.with_attach_port(port);
+            }
+            config.target()
+        }
+        DebugTargetKind::JsTest => {
+            let project_root = request
+                .project_root
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("."));
+            let pkg_root = resolve_node_package_root(&project_root, request.target_file.as_deref());
+            let package_manager = NodePackageManager::detect(&pkg_root)
+                .or_else(|| NodePackageManager::detect(&project_root))
+                .unwrap_or(NodePackageManager::Npm);
+            let framework = detect_js_test_framework(&pkg_root, request.target_file.as_deref());
+            let test_name = (!request.main_class.trim().is_empty())
+                .then(|| request.main_class.trim().to_owned());
+            match framework {
+                Some(JsTestFramework::Jest) => JestDebugConfig {
+                    name: request.label.clone(),
+                    cwd: pkg_root,
+                    package_manager,
+                    test_file: request.target_file.clone(),
+                    test_name,
+                    env: BTreeMap::new(),
+                    stop_on_entry: false,
+                }
+                .target(),
+                _ => VitestDebugConfig {
+                    name: request.label.clone(),
+                    cwd: pkg_root,
+                    package_manager,
+                    test_file: request.target_file.clone(),
+                    test_name,
+                    env: BTreeMap::new(),
+                    stop_on_entry: false,
+                }
+                .target(),
+            }
+        }
+        _ => match attach_port {
             Some(port) => NodeAttachConfig {
                 address: "127.0.0.1".to_owned(),
                 port,
@@ -414,17 +497,6 @@ fn build_debug_target(
             }
             .target(),
         },
-        DebugAdapterKind::Dart => DartLaunchConfig {
-            name: request.label.clone(),
-            program: request
-                .target_file
-                .clone()
-                .unwrap_or_else(|| PathBuf::from(&request.main_class)),
-            cwd: request.project_root.clone(),
-            is_test: request.target_kind == DebugTargetKind::DartTest,
-            ..DartLaunchConfig::default()
-        }
-        .target(),
     }
 }
 
@@ -1264,5 +1336,99 @@ mod tests {
 
         // Clean up worktree B.
         sink(202, DebugCommand::Stop);
+    }
+
+    #[test]
+    fn builds_js_test_vitest_jest_and_react_browser_targets() {
+        let vitest_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            vitest_dir.path().join("package.json"),
+            r#"{"devDependencies":{"vitest":"^2.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(vitest_dir.path().join("pnpm-lock.yaml"), "").unwrap();
+
+        let vitest_req = DebugLaunchRequest {
+            worktree_id: None,
+            session_id: 1,
+            label: "Button renders".to_owned(),
+            main_class: "Button renders".to_owned(),
+            target_kind: DebugTargetKind::JsTest,
+            target_file: Some(vitest_dir.path().join("src/Button.test.tsx")),
+            attach_port: None,
+            project_root: Some(vitest_dir.path().to_path_buf()),
+            breakpoints: BTreeMap::new(),
+        };
+        let DebugTarget::Launch(vitest_args) =
+            build_debug_target(DebugAdapterKind::Node, &vitest_req, None)
+        else {
+            panic!("expected launch target for Vitest");
+        };
+        assert_eq!(vitest_args["type"], "pwa-node");
+        assert_eq!(vitest_args["runtimeExecutable"], "pnpm");
+        assert_eq!(vitest_args["sourceMaps"], true);
+        assert!(
+            vitest_args["runtimeArgs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "--pool=forks")
+        );
+
+        let jest_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            jest_dir.path().join("package.json"),
+            r#"{"devDependencies":{"jest":"^29.0.0"}}"#,
+        )
+        .unwrap();
+        let jest_req = DebugLaunchRequest {
+            worktree_id: None,
+            session_id: 2,
+            label: "App mounts".to_owned(),
+            main_class: "App mounts".to_owned(),
+            target_kind: DebugTargetKind::JsTest,
+            target_file: Some(jest_dir.path().join("src/App.test.tsx")),
+            attach_port: None,
+            project_root: Some(jest_dir.path().to_path_buf()),
+            breakpoints: BTreeMap::new(),
+        };
+        let DebugTarget::Launch(jest_args) =
+            build_debug_target(DebugAdapterKind::Node, &jest_req, None)
+        else {
+            panic!("expected launch target for Jest");
+        };
+        assert_eq!(jest_args["type"], "pwa-node");
+        assert_eq!(jest_args["sourceMaps"], true);
+        assert!(
+            jest_args["runtimeArgs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "--runInBand")
+        );
+
+        let browser_req = DebugLaunchRequest {
+            worktree_id: None,
+            session_id: 3,
+            label: "Debug dev (localhost:5180)".to_owned(),
+            main_class: "http://localhost:5180".to_owned(),
+            target_kind: DebugTargetKind::ReactBrowser,
+            target_file: None,
+            attach_port: None,
+            project_root: Some(vitest_dir.path().to_path_buf()),
+            breakpoints: BTreeMap::new(),
+        };
+        let DebugTarget::Launch(browser_args) =
+            build_debug_target(DebugAdapterKind::Node, &browser_req, None)
+        else {
+            panic!("expected launch target for React browser");
+        };
+        assert_eq!(browser_args["type"], "pwa-chrome");
+        assert_eq!(browser_args["url"], "http://localhost:5180");
+        assert_eq!(
+            browser_args["webRoot"],
+            vitest_dir.path().display().to_string()
+        );
+        assert_eq!(browser_args["sourceMaps"], true);
     }
 }
