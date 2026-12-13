@@ -908,6 +908,7 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) {
         self.emit_save_session(cx);
+        self.active_project_root = Some(root.clone());
         self.project.switch_to(root.clone());
         self.build_tools.reload(Some(root.clone()));
         self.reset_project_state(cx);

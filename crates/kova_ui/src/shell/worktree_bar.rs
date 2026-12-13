@@ -1169,7 +1169,7 @@ impl WorkspaceShell {
             .iter()
             .find(|entry| entry.is_active)
             .map(|entry| entry.stack)
-            .or_else(|| self.project.root().map(BuildSystemKind::detect))
+            .or_else(|| self.canonical_project_root().map(BuildSystemKind::detect))
             .unwrap_or(BuildSystemKind::Unknown);
         let (stack_badge, stack_color) = stack_badge_and_color(active_stack, theme);
         let pill_bounds = Rc::clone(&self.project_pill_bounds);
@@ -1225,7 +1225,7 @@ impl WorkspaceShell {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child(self.project.name().to_owned()),
+                            .child(self.canonical_project_name()),
                     )
                     .child(
                         gpui::canvas(

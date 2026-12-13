@@ -308,56 +308,89 @@ impl ProjectRailModel {
         recent: &[RecentProject],
         is_running: bool,
     ) {
-        let mut entries = Vec::new();
         let active_wt = active_branch
             .filter(|b| !b.is_empty())
             .unwrap_or("main")
             .to_owned();
 
-        if let Some(root) = active_root {
-            let name = root.file_name().map_or_else(
-                || "Workspace".to_owned(),
-                |n| n.to_string_lossy().into_owned(),
-            );
-            let stack = BuildSystemKind::detect(root);
-            entries.push(ProjectRailEntry {
-                id: format!("rail-project-{}", root.display()),
-                name,
-                root: root.to_path_buf(),
-                stack,
-                active_worktree: active_wt,
-                worktree_count: 1,
-                ram_mb: None,
-                hibernated: false,
-                status: if is_running {
-                    ProjectHealthStatus::Running
-                } else {
-                    ProjectHealthStatus::Active
-                },
-                is_active: true,
-            });
+        // Build lookup for recent project names so existing slots keep stable order even when
+        // `recent` arrives in MRU order or the active project changes.
+        let mut recent_names: std::collections::HashMap<&Path, &str> =
+            std::collections::HashMap::with_capacity(recent.len());
+        for project in recent {
+            recent_names
+                .entry(project.root.as_path())
+                .or_insert(project.name.as_str());
         }
 
-        for project in recent {
-            if active_root.is_some_and(|root| root == project.root.as_path()) {
-                continue;
+        let mut ordered_roots: Vec<PathBuf> = Vec::with_capacity(recent.len() + 1);
+        let mut seen: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::with_capacity(recent.len() + 1);
+
+        // 1. Preserve existing rail order for every project still known (active or recent).
+        for existing in &self.entries {
+            let still_present = active_root.is_some_and(|r| r == existing.root.as_path())
+                || recent_names.contains_key(existing.root.as_path());
+            if still_present && seen.insert(existing.root.clone()) {
+                ordered_roots.push(existing.root.clone());
             }
-            let stack = if project.root.is_dir() {
-                BuildSystemKind::detect(&project.root)
+        }
+
+        // 2. Append any newly opened active project if not already slotted.
+        if let Some(root) = active_root {
+            let owned = root.to_path_buf();
+            if seen.insert(owned.clone()) {
+                ordered_roots.push(owned);
+            }
+        }
+
+        // 3. Append any newly discovered recent projects at the end.
+        for project in recent {
+            if seen.insert(project.root.clone()) {
+                ordered_roots.push(project.root.clone());
+            }
+        }
+
+        let mut entries = Vec::with_capacity(ordered_roots.len());
+        for root in ordered_roots {
+            let is_active = active_root.is_some_and(|active| active == root.as_path());
+            let name = recent_names.get(root.as_path()).map_or_else(
+                || {
+                    root.file_name().map_or_else(
+                        || "Workspace".to_owned(),
+                        |n| n.to_string_lossy().into_owned(),
+                    )
+                },
+                |n| (*n).to_owned(),
+            );
+            let stack = if root.is_dir() {
+                BuildSystemKind::detect(&root)
             } else {
                 BuildSystemKind::Unknown
             };
             entries.push(ProjectRailEntry {
-                id: format!("rail-project-{}", project.root.display()),
-                name: project.name.clone(),
-                root: project.root.clone(),
+                id: format!("rail-project-{}", root.display()),
+                name,
+                root,
                 stack,
-                active_worktree: "main".to_owned(),
+                active_worktree: if is_active {
+                    active_wt.clone()
+                } else {
+                    "main".to_owned()
+                },
                 worktree_count: 1,
                 ram_mb: None,
-                hibernated: true,
-                status: ProjectHealthStatus::Hibernated,
-                is_active: false,
+                hibernated: !is_active,
+                status: if is_active {
+                    if is_running {
+                        ProjectHealthStatus::Running
+                    } else {
+                        ProjectHealthStatus::Active
+                    }
+                } else {
+                    ProjectHealthStatus::Hibernated
+                },
+                is_active,
             });
         }
 

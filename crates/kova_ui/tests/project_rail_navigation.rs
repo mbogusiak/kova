@@ -140,6 +140,66 @@ fn project_rail_sync_deduplicates_active_and_marks_recent_hibernated() {
 }
 
 #[test]
+fn project_rail_sync_preserves_stable_order_on_project_switch() {
+    let mut rail = ProjectRailModel::default();
+    let p1 = PathBuf::from("/tmp/ccp-front");
+    let p2 = PathBuf::from("/tmp/area86-api");
+    let p3 = PathBuf::from("/tmp/kitchen-ticket-processing-api");
+    let recent_initial = vec![
+        RecentProject {
+            name: "ccp-front".to_owned(),
+            root: p1.clone(),
+        },
+        RecentProject {
+            name: "area86-api".to_owned(),
+            root: p2.clone(),
+        },
+        RecentProject {
+            name: "kitchen-ticket-processing-api".to_owned(),
+            root: p3.clone(),
+        },
+    ];
+
+    rail.sync_projects(Some(&p1), Some("main"), &recent_initial, false);
+    assert_eq!(
+        rail.entries
+            .iter()
+            .map(|e| e.root.as_path())
+            .collect::<Vec<_>>(),
+        vec![p1.as_path(), p2.as_path(), p3.as_path()]
+    );
+    assert!(rail.entries[0].is_active);
+
+    // Clicking project #3 (even if recent_projects is reordered in MRU order) keeps p3 at index 2.
+    let recent_mru = vec![
+        RecentProject {
+            name: "kitchen-ticket-processing-api".to_owned(),
+            root: p3.clone(),
+        },
+        RecentProject {
+            name: "ccp-front".to_owned(),
+            root: p1.clone(),
+        },
+        RecentProject {
+            name: "area86-api".to_owned(),
+            root: p2.clone(),
+        },
+    ];
+    rail.sync_projects(Some(&p3), Some("feat/wt"), &recent_mru, false);
+    assert_eq!(
+        rail.entries
+            .iter()
+            .map(|e| e.root.as_path())
+            .collect::<Vec<_>>(),
+        vec![p1.as_path(), p2.as_path(), p3.as_path()]
+    );
+    assert!(!rail.entries[0].is_active);
+    assert!(!rail.entries[1].is_active);
+    assert!(rail.entries[2].is_active);
+    assert_eq!(rail.entries[2].active_worktree, "feat/wt");
+}
+
+#[test]
 fn left_modes_are_mutually_exclusive_and_collapse_on_reclick() {
     let mut layout = DockLayoutState::default();
     let pane = PaneId(1);

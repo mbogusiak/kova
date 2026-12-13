@@ -220,8 +220,10 @@ impl WorkspaceShell {
             .as_ref()
             .is_none_or(|prev| prev.project_id != next_key.project_id);
         self.active_worktree = Some(next_key.clone());
+        self.active_project_root = Some(active.project_root.clone());
         self.sync_status_bar_for_active_worktree(next_key, &active.worktree_root, project_changed);
         self.project.set_root(&active.worktree_root);
+        self.sync_project_rail();
         self.switch_worktree_git_and_files(active, cx);
         self.project_run_label.borrow_mut().take();
         self.close_completion_popup(cx);

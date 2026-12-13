@@ -676,6 +676,8 @@ pub struct WorkspaceShell {
     project: ActiveProject,
     /// Active `(ProjectId, WorktreeId)` context key (`KOVA-099`).
     active_worktree: Option<kova_core::WorktreeContextKey>,
+    /// Canonical project root (stable across linked worktree switches).
+    active_project_root: Option<PathBuf>,
     /// Live editor snapshots preserved for inactive worktrees (`KOVA-099`).
     worktree_snapshots: HashMap<kova_core::WorktreeContextKey, WorktreeLiveSnapshot>,
     /// Per-document `Code` vs `Diff` toggle state in the active worktree (`KOVA-099`).
@@ -1024,6 +1026,7 @@ impl WorkspaceShell {
             on_first_frame,
             project: ActiveProject::unloaded("kova-orders"),
             active_worktree: None,
+            active_project_root: None,
             worktree_snapshots: HashMap::new(),
             document_modes: HashMap::new(),
             tab_bar_run_widget: TabBarRunWidgetModel::default(),
@@ -1258,15 +1261,31 @@ impl WorkspaceShell {
     #[must_use]
     pub fn with_project_root(mut self, root: impl Into<PathBuf>) -> Self {
         let root = root.into();
+        self.active_project_root = Some(root.clone());
         self.project.set_root(root.clone());
         self.build_tools.reload(Some(root));
         self.sync_project_rail();
         self
     }
 
+    /// Canonical project root that stays stable even when a linked worktree is active.
+    pub(super) fn canonical_project_root(&self) -> Option<&Path> {
+        self.active_project_root
+            .as_deref()
+            .or_else(|| self.project.root())
+    }
+
+    /// Canonical project display name (never replaced by a linked worktree directory name).
+    pub(super) fn canonical_project_name(&self) -> String {
+        self.canonical_project_root().map_or_else(
+            || self.project.name().to_owned(),
+            kova_core::project_display_name,
+        )
+    }
+
     /// Synchronizes the 48 px Project Rail model with the active and recent projects.
     pub(super) fn sync_project_rail(&mut self) {
-        let active_root = self.project.root_owned();
+        let active_root = self.canonical_project_root().map(Path::to_path_buf);
         let active_branch = self.status_bar.git_branch.clone();
         let is_running = self.is_any_run_active();
         self.project_rail.sync_projects(
