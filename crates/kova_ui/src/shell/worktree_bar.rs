@@ -2055,6 +2055,11 @@ fn stack_badge_and_color(stack: BuildSystemKind, theme: &KovaTheme) -> (&'static
         BuildSystemKind::Gradle | BuildSystemKind::Maven | BuildSystemKind::Mixed => {
             ("JVM", hsla_from_rgba(theme.status().blocked_staging))
         }
+        BuildSystemKind::React => ("REACT", hsla_from_rgba(RgbaColor::rgb(0x61, 0xDA, 0xFB))),
+        BuildSystemKind::Node => (
+            "NODE",
+            hsla_from_rgba(theme.status().ready_running_connected_add),
+        ),
         BuildSystemKind::Flutter | BuildSystemKind::Dart => {
             ("FLT", hsla_from_rgba(theme.worktree().wt4))
         }

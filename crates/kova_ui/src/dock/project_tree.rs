@@ -20,13 +20,17 @@ pub const PROJECT_ROW_HEIGHT_PX: f32 = 22.0;
 pub const PROJECT_INDENT_PX: f32 = 14.0;
 
 /// Directory names collapsed by default to keep the tree focused on sources.
-const COLLAPSED_BY_DEFAULT: [&str; 9] = [
+const COLLAPSED_BY_DEFAULT: [&str; 13] = [
     ".git",
     "target",
     "build",
     ".gradle",
     "out",
     "node_modules",
+    ".next",
+    ".swc",
+    ".turbo",
+    "dist",
     "External Libraries",
     "Dart Packages",
     ".dart_tool",

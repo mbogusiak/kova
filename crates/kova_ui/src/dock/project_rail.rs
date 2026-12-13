@@ -193,6 +193,8 @@ impl ProjectRailEntry {
             BuildSystemKind::Cargo => "Cargo",
             BuildSystemKind::Flutter => "Flutter",
             BuildSystemKind::Dart => "Dart",
+            BuildSystemKind::React => "React",
+            BuildSystemKind::Node => "Node.js",
             BuildSystemKind::Mixed => "Maven + Gradle",
             BuildSystemKind::Unknown => "Workspace",
         }
@@ -509,6 +511,7 @@ impl Render for ProjectRailTooltip {
 enum ProjectStackVisual {
     Jvm,
     ReactTs,
+    NodeJs,
     FlutterDart,
     Rust,
     Neutral,
@@ -518,17 +521,11 @@ impl ProjectStackVisual {
     fn detect(entry: &ProjectRailEntry) -> Self {
         match entry.stack {
             BuildSystemKind::Maven | BuildSystemKind::Gradle | BuildSystemKind::Mixed => Self::Jvm,
+            BuildSystemKind::React => Self::ReactTs,
+            BuildSystemKind::Node => Self::NodeJs,
             BuildSystemKind::Flutter | BuildSystemKind::Dart => Self::FlutterDart,
             BuildSystemKind::Cargo => Self::Rust,
-            BuildSystemKind::Unknown => {
-                if entry.root.join("package.json").is_file()
-                    || entry.root.join("tsconfig.json").is_file()
-                {
-                    Self::ReactTs
-                } else {
-                    Self::Neutral
-                }
-            }
+            BuildSystemKind::Unknown => Self::Neutral,
         }
     }
 
@@ -536,6 +533,7 @@ impl ProjectStackVisual {
         match self {
             Self::Jvm => rgb_hex(0xF8_98_20),
             Self::ReactTs => rgb_hex(0x61_DA_FB),
+            Self::NodeJs => hsla_from_rgba(theme.status().ready_running_connected_add),
             Self::FlutterDart => rgb_hex(0x42_A5_F5),
             Self::Rust => rgb_hex(0xDE_A5_84),
             Self::Neutral => hsla_from_rgba(theme.text().secondary),
@@ -730,6 +728,21 @@ fn paint_stack_symbol(
             builder.line_to(pt(ox, oy, 18.5, 18.5));
             builder.move_to(pt(ox, oy, 18.5, 9.5));
             builder.line_to(pt(ox, oy, 9.5, 18.5));
+        }
+        ProjectStackVisual::NodeJs => {
+            // Crisp Node.js hexagon emblem in #3fb950.
+            builder.move_to(pt(ox, oy, 14.0, 7.5));
+            builder.line_to(pt(ox, oy, 20.0, 11.0));
+            builder.line_to(pt(ox, oy, 20.0, 17.5));
+            builder.line_to(pt(ox, oy, 14.0, 21.0));
+            builder.line_to(pt(ox, oy, 8.0, 17.5));
+            builder.line_to(pt(ox, oy, 8.0, 11.0));
+            builder.line_to(pt(ox, oy, 14.0, 7.5));
+            // Inner "N" stroke
+            builder.move_to(pt(ox, oy, 11.5, 17.0));
+            builder.line_to(pt(ox, oy, 11.5, 11.5));
+            builder.line_to(pt(ox, oy, 16.5, 17.0));
+            builder.line_to(pt(ox, oy, 16.5, 11.5));
         }
         ProjectStackVisual::FlutterDart => {
             // Crisp Flutter double chevron in #42a5f5.

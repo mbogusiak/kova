@@ -139,6 +139,32 @@ fn add_project_modal_supports_local_directory_detects_stack_and_displays_main_ba
     assert_eq!(cargo_preview.main_base_badge, "main BASE");
     assert!(!cargo_preview.is_git_repo);
 
+    // React frontend project (package.json with react)
+    let react_dir = temp.path().join("ccp-front");
+    fs::create_dir_all(&react_dir).unwrap();
+    fs::write(
+        react_dir.join("package.json"),
+        r#"{"name":"ccp-front","dependencies":{"react":"^18.3.1"}}"#,
+    )
+    .unwrap();
+    modal.set_local_path(react_dir.to_string_lossy().into_owned());
+    let react_preview = modal.preview().expect("react preview");
+    assert_eq!(react_preview.stack, BuildSystemKind::React);
+    assert_eq!(react_preview.stack_label, "React");
+
+    // Plain Node.js project (package.json without react)
+    let node_dir = temp.path().join("node-service");
+    fs::create_dir_all(&node_dir).unwrap();
+    fs::write(
+        node_dir.join("package.json"),
+        r#"{"name":"node-service","dependencies":{"fastify":"^5.0.0"}}"#,
+    )
+    .unwrap();
+    modal.set_local_path(node_dir.to_string_lossy().into_owned());
+    let node_preview = modal.preview().expect("node preview");
+    assert_eq!(node_preview.stack, BuildSystemKind::Node);
+    assert_eq!(node_preview.stack_label, "Node.js");
+
     // Rejects traversal and missing directory
     modal.set_local_path("/tmp/kova/../escape");
     assert!(modal.try_submit().is_err());

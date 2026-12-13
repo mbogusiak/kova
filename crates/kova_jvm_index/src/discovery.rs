@@ -7,8 +7,18 @@ use ignore::WalkBuilder;
 
 use crate::error::JvmIndexError;
 
-const DEFAULT_EXCLUDED_DIRS: &[&str] =
-    &[".git", "target", "build", ".gradle", "out", "node_modules"];
+const DEFAULT_EXCLUDED_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "build",
+    ".gradle",
+    "out",
+    "node_modules",
+    ".next",
+    ".swc",
+    ".turbo",
+    "dist",
+];
 
 /// Options controlling project source file discovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
