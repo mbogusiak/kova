@@ -70,6 +70,8 @@ pub(super) enum BuildToolStripeIcon {
     Maven,
     /// Gradle's elephant mark.
     Gradle,
+    /// Node.js / `package.json` scripts mark.
+    Node,
     /// Generic symbol while no build project is detected.
     Generic,
 }
@@ -79,6 +81,7 @@ pub(super) const fn stripe_icon_for(tool: Option<BuildToolKind>) -> BuildToolStr
     match tool {
         Some(BuildToolKind::Maven) => BuildToolStripeIcon::Maven,
         Some(BuildToolKind::Gradle) => BuildToolStripeIcon::Gradle,
+        Some(BuildToolKind::Node) => BuildToolStripeIcon::Node,
         None => BuildToolStripeIcon::Generic,
     }
 }
@@ -220,7 +223,7 @@ impl BuildToolsState {
     pub fn build_selected_command(&self, download_sources: bool) -> Option<BuildToolCommand> {
         let root = self.root.as_deref()?;
         let project = self.project.as_ref()?;
-        if download_sources && project.tool == BuildToolKind::Gradle {
+        if download_sources && project.tool != BuildToolKind::Maven {
             return None;
         }
         let target = if download_sources {
@@ -259,6 +262,7 @@ impl WorkspaceShell {
         let title = project.map_or(BUILD_TOOLS_TAB_TITLE, |m| match m.tool {
             BuildToolKind::Maven => "Maven BuildTools",
             BuildToolKind::Gradle => "Gradle BuildTools",
+            BuildToolKind::Node => "Node / Package Scripts",
         });
         let header = div()
             .h(px(34.0))
@@ -327,7 +331,7 @@ impl WorkspaceShell {
                 .p(px(16.0))
                 .text_size(px(11.0))
                 .text_color(p.text_muted)
-                .child("Open a project containing pom.xml or build.gradle(.kts)")
+                .child("Open a project containing pom.xml, build.gradle(.kts), or package.json")
         };
 
         div()
@@ -414,9 +418,15 @@ impl WorkspaceShell {
         let Some(project) = self.build_tools.project.as_ref() else {
             return;
         };
-        if download_sources && project.tool == BuildToolKind::Gradle {
+        let tool = project.tool;
+        if download_sources && tool != BuildToolKind::Maven {
+            let tool_name = match tool {
+                BuildToolKind::Gradle => "Gradle",
+                BuildToolKind::Node => "Node.js",
+                BuildToolKind::Maven => "Maven",
+            };
             self.bottom_panel.append_build_log(
-                "Download Sources is not supported for Gradle projects",
+                format!("Download Sources is not supported for {tool_name} projects"),
                 BuildLogKind::Stderr,
                 None,
             );
@@ -431,22 +441,23 @@ impl WorkspaceShell {
         } else {
             return;
         };
+        if tool == BuildToolKind::Node && kova_core::is_dev_server_script(&target) {
+            self.run_node_script_as_project_run(&target, BTreeMap::new(), cx);
+            return;
+        }
         let command = build_tool_command(
             &root,
-            project.tool,
+            tool,
             &target,
             &self.build_tools.options(download_sources),
         );
         self.next_build_run_id = self.next_build_run_id.saturating_add(1);
         let run_id = self.next_build_run_id;
-        let label = format!(
-            "{} {target}",
-            if project.tool == BuildToolKind::Maven {
-                "Maven"
-            } else {
-                "Gradle"
-            }
-        );
+        let label = match tool {
+            BuildToolKind::Maven => format!("Maven {target}"),
+            BuildToolKind::Gradle => format!("Gradle {target}"),
+            BuildToolKind::Node => format!("{} {target}", command.program.display()),
+        };
         self.active_build_run_id = Some(run_id);
         self.bottom_panel.clear_build_problems();
         self.bottom_panel.start_build(label.clone());
@@ -552,7 +563,56 @@ mod tests {
             stripe_icon_for(Some(BuildToolKind::Gradle)),
             BuildToolStripeIcon::Gradle
         );
+        assert_eq!(
+            stripe_icon_for(Some(BuildToolKind::Node)),
+            BuildToolStripeIcon::Node
+        );
         assert_eq!(stripe_icon_for(None), BuildToolStripeIcon::Generic);
+    }
+
+    #[test]
+    fn build_tools_state_loads_react_package_json_scripts_in_priority_order() {
+        let root =
+            std::env::temp_dir().join(format!("kova-ui-react-build-tools-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        std::fs::create_dir_all(&root).expect("create temp react project");
+        std::fs::write(
+            root.join("package.json"),
+            r#"{
+                "name": "web-client",
+                "scripts": {
+                    "lint": "eslint .",
+                    "test": "vitest",
+                    "build": "vite build",
+                    "dev": "vite"
+                },
+                "dependencies": { "react": "^19.0.0" }
+            }"#,
+        )
+        .expect("write package.json");
+        std::fs::write(root.join("pnpm-lock.yaml"), "").expect("write pnpm lock");
+
+        let mut state = super::BuildToolsState::default();
+        state.reload(Some(root.clone()));
+        let project = state.project().expect("loaded Node build project");
+        assert_eq!(project.tool, BuildToolKind::Node);
+
+        let runnable_targets: Vec<String> = state
+            .flattened_rows()
+            .into_iter()
+            .filter(|row| row.runnable)
+            .filter_map(|row| row.target)
+            .collect();
+        assert_eq!(runnable_targets, ["dev", "build", "test", "lint"]);
+
+        state.select_target("dev");
+        let cmd = state
+            .build_selected_command(false)
+            .expect("pnpm run dev command");
+        assert_eq!(cmd.program, std::path::Path::new("pnpm"));
+        assert_eq!(cmd.args, ["run", "dev"]);
+        assert_eq!(state.build_selected_command(true), None);
+        std::fs::remove_dir_all(&root).expect("cleanup temp react project");
     }
 
     #[test]

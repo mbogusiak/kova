@@ -178,6 +178,20 @@ pub fn detect_run_plan(
     build_tool_override: Option<BuildTool>,
     main_class_override: Option<&str>,
 ) -> Result<RunPlan, RunPlanError> {
+    detect_run_plan_with_port_offset(project_root, build_tool_override, main_class_override, None)
+}
+
+/// Detects the default run of `project_root`, optionally applying a linked-worktree `port_offset`
+/// for Node.js/React dev server scripts (`KOVA-128`).
+///
+/// # Errors
+/// See [`RunPlanError`].
+pub fn detect_run_plan_with_port_offset(
+    project_root: &Path,
+    build_tool_override: Option<BuildTool>,
+    main_class_override: Option<&str>,
+    port_offset: Option<u16>,
+) -> Result<RunPlan, RunPlanError> {
     let mut notes = Vec::new();
     let tool = if let Some(tool) = build_tool_override {
         tool
@@ -192,7 +206,7 @@ pub fn detect_run_plan(
         BuildTool::Gradle => gradle_plan(project_root, main_class_override)?,
         BuildTool::Maven => maven_plan(project_root, main_class_override)?,
         BuildTool::Cargo => cargo_plan(project_root)?,
-        BuildTool::Node => node_plan(project_root)?,
+        BuildTool::Node => node_plan(project_root, port_offset)?,
         BuildTool::Flutter => dart_plan(
             project_root,
             BuildTool::Flutter,
@@ -204,6 +218,41 @@ pub fn detect_run_plan(
     notes.append(&mut plan.notes);
     plan.notes = notes;
     Ok(plan)
+}
+
+/// Builds a [`RunPlan`] for a specific `package.json` script (such as `"dev"`, `"start"`,
+/// `"preview"`, or `"build"`), injecting worktree `PORT` / `--port` when `port_offset` is
+/// non-zero on dev server scripts (`KOVA-128`).
+///
+/// # Errors
+/// Returns [`RunPlanError::NoMainClass`] when `package.json` is missing or does not declare
+/// `script_name`.
+pub fn node_script_run_plan(
+    root: &Path,
+    script_name: &str,
+    port_offset: Option<u16>,
+) -> Result<RunPlan, RunPlanError> {
+    let scripts = kova_core::parse_package_json_scripts(root);
+    let script = scripts
+        .iter()
+        .find(|entry| entry.name == script_name)
+        .ok_or(RunPlanError::NoMainClass)?;
+    let launch =
+        kova_core::build_node_script_launch(root, &script.name, Some(&script.command), port_offset);
+    let label = format!("{} {}", launch.command.program.display(), script.name);
+    let mut run_plan = plan(
+        BuildTool::Node,
+        RunKind::Node,
+        vec![RunStep {
+            program: launch.command.program,
+            args: launch.command.args,
+            is_build_tool: true,
+        }],
+        root,
+        &label,
+    );
+    run_plan.env = launch.env;
+    Ok(run_plan)
 }
 
 /// Cheap, source-scan-free label of the default run (`Spring Boot`, `Quarkus`, `Application`,
@@ -814,33 +863,27 @@ fn cargo_plan(root: &Path) -> Result<RunPlan, RunPlanError> {
     ))
 }
 
-fn node_plan(root: &Path) -> Result<RunPlan, RunPlanError> {
-    let package: serde_json::Value = std::fs::read_to_string(root.join("package.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .ok_or(RunPlanError::NoMainClass)?;
-    let scripts = package.get("scripts");
+fn node_plan(root: &Path, port_offset: Option<u16>) -> Result<RunPlan, RunPlanError> {
+    let scripts = kova_core::parse_package_json_scripts(root);
     let script = ["dev", "start"]
         .into_iter()
-        .find(|name| {
-            scripts
-                .and_then(|s| s.get(name))
-                .and_then(serde_json::Value::as_str)
-                .is_some()
-        })
+        .find_map(|name| scripts.iter().find(|entry| entry.name == name))
         .ok_or(RunPlanError::NoMainClass)?;
-    let manager = crate::junit::launch::node_package_manager(root);
-    Ok(plan(
+    let launch =
+        kova_core::build_node_script_launch(root, &script.name, Some(&script.command), port_offset);
+    let mut run_plan = plan(
         BuildTool::Node,
         RunKind::Node,
         vec![RunStep {
-            program: manager,
-            args: vec!["run".to_owned(), script.to_owned()],
+            program: launch.command.program,
+            args: launch.command.args,
             is_build_tool: true,
         }],
         root,
-        script,
-    ))
+        &script.name,
+    );
+    run_plan.env = launch.env;
+    Ok(run_plan)
 }
 
 #[cfg(test)]
@@ -1215,6 +1258,26 @@ mod tests {
         );
         let plan = detect_run_plan(tmp.path(), None, None).unwrap();
         assert_eq!(args(&plan), ["run", "dev"]);
+
+        let linked = node_script_run_plan(tmp.path(), "dev", Some(1)).unwrap();
+        assert_eq!(linked.steps[0].program, PathBuf::from("yarn"));
+        assert_eq!(args(&linked), ["run", "dev", "--port", "5174"]);
+        assert_eq!(linked.env.get("PORT").map(String::as_str), Some("5174"));
+
+        let next = tempfile::tempdir().unwrap();
+        write(
+            next.path(),
+            "package.json",
+            r#"{"packageManager":"pnpm@9.0.0","scripts":{"dev":"next dev","build":"next build"}}"#,
+        );
+        let next_dev = node_script_run_plan(next.path(), "dev", Some(2)).unwrap();
+        assert_eq!(next_dev.steps[0].program, PathBuf::from("pnpm"));
+        assert_eq!(args(&next_dev), ["run", "dev", "--", "--port", "3002"]);
+        assert_eq!(next_dev.env.get("PORT").map(String::as_str), Some("3002"));
+
+        let next_build = node_script_run_plan(next.path(), "build", Some(2)).unwrap();
+        assert_eq!(args(&next_build), ["run", "build"]);
+        assert!(!next_build.env.contains_key("PORT"));
     }
 
     #[test]

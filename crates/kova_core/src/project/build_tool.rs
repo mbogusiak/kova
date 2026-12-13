@@ -1,17 +1,62 @@
-//! Maven and Gradle project tree parsing and task command construction.
+//! Maven, Gradle, and Node.js (`package.json`) project tree parsing and task command construction.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::BuildSystemKind;
+use super::{BuildSystemKind, NodePackageManager, read_package_json};
 
-/// Build system represented by the Maven/Gradle tool window.
+/// Build system represented by the `BuildTools` tool window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildToolKind {
     /// Apache Maven project.
     Maven,
     /// Gradle project.
     Gradle,
+    /// Node.js / React project (`package.json`).
+    Node,
 }
+
+/// A script entry parsed from a project's root `package.json` `"scripts"` section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageJsonScript {
+    /// Script name (for example `"dev"`, `"build"`, `"test"`).
+    pub name: String,
+    /// Raw shell command string declared for the script (for example `"vite"` or `"next dev"`).
+    pub command: String,
+}
+
+/// Resolved command, environment variables, and optional offset port for a `package.json` script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeScriptLaunchSpec {
+    /// Package manager command (`pnpm`/`yarn`/`bun`/`npm run <script> ...`).
+    pub command: BuildToolCommand,
+    /// Extra environment variables (for example `PORT` for dev server scripts with a worktree offset).
+    pub env: BTreeMap<String, String>,
+    /// Computed TCP port when a non-zero worktree port offset was applied to a dev server script.
+    pub computed_port: Option<u16>,
+}
+
+const VITE_DEFAULT_PORT: u16 = 5173;
+const ASTRO_DEFAULT_PORT: u16 = 4321;
+const NODE_DEFAULT_PORT: u16 = 3000;
+
+const VITE_CONFIG_FILES: [&str; 6] = [
+    "vite.config.ts",
+    "vite.config.js",
+    "vite.config.mts",
+    "vite.config.mjs",
+    "vite.config.cts",
+    "vite.config.cjs",
+];
+
+const NEXT_CONFIG_FILES: [&str; 6] = [
+    "next.config.ts",
+    "next.config.js",
+    "next.config.mts",
+    "next.config.mjs",
+    "next.config.cts",
+    "next.config.cjs",
+];
 
 /// A named node in a Maven or Gradle tool window tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,22 +134,235 @@ pub fn detect_build_tool(root: &Path) -> Option<BuildToolKind> {
     match BuildSystemKind::detect(root) {
         BuildSystemKind::Gradle | BuildSystemKind::Mixed => Some(BuildToolKind::Gradle),
         BuildSystemKind::Maven => Some(BuildToolKind::Maven),
+        BuildSystemKind::React | BuildSystemKind::Node => Some(BuildToolKind::Node),
         BuildSystemKind::Cargo
         | BuildSystemKind::Flutter
         | BuildSystemKind::Dart
-        | BuildSystemKind::React
-        | BuildSystemKind::Node
         | BuildSystemKind::Unknown => None,
     }
 }
 
-/// Parses Maven/Gradle build files into the tool window tree.
+/// Parses Maven, Gradle, or Node.js (`package.json`) build files into the tool window tree.
 #[must_use]
 pub fn parse_build_tool_project(root: &Path) -> Option<BuildToolProject> {
     let tool = detect_build_tool(root)?;
     match tool {
         BuildToolKind::Maven => Some(parse_maven(root)),
         BuildToolKind::Gradle => Some(parse_gradle(root)),
+        BuildToolKind::Node => Some(parse_node(root)),
+    }
+}
+
+/// Parses `"scripts"` from `root/package.json` in priority order:
+/// `dev`, `start`, `build`, `test`, `lint`, `typecheck`, followed by remaining scripts alphabetically.
+#[must_use]
+pub fn parse_package_json_scripts(root: &Path) -> Vec<PackageJsonScript> {
+    let pkg_path = root.join("package.json");
+    let Some(pkg) = read_package_json(&pkg_path) else {
+        return Vec::new();
+    };
+    extract_package_json_scripts(&pkg)
+}
+
+/// Parses `"scripts"` from raw `package.json` text in priority order:
+/// `dev`, `start`, `build`, `test`, `lint`, `typecheck`, followed by remaining scripts alphabetically.
+#[must_use]
+pub fn parse_package_json_scripts_from_str(contents: &str) -> Vec<PackageJsonScript> {
+    let Ok(pkg) = serde_json::from_str::<serde_json::Value>(contents) else {
+        return Vec::new();
+    };
+    extract_package_json_scripts(&pkg)
+}
+
+fn extract_package_json_scripts(pkg: &serde_json::Value) -> Vec<PackageJsonScript> {
+    let Some(scripts_obj) = pkg.get("scripts").and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    let mut scripts: Vec<PackageJsonScript> = scripts_obj
+        .iter()
+        .filter_map(|(name, value)| {
+            let trimmed_name = name.trim();
+            let command = value.as_str()?.trim();
+            if trimmed_name.is_empty() || command.is_empty() {
+                return None;
+            }
+            Some(PackageJsonScript {
+                name: trimmed_name.to_owned(),
+                command: command.to_owned(),
+            })
+        })
+        .collect();
+    scripts.sort_by(|a, b| {
+        package_script_priority(&a.name)
+            .cmp(&package_script_priority(&b.name))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    scripts
+}
+
+fn package_script_priority(name: &str) -> u8 {
+    match name {
+        "dev" => 0,
+        "start" => 1,
+        "build" => 2,
+        "test" => 3,
+        "lint" => 4,
+        "typecheck" => 5,
+        _ => 6,
+    }
+}
+
+/// Returns `true` when `script_name` is a long-running Node/React dev or preview server script.
+#[must_use]
+pub fn is_dev_server_script(script_name: &str) -> bool {
+    matches!(script_name, "dev" | "start" | "serve" | "preview")
+}
+
+/// Detects the default TCP port for a Node/React dev server (`5173` for Vite, `4321` for Astro,
+/// `3000` for Next.js / CRA / generic Node).
+#[must_use]
+pub fn detect_node_dev_base_port(root: &Path, script_command: Option<&str>) -> u16 {
+    if let Some(cmd) = script_command {
+        if command_mentions_tool(cmd, "vite") {
+            return VITE_DEFAULT_PORT;
+        }
+        if command_mentions_tool(cmd, "next") {
+            return NODE_DEFAULT_PORT;
+        }
+        if command_mentions_tool(cmd, "astro") {
+            return ASTRO_DEFAULT_PORT;
+        }
+    }
+    if VITE_CONFIG_FILES
+        .iter()
+        .any(|file| root.join(file).is_file())
+    {
+        return VITE_DEFAULT_PORT;
+    }
+    NODE_DEFAULT_PORT
+}
+
+/// Builds a package-manager launch specification for a `package.json` script, injecting `PORT`
+/// (and `--port <port>` for Vite/Next) when `port_offset` is non-zero on a dev server script.
+#[must_use]
+pub fn build_node_script_launch(
+    root: &Path,
+    script_name: &str,
+    script_command: Option<&str>,
+    port_offset: Option<u16>,
+) -> NodeScriptLaunchSpec {
+    let pm = NodePackageManager::detect(root).unwrap_or(NodePackageManager::Npm);
+    let program = PathBuf::from(pm.command_name());
+    let mut args = if script_name.is_empty() {
+        Vec::new()
+    } else {
+        vec!["run".to_owned(), script_name.to_owned()]
+    };
+    let mut env = BTreeMap::new();
+    let mut computed_port = None;
+
+    if is_dev_server_script(script_name)
+        && let Some(offset) = port_offset
+        && offset > 0
+    {
+        let base_port = detect_node_dev_base_port(root, script_command);
+        if let Some(port) = base_port.checked_add(offset) {
+            computed_port = Some(port);
+            let port_str = port.to_string();
+            env.insert("PORT".to_owned(), port_str.clone());
+            if should_pass_port_flag(root, script_command) {
+                match pm {
+                    NodePackageManager::Npm
+                    | NodePackageManager::Pnpm
+                    | NodePackageManager::Bun => {
+                        args.push("--".to_owned());
+                        args.push("--port".to_owned());
+                        args.push(port_str);
+                    }
+                    NodePackageManager::Yarn => {
+                        args.push("--port".to_owned());
+                        args.push(port_str);
+                    }
+                }
+            }
+        }
+    }
+
+    NodeScriptLaunchSpec {
+        command: BuildToolCommand {
+            program,
+            args,
+            working_directory: root.to_path_buf(),
+        },
+        env,
+        computed_port,
+    }
+}
+
+fn should_pass_port_flag(root: &Path, script_command: Option<&str>) -> bool {
+    if let Some(cmd) = script_command {
+        if cmd.contains("--port") || cmd.split_whitespace().any(|tok| tok == "-p") {
+            return false;
+        }
+        if command_mentions_tool(cmd, "vite") || command_mentions_tool(cmd, "next") {
+            return true;
+        }
+    }
+    VITE_CONFIG_FILES
+        .iter()
+        .any(|file| root.join(file).is_file())
+        || NEXT_CONFIG_FILES
+            .iter()
+            .any(|file| root.join(file).is_file())
+}
+
+fn command_mentions_tool(command: &str, tool: &str) -> bool {
+    command.split_whitespace().any(|token| {
+        let stripped = token
+            .rsplit('/')
+            .next()
+            .unwrap_or(token)
+            .trim_matches(['"', '\'', ';', '&', '|']);
+        stripped.eq_ignore_ascii_case(tool)
+    })
+}
+
+fn parse_node(root: &Path) -> BuildToolProject {
+    let pkg = read_package_json(&root.join("package.json"));
+    let name = pkg
+        .as_ref()
+        .and_then(|v| v.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| root.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "Node.js".to_owned());
+    let scripts: Vec<BuildTreeNode> = pkg
+        .as_ref()
+        .map_or_else(Vec::new, extract_package_json_scripts)
+        .into_iter()
+        .map(|script| BuildTreeNode::item(script.name, Some(script.command), true))
+        .collect();
+    let mut dependencies = Vec::new();
+    if let Some(pkg) = pkg.as_ref() {
+        for section in ["dependencies", "devDependencies"] {
+            if let Some(obj) = pkg.get(section).and_then(serde_json::Value::as_object) {
+                for (dep, version) in obj {
+                    let detail = version.as_str().map(str::to_owned);
+                    dependencies.push(BuildTreeNode::item(dep, detail, false));
+                }
+            }
+        }
+    }
+    let mut sections = vec![BuildTreeNode::branch("Scripts", scripts)];
+    if !dependencies.is_empty() {
+        sections.push(BuildTreeNode::branch("Dependencies", dependencies));
+    }
+    BuildToolProject {
+        tool: BuildToolKind::Node,
+        name,
+        sections,
+        profiles: Vec::new(),
     }
 }
 
@@ -468,7 +726,7 @@ fn strip_tags(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-/// Builds a safe wrapper command for a selected Maven goal or Gradle task.
+/// Builds a safe wrapper command for a selected Maven goal, Gradle task, or Node.js script.
 #[must_use]
 pub fn build_tool_command(
     root: &Path,
@@ -476,6 +734,9 @@ pub fn build_tool_command(
     target: &str,
     options: &BuildCommandOptions,
 ) -> BuildToolCommand {
+    if tool == BuildToolKind::Node {
+        return build_node_script_launch(root, target, None, None).command;
+    }
     let (module, target) = split_module_target(target);
     let (program, mut args) = match tool {
         BuildToolKind::Maven => (
@@ -494,6 +755,7 @@ pub fn build_tool_command(
             },
             Vec::new(),
         ),
+        BuildToolKind::Node => unreachable!("handled above"),
     };
     if let Some(module) = module {
         if tool == BuildToolKind::Maven {
@@ -723,5 +985,181 @@ mod tests {
         let gradle_module =
             build_tool_command(root, BuildToolKind::Gradle, "module:app::test", &options);
         assert_eq!(gradle_module.args, [":app:test", "--offline", "-x", "test"]);
+    }
+
+    #[test]
+    fn parses_package_json_scripts_in_priority_and_alphabetical_order() {
+        let json = r#"{
+            "name": "web-app",
+            "scripts": {
+                "storybook": "storybook dev -p 6006",
+                "lint": "eslint .",
+                "codegen": "graphql-codegen",
+                "typecheck": "tsc --noEmit",
+                "build": "vite build",
+                "test": "vitest run",
+                "format": "prettier --write .",
+                "start": "vite preview",
+                "dev": "vite",
+                "empty": "   "
+            }
+        }"#;
+        let scripts = parse_package_json_scripts_from_str(json);
+        let names: Vec<&str> = scripts.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "dev",
+                "start",
+                "build",
+                "test",
+                "lint",
+                "typecheck",
+                "codegen",
+                "format",
+                "storybook",
+            ]
+        );
+        assert_eq!(scripts[0].command, "vite");
+    }
+
+    #[test]
+    fn parses_react_project_into_build_tool_tree_with_runnable_scripts() {
+        let tmp = tempfile::tempdir().expect("create temp react project");
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{
+                "name": "react-dashboard",
+                "scripts": {
+                    "lint": "eslint .",
+                    "dev": "vite",
+                    "build": "vite build",
+                    "test": "vitest"
+                },
+                "dependencies": {
+                    "react": "^19.0.0"
+                }
+            }"#,
+        )
+        .expect("write package.json");
+        std::fs::write(tmp.path().join("pnpm-lock.yaml"), "").expect("write lockfile");
+
+        let project = parse_build_tool_project(tmp.path()).expect("Node project");
+        assert_eq!(project.tool, BuildToolKind::Node);
+        assert_eq!(project.name, "react-dashboard");
+
+        let scripts_section = project
+            .sections
+            .iter()
+            .find(|section| section.name == "Scripts")
+            .expect("Scripts section");
+        let script_names: Vec<&str> = scripts_section
+            .children
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect();
+        assert_eq!(script_names, ["dev", "build", "test", "lint"]);
+        assert!(scripts_section.children.iter().all(|node| node.runnable));
+
+        let cmd = build_tool_command(
+            tmp.path(),
+            BuildToolKind::Node,
+            "build",
+            &BuildCommandOptions::default(),
+        );
+        assert_eq!(cmd.program, Path::new("pnpm"));
+        assert_eq!(cmd.args, ["run", "build"]);
+    }
+
+    #[test]
+    fn build_node_script_launch_applies_package_manager_and_worktree_port_offset() {
+        // Vite + pnpm with offset 1 -> 5174 + PORT + `-- --port 5174`
+        let vite_dir = tempfile::tempdir().expect("vite dir");
+        std::fs::write(
+            vite_dir.path().join("package.json"),
+            r#"{"scripts":{"dev":"vite","build":"vite build"}}"#,
+        )
+        .expect("write vite package.json");
+        std::fs::write(vite_dir.path().join("pnpm-lock.yaml"), "").expect("write pnpm lock");
+
+        let vite_linked = build_node_script_launch(vite_dir.path(), "dev", Some("vite"), Some(1));
+        assert_eq!(vite_linked.command.program, Path::new("pnpm"));
+        assert_eq!(
+            vite_linked.command.args,
+            ["run", "dev", "--", "--port", "5174"]
+        );
+        assert_eq!(vite_linked.computed_port, Some(5174));
+        assert_eq!(
+            vite_linked.env.get("PORT").map(String::as_str),
+            Some("5174")
+        );
+
+        // Primary worktree (no offset) does not inject PORT or --port
+        let vite_primary = build_node_script_launch(vite_dir.path(), "dev", Some("vite"), None);
+        assert_eq!(vite_primary.command.args, ["run", "dev"]);
+        assert_eq!(vite_primary.computed_port, None);
+        assert!(!vite_primary.env.contains_key("PORT"));
+
+        // Non-dev script never gets PORT even with offset
+        let vite_build =
+            build_node_script_launch(vite_dir.path(), "build", Some("vite build"), Some(1));
+        assert_eq!(vite_build.command.args, ["run", "build"]);
+        assert_eq!(vite_build.computed_port, None);
+        assert!(!vite_build.env.contains_key("PORT"));
+
+        // Next.js + yarn with offset 1 -> 3001 + PORT + `--port 3001`
+        let next_dir = tempfile::tempdir().expect("next dir");
+        std::fs::write(
+            next_dir.path().join("package.json"),
+            r#"{"scripts":{"dev":"next dev"}}"#,
+        )
+        .expect("write next package.json");
+        std::fs::write(next_dir.path().join("yarn.lock"), "").expect("write yarn lock");
+
+        let next_linked =
+            build_node_script_launch(next_dir.path(), "dev", Some("next dev"), Some(1));
+        assert_eq!(next_linked.command.program, Path::new("yarn"));
+        assert_eq!(next_linked.command.args, ["run", "dev", "--port", "3001"]);
+        assert_eq!(next_linked.computed_port, Some(3001));
+        assert_eq!(
+            next_linked.env.get("PORT").map(String::as_str),
+            Some("3001")
+        );
+
+        // CRA + bun with offset 2 -> 3002 + PORT only (no --port flag)
+        let cra_dir = tempfile::tempdir().expect("cra dir");
+        std::fs::write(
+            cra_dir.path().join("package.json"),
+            r#"{"scripts":{"start":"react-scripts start"}}"#,
+        )
+        .expect("write cra package.json");
+        std::fs::write(cra_dir.path().join("bun.lock"), "").expect("write bun lock");
+
+        let cra_linked = build_node_script_launch(
+            cra_dir.path(),
+            "start",
+            Some("react-scripts start"),
+            Some(2),
+        );
+        assert_eq!(cra_linked.command.program, Path::new("bun"));
+        assert_eq!(cra_linked.command.args, ["run", "start"]);
+        assert_eq!(cra_linked.computed_port, Some(3002));
+        assert_eq!(cra_linked.env.get("PORT").map(String::as_str), Some("3002"));
+
+        // npm fallback with explicit Vite config file
+        let npm_dir = tempfile::tempdir().expect("npm dir");
+        std::fs::write(
+            npm_dir.path().join("package.json"),
+            r#"{"scripts":{"dev":"vite"}}"#,
+        )
+        .expect("write npm package.json");
+        let npm_linked = build_node_script_launch(npm_dir.path(), "dev", Some("vite"), Some(3));
+        assert_eq!(npm_linked.command.program, Path::new("npm"));
+        assert_eq!(
+            npm_linked.command.args,
+            ["run", "dev", "--", "--port", "5176"]
+        );
+        assert_eq!(npm_linked.computed_port, Some(5176));
+        assert_eq!(npm_linked.env.get("PORT").map(String::as_str), Some("5176"));
     }
 }

@@ -25,6 +25,7 @@ impl RunConfigKind {
             Self::GradleTask => "gradle_task",
             Self::MavenGoal => "maven_goal",
             Self::Junit => "junit",
+            Self::NodeScript => "node_script",
         }
     }
 
@@ -37,6 +38,7 @@ impl RunConfigKind {
             Self::GradleTask => "Gradle",
             Self::MavenGoal => "Maven",
             Self::Junit => "JUnit",
+            Self::NodeScript => "Node",
         }
     }
 }
@@ -55,6 +57,21 @@ impl RunConfiguration {
             env: BTreeMap::new(),
             working_dir: None,
             task: None,
+        }
+    }
+
+    /// Creates a Node.js / React `package.json` script run configuration.
+    #[must_use]
+    pub fn node_script(name: impl Into<String>, script: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind: RunConfigKind::NodeScript,
+            main_class: None,
+            args: Vec::new(),
+            vm_options: Vec::new(),
+            env: BTreeMap::new(),
+            working_dir: None,
+            task: Some(script.into()),
         }
     }
 

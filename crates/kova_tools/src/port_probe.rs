@@ -89,20 +89,39 @@ impl OutputPortMonitor {
     }
 }
 
-/// Strips ANSI CSI escape sequences (such as `\x1b[32m`) from process output before parsing.
+/// Strips ANSI CSI (`\x1b[...`) and OSC (`\x1b]...\x07` / `\x1b]...\x1b\\`) escape sequences
+/// from process output before parsing.
 #[must_use]
 pub fn strip_ansi_codes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for seq_ch in chars.by_ref() {
-                if ('@'..='~').contains(&seq_ch) {
-                    break;
+        if ch == '\x1b' {
+            match chars.peek() {
+                Some(&'[') => {
+                    chars.next();
+                    for seq_ch in chars.by_ref() {
+                        if ('@'..='~').contains(&seq_ch) {
+                            break;
+                        }
+                    }
+                    continue;
                 }
+                Some(&']') => {
+                    chars.next();
+                    while let Some(seq_ch) = chars.next() {
+                        if seq_ch == '\x07' {
+                            break;
+                        }
+                        if seq_ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
             }
-            continue;
         }
         out.push(ch);
     }
@@ -170,7 +189,7 @@ fn parse_local_url(line: &str) -> Option<ListeningEndpoint> {
                 .split_whitespace()
                 .next()
                 .unwrap_or_default()
-                .trim_end_matches([',', '.', ';', ')', ']', '"', '\'']);
+                .trim_end_matches([',', '.', ';', ')', ']', '"', '\'', '│', '┃', '|']);
             if let Some((host, port, path)) = split_host_port_path(token)
                 && is_local_bind_host(&host)
                 && port > 0
@@ -243,6 +262,9 @@ fn parse_generic_listener(line: &str) -> Option<ListeningEndpoint> {
         "bound to ",
         "serving on ",
         "started on port ",
+        "started server on ",
+        "running at ",
+        "running on ",
     ];
     for marker in markers {
         let Some(idx) = lower.find(marker) else {
@@ -374,6 +396,71 @@ mod tests {
 
         let generic = parse_listening_endpoint("App listening on port 4040").unwrap();
         assert_eq!(generic.port, 4040);
+    }
+
+    #[test]
+    fn parses_vite_nextjs_cra_webpack_parcel_and_astro_dev_server_logs() {
+        // Vite with nested ANSI color + bold codes around the port number
+        let vite_ansi = parse_listening_endpoint(
+            "\x1b[32m  ➜  \x1b[1mLocal:\x1b[22m   \x1b[36mhttp://localhost:\x1b[1m5173\x1b[22m/\x1b[39m",
+        )
+        .unwrap();
+        assert_eq!(vite_ansi.host, "localhost");
+        assert_eq!(vite_ansi.port, 5173);
+        assert_eq!(vite_ansi.open_url(), "http://localhost:5173");
+
+        // Vite on 127.0.0.1 with offset port
+        let vite_ip = parse_listening_endpoint("  ➜  Local:   http://127.0.0.1:5174/").unwrap();
+        assert_eq!(vite_ip.host, "127.0.0.1");
+        assert_eq!(vite_ip.port, 5174);
+
+        // OSC 8 terminal hyperlink
+        let osc = parse_listening_endpoint(
+            "\x1b]8;;http://localhost:5173/\x07http://localhost:5173/\x1b]8;;\x07",
+        )
+        .unwrap();
+        assert_eq!(osc.port, 5173);
+
+        // Next.js 14/15 format
+        let next_modern =
+            parse_listening_endpoint("\x1b[32m  - Local:        http://localhost:3000\x1b[0m")
+                .unwrap();
+        assert_eq!(next_modern.host, "localhost");
+        assert_eq!(next_modern.port, 3000);
+
+        // Next.js legacy format with url
+        let next_legacy = parse_listening_endpoint(
+            "ready - started server on 0.0.0.0:3000, url: http://localhost:3000",
+        )
+        .unwrap();
+        assert_eq!(next_legacy.port, 3000);
+        assert_eq!(next_legacy.open_url(), "http://localhost:3000");
+
+        // Next.js legacy format without url suffix
+        let next_host_only =
+            parse_listening_endpoint("ready - started server on 0.0.0.0:3001").unwrap();
+        assert_eq!(next_host_only.port, 3001);
+        assert_eq!(next_host_only.open_url(), "http://127.0.0.1:3001");
+
+        // Create React App
+        let cra = parse_listening_endpoint("  Local:            http://localhost:3000").unwrap();
+        assert_eq!(cra.port, 3000);
+
+        // Webpack Dev Server
+        let webpack = parse_listening_endpoint(
+            "<i> [webpack-dev-server] Project is running at http://localhost:8080/",
+        )
+        .unwrap();
+        assert_eq!(webpack.port, 8080);
+        assert_eq!(webpack.open_url(), "http://localhost:8080");
+
+        // Parcel
+        let parcel = parse_listening_endpoint("Server running at http://localhost:1234").unwrap();
+        assert_eq!(parcel.port, 1234);
+
+        // Astro
+        let astro = parse_listening_endpoint("┃ Local    http://localhost:4321/").unwrap();
+        assert_eq!(astro.port, 4321);
     }
 
     #[test]

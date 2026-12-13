@@ -328,18 +328,13 @@ pub fn build_test_command(
     }
 }
 
-/// Selects a Node package manager using the project lockfile, with npm as the default.
+/// Selects a Node package manager using the project lockfile or `packageManager` field, with `npm` as default.
 #[must_use]
 pub fn node_package_manager(project_root: &Path) -> PathBuf {
-    if project_root.join("pnpm-lock.yaml").is_file() {
-        PathBuf::from("pnpm")
-    } else if project_root.join("yarn.lock").is_file() {
-        PathBuf::from("yarn")
-    } else if project_root.join("bun.lock").is_file() || project_root.join("bun.lockb").is_file() {
-        PathBuf::from("bun")
-    } else {
-        PathBuf::from("npm")
-    }
+    let command = kova_core::NodePackageManager::detect(project_root)
+        .unwrap_or(kova_core::NodePackageManager::Npm)
+        .command_name();
+    PathBuf::from(command)
 }
 
 fn pubspec_uses_flutter(contents: &str) -> bool {
