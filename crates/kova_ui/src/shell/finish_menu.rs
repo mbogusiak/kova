@@ -23,7 +23,7 @@ use kova_core::{ProjectId, WorktreeId};
 
 use super::worktree_bar::{WorktreeBarItem, WorktreeHostCommand};
 use super::{Palette, WorkspaceShell};
-use crate::dock::focus::{TITLEBAR_HEIGHT_PX, WORKTREE_BAR_HEIGHT_PX};
+use crate::dock::focus::WORKTREE_BAR_HEIGHT_PX;
 use crate::theme::{KovaTheme, hsla_from_rgba};
 
 /// Action offered in the worktree `Finish` menu.
@@ -553,7 +553,7 @@ impl WorkspaceShell {
         let mut popover = div()
             .id("finish-menu-popover")
             .absolute()
-            .top(px(TITLEBAR_HEIGHT_PX + WORKTREE_BAR_HEIGHT_PX + 4.0))
+            .top(px(WORKTREE_BAR_HEIGHT_PX + 4.0))
             .right(px(12.0))
             .w(px(300.0))
             .p(px(8.0))

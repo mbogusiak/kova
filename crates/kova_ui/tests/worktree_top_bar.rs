@@ -20,9 +20,10 @@ use kova_ui::dock::{
 };
 use kova_ui::{
     BlockedQueueItem, BlockedQueueKeyOutcome, BlockedQueueModel, BlockedQueueSnapshot,
-    FinishActionKind, FinishMenuModel, FinishOutcome, NewTaskKeyOutcome, NewTaskWorktreeModal,
-    WorktreeAccentSlot, WorktreeAgentStatus, WorktreeBarItem, WorktreeBarSnapshot,
-    WorktreeHostCommand, WorktreeItemMenuAction, WorktreeTopBarModel,
+    FinishActionKind, FinishMenuModel, FinishOutcome, NewTaskField, NewTaskKeyOutcome,
+    NewTaskWorktreeModal, WorktreeAccentSlot, WorktreeAgentStatus, WorktreeBarItem,
+    WorktreeBarSnapshot, WorktreeHostCommand, WorktreeItemMenuAction, WorktreeTopBarModel,
+    resolve_new_task_project_id,
 };
 
 fn test_base_dir() -> &'static PathBuf {
@@ -95,13 +96,14 @@ fn geometry_reserves_44px_worktree_bar_and_never_wraps_to_second_row() {
     };
     let split = SplitTree::new(PaneId(1));
     let rects = compute_region_rects(1440.0, 900.0, &layout, &split, LayoutDensity::Islands, true);
-    let expected_top = TITLEBAR_HEIGHT_PX + WORKTREE_BAR_HEIGHT_PX;
+    let expected_top = WORKTREE_BAR_HEIGHT_PX;
+    assert!((TITLEBAR_HEIGHT_PX - WORKTREE_BAR_HEIGHT_PX).abs() < f32::EPSILON);
 
     for (region, rect) in &rects {
         if *region != FocusedRegion::BottomPanel {
             assert!(
                 (rect.y - expected_top).abs() < 0.01,
-                "region {region:?} top should start right below titlebar + 44px worktree bar"
+                "region {region:?} top should start right below unified 44px top context bar"
             );
         }
     }
@@ -518,4 +520,31 @@ fn blocked_queue_targets_exact_cross_project_triple_and_redacts_secrets() {
         })
     );
     assert_eq!(bar.current_project_id(), Some(&pid("proj-b")));
+}
+
+#[test]
+fn open_new_task_modal_resolves_project_id_from_project_root_before_active_worktree_is_set() {
+    let project_dir = std::env::temp_dir()
+        .join(format!("kova-new-task-fallback-{}", std::process::id()))
+        .join("fresh-project");
+    std::fs::create_dir_all(&project_dir).expect("create project dir");
+
+    // Even when neither worktree_bar nor active_worktree has been populated yet,
+    // `+ Task` must fall back to `project_root` so the modal always opens.
+    let resolved = resolve_new_task_project_id(None, None, Some(&project_dir));
+    assert!(
+        resolved.is_some(),
+        "expected ProjectId fallback from project_root when active_worktree is None"
+    );
+
+    let modal = NewTaskWorktreeModal::new(resolved.expect("project id"), Some("main".to_owned()));
+    assert_eq!(modal.base_ref, "main");
+    assert_eq!(modal.active_field, NewTaskField::Branch);
+
+    // Without any project open at all, returns None cleanly.
+    assert!(resolve_new_task_project_id(None, None, None).is_none());
+
+    drop(std::fs::remove_dir_all(
+        project_dir.parent().expect("parent"),
+    ));
 }

@@ -116,10 +116,9 @@ pub use worktree_bar::{
     FinishOperationResult, MAX_WORKTREE_PORT_OFFSET, NewTaskField, NewTaskKeyOutcome,
     NewTaskWorktreeModal, WorktreeAccentSlot, WorktreeAgentStatus, WorktreeBarItem,
     WorktreeBarLayoutMetrics, WorktreeBarSnapshot, WorktreeHostCommand, WorktreeHostSink,
-    WorktreeItemMenuAction, WorktreeTopBarModel,
+    WorktreeItemMenuAction, WorktreeTopBarModel, resolve_new_task_project_id,
 };
 
-use crate::app_menu::{OpenSettings, SearchEverywhere};
 use crate::controls::ControlPalette;
 use crate::database::add_source_modal::AddDataSourceModal;
 use crate::database::console::{
@@ -136,7 +135,7 @@ use crate::database::{
 };
 use crate::debugger::{DebugCommand, DebugCommandSink, DebugStateHandoffSink, DebuggerModel};
 use crate::dock::bottom_panel::BOTTOM_TAB_BAR_HEIGHT_PX;
-use crate::dock::focus::{STATUSBAR_HEIGHT_PX, TITLEBAR_HEIGHT_PX};
+use crate::dock::focus::STATUSBAR_HEIGHT_PX;
 use crate::dock::project_tree::{
     PROJECT_INDENT_PX, file_icon_kind_for, is_read_only_tree_path, lang_hint_for,
 };
@@ -150,9 +149,8 @@ use crate::dock::{
     ProjectRailModel, ProjectRailTooltip, ProjectTreeModel, PullMainState, SplitAxis, SplitTree,
     StatusBarContextSnapshot, StatusBarPortState, StatusBarState, StructureModel,
     TabBarRunWidgetModel, TabGroupModel, TabId, TabItem, ToolStripeTooltip, TreeActivation,
-    VimModeBadge, format_breadcrumb_label, render_add_project_icon, render_build_hammer_icon,
-    render_file_icon, render_kova_brand_icon, render_project_tile, render_run_play_icon,
-    render_run_tests_icon, render_stop_icon, render_tool_icon, stripe_icon_color,
+    VimModeBadge, format_breadcrumb_label, render_add_project_icon, render_file_icon,
+    render_project_tile, render_tool_icon, stripe_icon_color,
 };
 use crate::document::{
     CompletionSink, DefinitionOutcome, DefinitionRequest, DefinitionSink, DefinitionTargetKind,
@@ -918,8 +916,6 @@ pub struct WorkspaceShell {
     project_dock_hovered: bool,
     /// Headless state of the 48 px Project Rail (`KOVA-096`).
     project_rail: ProjectRailModel,
-    /// Whether the project top-bar *Build* dropdown menu is open (`KOVA-096`).
-    build_menu_open: bool,
     /// Inline `+` (*New File / New Folder*) modal state and bounds (`KOVA-055`).
     new_item_modal: NewProjectItemModal,
     /// Whether the `Project` header `Options (⋮)` popover is open (`KOVA-055`).
@@ -1080,7 +1076,11 @@ impl WorkspaceShell {
             finish_menu: FinishMenuModel::new(),
             new_task_modal: None,
             worktree_host_sink: None,
-            mini_herdr: crate::mini_herdr::MiniHerdrPanelModel::new(),
+            mini_herdr: {
+                let mut model = crate::mini_herdr::MiniHerdrPanelModel::new();
+                model.set_open(true);
+                model
+            },
             mini_herdr_host_sink: None,
             batch_review: crate::git::BatchReviewStore::new(),
             batch_review_host_sink: None,
@@ -1179,7 +1179,6 @@ impl WorkspaceShell {
             refactor_origin: None,
             project_dock_hovered: false,
             project_rail: ProjectRailModel::default(),
-            build_menu_open: false,
             new_item_modal: NewProjectItemModal::default(),
             project_options_open: false,
             project_options_bounds: Rc::new(Cell::new(None)),
@@ -1289,7 +1288,6 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.build_menu_open = false;
         self.build_tools.reload(self.project.root_owned());
         let pane_id = self.active_pane;
         if let Some(pane) = self.panes.get_mut(&pane_id) {
@@ -7094,373 +7092,6 @@ impl WorkspaceShell {
             || self.debugger.status().is_active()
     }
 
-    fn render_titlebar_run_controls(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
-        let building = matches!(
-            self.bottom_panel.build_status(),
-            BuildRunStatus::Running { .. }
-        );
-        let any_running = self.is_any_run_active();
-        let target_label = self.titlebar_run_label();
-
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .id("titlebar-build-menu")
-                    .h(px(22.0))
-                    .px(px(7.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(if building || self.build_menu_open {
-                        p.border_focus
-                    } else {
-                        p.border_island
-                    })
-                    .bg(if building || self.build_menu_open {
-                        p.active
-                    } else {
-                        p.island
-                    })
-                    .cursor_pointer()
-                    .hover(|style| style.bg(p.hover).border_color(p.text_muted))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                        this.build_menu_open = !this.build_menu_open;
-                        cx.notify();
-                    }))
-                    .child(render_build_hammer_icon(if building {
-                        p.border_focus
-                    } else {
-                        p.text_secondary
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(p.text_secondary)
-                            .child("Build ▾"),
-                    ),
-            )
-            .child(
-                div()
-                    .id("titlebar-run-target")
-                    .h(px(22.0))
-                    .px(px(9.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(p.border_island)
-                    .bg(p.island)
-                    .text_size(px(12.0))
-                    .text_color(p.text_primary)
-                    .child(target_label),
-            )
-            .child(
-                div()
-                    .id("titlebar-run")
-                    .h(px(22.0))
-                    .px(px(7.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(p.border_island)
-                    .bg(p.island)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(p.hover).border_color(p.text_muted))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                        this.run_last_action(cx);
-                    }))
-                    .child(render_run_play_icon(p.run_icon)),
-            )
-            .child(Self::render_titlebar_tests_and_stop(p, any_running, cx))
-    }
-
-    fn render_titlebar_tests_and_stop(
-        p: Palette,
-        any_running: bool,
-        cx: &Context<'_, Self>,
-    ) -> Div {
-        let pill = |text: String, bg: Hsla, fg: Hsla| {
-            div()
-                .h(px(22.0))
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(p.border_island)
-                .bg(bg)
-                .text_size(px(12.0))
-                .text_color(fg)
-                .child(text)
-        };
-
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .id("titlebar-run-all-tests")
-                    .h(px(22.0))
-                    .px(px(7.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(p.border_island)
-                    .bg(p.island)
-                    .text_size(px(11.5))
-                    .text_color(p.text_secondary)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(p.hover).border_color(p.text_muted))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                        this.run_all_tests_action(cx);
-                    }))
-                    .child(render_run_tests_icon(p.run_icon))
-                    .child("Tests"),
-            )
-            .child(
-                div()
-                    .id("titlebar-stop")
-                    .h(px(22.0))
-                    .px(px(7.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(if any_running {
-                        p.error
-                    } else {
-                        p.border_island
-                    })
-                    .bg(p.island)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(p.hover))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                        this.stop_active_run_action(cx);
-                    }))
-                    .child(render_stop_icon(if any_running {
-                        p.error
-                    } else {
-                        p.text_muted
-                    })),
-            )
-            .child(pill("Islands".to_owned(), p.island, p.text_secondary))
-            .child(
-                pill("⚙  ⌘,".to_owned(), p.island, p.text_muted)
-                    .id("titlebar-settings")
-                    .cursor_pointer()
-                    .hover(|style| style.border_color(p.text_muted))
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(OpenSettings), cx);
-                    }),
-            )
-    }
-
-    #[allow(
-        clippy::too_many_lines,
-        reason = "single GPUI element tree for the titlebar pills and search field"
-    )]
-    fn render_titlebar(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
-        let pill = |text: String, bg: Hsla, fg: Hsla| {
-            div()
-                .h(px(22.0))
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(p.border_island)
-                .bg(bg)
-                .text_size(px(12.0))
-                .text_color(fg)
-                .child(text)
-        };
-        let branch = format!("⎇ {}", self.status_bar.git_branch);
-
-        div()
-            .h(px(TITLEBAR_HEIGHT_PX))
-            .w_full()
-            .pl(px(TITLEBAR_LEFT_PADDING_PX))
-            .pr(px(self.focus_tiling.density().outer_margin_px()))
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id("titlebar-brand")
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .pr(px(2.0))
-                            .child(render_kova_brand_icon())
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_secondary)
-                                    .child("Kova"),
-                            ),
-                    )
-                    .child({
-                        // Project pill: toggles the `Recent Projects` dropdown (`KOVA-065`).
-                        let pill_bounds = Rc::clone(&self.project_pill_bounds);
-                        let open = self.project_dropdown.is_some();
-                        let pill_bg = if open { p.hover } else { p.island };
-                        pill(self.project.name().to_owned(), pill_bg, p.text_primary)
-                            .relative()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(div().text_color(p.text_muted).child("▾"))
-                            .child(
-                                gpui::canvas(
-                                    move |bounds, _, _| pill_bounds.set(Some(bounds)),
-                                    |_, (), _, _| {},
-                                )
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .size_full(),
-                            )
-                            .id("titlebar-open-project")
-                            .cursor_pointer()
-                            .hover(|style| style.border_color(p.text_muted))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.toggle_project_dropdown(window, cx);
-                            }))
-                    })
-                    .child(
-                        pill(branch, p.island, p.text_secondary)
-                            .child(div().text_color(p.text_muted).child("▾"))
-                            .id("titlebar-git-branch")
-                            .cursor_pointer()
-                            .hover(|style| style.border_color(p.text_muted))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.toggle_branches_popup(window, cx);
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .id("titlebar-search-everywhere")
-                    .w(px(320.0))
-                    .h(px(24.0))
-                    .px(px(12.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(p.border_island)
-                    .bg(p.input)
-                    .text_size(px(12.0))
-                    .cursor_pointer()
-                    .hover(|style| style.border_color(p.text_muted))
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(SearchEverywhere), cx);
-                    })
-                    .child(div().text_color(p.text_muted).child("⌕  Search Everywhere"))
-                    .child(div().text_color(p.text_muted).child("⇧⇧")),
-            )
-            .child(self.render_titlebar_run_controls(p, cx))
-    }
-
-    /// Renders the top-bar *Build* dropdown popover exposing *Build Project* and
-    /// *Maven / Gradle `BuildTools`* (`KOVA-096`).
-    fn render_build_menu_overlay(&self, p: Palette, cx: &Context<'_, Self>) -> Option<Div> {
-        if !self.build_menu_open {
-            return None;
-        }
-        let elevated = hsla_from_rgba(cx.global::<KovaTheme>().surfaces().elevated);
-        let strong_border = hsla_from_rgba(cx.global::<KovaTheme>().borders().strong);
-        let item_row = |id: &'static str, label: &'static str, hint: &'static str| {
-            div()
-                .id(id)
-                .h(px(26.0))
-                .px(px(10.0))
-                .rounded(px(5.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .cursor_pointer()
-                .text_size(px(11.0))
-                .text_color(p.text_primary)
-                .hover(move |s| s.bg(p.hover))
-                .child(label)
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(p.text_muted)
-                        .child(hint),
-                )
-        };
-        Some(
-            div()
-                .absolute()
-                .top(px(TITLEBAR_HEIGHT_PX + 2.0))
-                .right(px(160.0))
-                .w(px(230.0))
-                .p(px(4.0))
-                .rounded(px(8.0))
-                .bg(elevated)
-                .border_1()
-                .border_color(strong_border)
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    item_row(
-                        "build-menu-build-project",
-                        "Build Project",
-                        if cfg!(target_os = "macos") {
-                            "⌘F9"
-                        } else {
-                            "Ctrl+F9"
-                        },
-                    )
-                    .on_click(cx.listener(
-                        |this, _: &ClickEvent, _window, cx| {
-                            this.build_menu_open = false;
-                            this.build_project_action(cx);
-                        },
-                    )),
-                )
-                .child(
-                    item_row(
-                        "build-menu-open-build-tools",
-                        BUILD_TOOLS_ACTION_TITLE,
-                        "Center Tab",
-                    )
-                    .on_click(cx.listener(
-                        |this, _: &ClickEvent, window, cx| {
-                            this.open_build_tools_in_center_host(
-                                BuildToolsEntryPoint::TopBarBuildMenu,
-                                window,
-                                cx,
-                            );
-                        },
-                    )),
-                ),
-        )
-    }
-
     #[allow(
         clippy::too_many_lines,
         reason = "renders the 48 px Project Rail: upper 28 px SVG project tiles + Add Project, lower Files/Git/DB mode island"
@@ -7506,15 +7137,9 @@ impl WorkspaceShell {
                         let tip = ProjectRailTooltip::new(&tooltip_entry, cx.global::<KovaTheme>());
                         cx.new(|_| tip).into()
                     })
-                    .on_click(cx.listener(move |_this, _: &ClickEvent, window, cx| {
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if !is_active {
-                            let path = target_path.clone();
-                            window.defer(cx, move |window, cx| {
-                                window.dispatch_action(
-                                    Box::new(crate::app_menu::OpenRecentProject { path }),
-                                    cx,
-                                );
-                            });
+                            this.switch_project_from_rail(target_path.clone(), window, cx);
                         }
                     }));
                 if is_active {
@@ -9379,16 +9004,20 @@ impl WorkspaceShell {
         let stripes = !self.focus_tiling.hides_stripes();
         let mut center = div()
             .flex_1()
+            .flex_shrink()
             .h_full()
-            .min_w(px(0.0))
+            .min_w(px(320.0))
             .min_h(px(0.0))
+            .overflow_hidden()
             .flex()
             .flex_col()
             .child(
                 div()
                     .flex_1()
                     .w_full()
+                    .min_w(px(0.0))
                     .min_h(px(0.0))
+                    .overflow_hidden()
                     .flex()
                     .gap(px(gap))
                     .child(self.render_split(&self.split_tree, p, cx))
@@ -9406,7 +9035,14 @@ impl WorkspaceShell {
                 .child(bottom);
         }
 
-        let mut row = div().flex_1().w_full().min_h(px(0.0)).flex().flex_row();
+        let mut row = div()
+            .flex_1()
+            .w_full()
+            .min_h(px(0.0))
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .flex()
+            .flex_row();
         if stripes {
             row = row
                 .child(self.render_project_rail(p, cx))
@@ -9475,23 +9111,24 @@ impl Render for WorkspaceShell {
         let mut workspace = div()
             .flex_1()
             .w_full()
+            .min_w(px(0.0))
             .min_h(px(0.0))
+            .overflow_hidden()
             .flex()
             .flex_col()
             .px(px(density.outer_margin_px()))
-            .pb(px(density.outer_margin_px()))
+            .pt(px(density.island_gap_px()))
+            .pb(px(density.island_gap_px()))
             .gap(px(density.island_gap_px()));
         if let Some(banner) = self.render_update_banner_view(cx) {
             workspace = workspace.child(banner);
         }
         workspace = workspace.child(self.render_workspace(p, cx));
-        if self.show_status_bar {
-            workspace = workspace.child(self.render_statusbar(p, cx));
-        }
 
-        let root = div()
+        let mut root = div()
             .relative()
             .size_full()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .font_family("Inter")
@@ -9529,9 +9166,11 @@ impl Render for WorkspaceShell {
                 this.close_context_menu(cx);
             }))
             .capture_any_mouse_down(cx.listener(Self::handle_capture_any_mouse_down))
-            .child(self.render_titlebar(p, cx))
             .child(self.render_worktree_bar(p, cx))
             .child(workspace);
+        if self.show_status_bar {
+            root = root.child(self.render_statusbar(p, cx));
+        }
         self.attach_overlays(root, p, settings_overlay, cx)
     }
 }
@@ -9553,10 +9192,6 @@ impl WorkspaceShell {
         self.handle_project_overlay_outside_click(event, window, cx);
         self.handle_worktree_bar_outside_click(event, cx);
         self.close_tab_bar_run_dropdown();
-        if self.build_menu_open {
-            self.build_menu_open = false;
-            cx.notify();
-        }
     }
     fn attach_overlays(
         &self,
@@ -9594,10 +9229,6 @@ impl WorkspaceShell {
             None => root,
         };
         let root = match self.render_project_dropdown_overlay(p, cx) {
-            Some(overlay) => root.child(overlay),
-            None => root,
-        };
-        let root = match self.render_build_menu_overlay(p, cx) {
             Some(overlay) => root.child(overlay),
             None => root,
         };

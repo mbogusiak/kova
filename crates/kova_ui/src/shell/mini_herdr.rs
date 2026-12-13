@@ -25,8 +25,12 @@ use crate::mini_herdr::{
     resolve_path_and_line_in_worktree,
 };
 
-/// Default width of the right Mini-Herdr panel in logical pixels when opened.
-const MINI_HERDR_MIN_WIDTH_PX: f32 = 320.0;
+/// Minimum width of the right Mini-Herdr panel in logical pixels (`300 px`).
+const MINI_HERDR_MIN_WIDTH_PX: f32 = 300.0;
+/// Default width of the right Mini-Herdr panel in logical pixels (`340 px`).
+const MINI_HERDR_DEFAULT_WIDTH_PX: f32 = 340.0;
+/// Maximum width of the right Mini-Herdr panel in logical pixels (`440 px`).
+const MINI_HERDR_MAX_WIDTH_PX: f32 = 440.0;
 /// Maximum number of visible ANSI lines rendered per pane slice.
 const MINI_HERDR_VISIBLE_LINES: usize = 80;
 
@@ -217,8 +221,15 @@ impl WorkspaceShell {
         if !self.mini_herdr.is_open() {
             return None;
         }
-        let width = self.dock_layout.right_width.max(MINI_HERDR_MIN_WIDTH_PX);
+        let width = if self.dock_layout.right_width < MINI_HERDR_MIN_WIDTH_PX {
+            MINI_HERDR_DEFAULT_WIDTH_PX
+        } else {
+            self.dock_layout
+                .right_width
+                .clamp(MINI_HERDR_MIN_WIDTH_PX, MINI_HERDR_MAX_WIDTH_PX)
+        };
         let state = self.mini_herdr.active_state();
+        let terminal_bg = p.input;
 
         let island = self
             .island(FocusedRegion::StructureDock, p)
@@ -226,6 +237,7 @@ impl WorkspaceShell {
             .w(px(width))
             .h_full()
             .flex_none()
+            .overflow_hidden()
             .relative()
             .flex()
             .flex_col()
@@ -239,9 +251,15 @@ impl WorkspaceShell {
         let header = Self::render_mini_herdr_header(state, p, cx);
         let body = if let Some(wt_state) = state {
             Self::render_mini_herdr_body(wt_state, p, cx)
+                .bg(terminal_bg)
+                .overflow_hidden()
         } else {
             div()
                 .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .bg(terminal_bg)
                 .flex()
                 .items_center()
                 .justify_center()
