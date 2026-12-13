@@ -55,6 +55,29 @@ pub fn parse_code_language(language: Option<&str>) -> Option<SyntaxLanguage> {
         Some(SyntaxLanguage::Kotlin)
     } else if raw.eq_ignore_ascii_case("dart") {
         Some(SyntaxLanguage::Dart)
+    } else if raw.eq_ignore_ascii_case("javascript")
+        || raw.eq_ignore_ascii_case("js")
+        || raw.eq_ignore_ascii_case("jsx")
+        || raw.eq_ignore_ascii_case("mjs")
+        || raw.eq_ignore_ascii_case("cjs")
+    {
+        Some(SyntaxLanguage::JavaScript)
+    } else if raw.eq_ignore_ascii_case("typescript")
+        || raw.eq_ignore_ascii_case("ts")
+        || raw.eq_ignore_ascii_case("tsx")
+    {
+        Some(SyntaxLanguage::TypeScript)
+    } else if raw.eq_ignore_ascii_case("css")
+        || raw.eq_ignore_ascii_case("scss")
+        || raw.eq_ignore_ascii_case("sass")
+        || raw.eq_ignore_ascii_case("less")
+    {
+        Some(SyntaxLanguage::Css)
+    } else if raw.eq_ignore_ascii_case("html")
+        || raw.eq_ignore_ascii_case("htm")
+        || raw.eq_ignore_ascii_case("svg")
+    {
+        Some(SyntaxLanguage::Html)
     } else if raw.eq_ignore_ascii_case("http") || raw.eq_ignore_ascii_case("rest") {
         Some(SyntaxLanguage::Http)
     } else if raw.eq_ignore_ascii_case("toml") {
@@ -383,6 +406,19 @@ mod tests {
         assert_eq!(parse_code_language(Some("DDL")), Some(SyntaxLanguage::Sql));
         assert_eq!(parse_code_language(Some("psql")), Some(SyntaxLanguage::Sql));
         assert_eq!(parse_code_language(Some("HQL")), Some(SyntaxLanguage::Sql));
+        assert_eq!(
+            parse_code_language(Some("tsx")),
+            Some(SyntaxLanguage::TypeScript)
+        );
+        assert_eq!(
+            parse_code_language(Some("jsx")),
+            Some(SyntaxLanguage::JavaScript)
+        );
+        assert_eq!(parse_code_language(Some("scss")), Some(SyntaxLanguage::Css));
+        assert_eq!(
+            parse_code_language(Some("html")),
+            Some(SyntaxLanguage::Html)
+        );
         assert_eq!(parse_code_language(Some("plaintext")), None);
         assert_eq!(parse_code_language(None), None);
     }

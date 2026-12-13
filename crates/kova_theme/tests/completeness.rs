@@ -316,6 +316,22 @@ fn captures_resolve_for_yaml_xml_and_groovy() {
         ("@type", SyntaxTokenKind::Type),
     ] {
         assert_eq!(resolve_capture(SyntaxLanguage::Xml, capture), Some(kind));
+        assert_eq!(resolve_capture(SyntaxLanguage::Html, capture), Some(kind));
+    }
+
+    for lang in [SyntaxLanguage::JavaScript, SyntaxLanguage::TypeScript] {
+        assert_eq!(
+            resolve_capture(lang, "@tag"),
+            Some(SyntaxTokenKind::Keyword)
+        );
+        assert_eq!(
+            resolve_capture(lang, "@tag.attribute"),
+            Some(SyntaxTokenKind::Property)
+        );
+        assert_eq!(
+            resolve_capture(lang, "@tag.delimiter"),
+            Some(SyntaxTokenKind::Punctuation)
+        );
     }
 
     for (capture, kind) in [

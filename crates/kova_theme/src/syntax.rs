@@ -1,4 +1,4 @@
-//! Syntax highlight tokens and capture resolution for Java, Kotlin, HTTP, TOML, JSON, YAML, XML, Groovy, and SQL.
+//! Syntax highlight tokens and capture resolution for Java, Kotlin, HTTP, TOML, JSON, YAML, XML, Groovy, SQL, JavaScript, TypeScript, Dart, CSS, and HTML.
 
 use std::fmt;
 
@@ -299,6 +299,10 @@ pub enum SyntaxLanguage {
     TypeScript,
     /// Dart source files (`.dart`), highlighted by the built-in lexical scanner.
     Dart,
+    /// CSS, SCSS, Sass, and Less stylesheets (`.css`, `.scss`, `.sass`, `.less`), highlighted by the built-in lexical scanner.
+    Css,
+    /// HTML and SVG markup files (`.html`, `.htm`, `.svg`), highlighted by the built-in lexical scanner.
+    Html,
 }
 
 /// Resolves a Tree-sitter capture name (with or without leading `@`) into an Aether [`SyntaxTokenKind`].
@@ -342,13 +346,32 @@ fn resolve_language_specific(language: SyntaxLanguage, capture: &str) -> Option<
             Some(SyntaxTokenKind::HttpStatus)
         }
         (SyntaxLanguage::Toml | SyntaxLanguage::Json | SyntaxLanguage::Yaml, "label")
-        | (SyntaxLanguage::Xml, "tag.attribute") => Some(SyntaxTokenKind::Property),
+        | (
+            SyntaxLanguage::Xml
+            | SyntaxLanguage::Html
+            | SyntaxLanguage::JavaScript
+            | SyntaxLanguage::TypeScript,
+            "tag.attribute",
+        ) => Some(SyntaxTokenKind::Property),
         (SyntaxLanguage::Yaml, "string.special") => Some(SyntaxTokenKind::Constant),
-        (SyntaxLanguage::Xml, "tag") => Some(SyntaxTokenKind::Keyword),
-        (SyntaxLanguage::Xml, "tag.delimiter") => Some(SyntaxTokenKind::Punctuation),
-        (SyntaxLanguage::Xml, "constant.character" | "string.special.symbol") => {
-            Some(SyntaxTokenKind::StringEscape)
-        }
+        (
+            SyntaxLanguage::Xml
+            | SyntaxLanguage::Html
+            | SyntaxLanguage::JavaScript
+            | SyntaxLanguage::TypeScript,
+            "tag",
+        ) => Some(SyntaxTokenKind::Keyword),
+        (
+            SyntaxLanguage::Xml
+            | SyntaxLanguage::Html
+            | SyntaxLanguage::JavaScript
+            | SyntaxLanguage::TypeScript,
+            "tag.delimiter",
+        ) => Some(SyntaxTokenKind::Punctuation),
+        (
+            SyntaxLanguage::Xml | SyntaxLanguage::Html,
+            "constant.character" | "string.special.symbol",
+        ) => Some(SyntaxTokenKind::StringEscape),
         _ => None,
     }
 }

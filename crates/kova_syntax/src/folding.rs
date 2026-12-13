@@ -254,7 +254,15 @@ fn find_brace_body_start(node: tree_sitter::Node<'_>, snapshot: &BufferSnapshot)
         }
         if matches!(
             child.kind(),
-            "block" | "constructor_body" | "function_body" | "class_body" | "switch_block"
+            "block"
+                | "constructor_body"
+                | "function_body"
+                | "class_body"
+                | "switch_block"
+                | "statement_block"
+                | "interface_body"
+                | "object_type"
+                | "enum_body"
         ) {
             let mut inner = child.walk();
             for grandchild in child.children(&mut inner) {
@@ -282,6 +290,7 @@ fn collect_import_folds(tree: &SyntaxTree, snapshot: &BufferSnapshot, out: &mut 
     let import_kind = match tree.language() {
         SyntaxLanguage::Java => "import_declaration",
         SyntaxLanguage::Kotlin => "import",
+        SyntaxLanguage::JavaScript | SyntaxLanguage::TypeScript => "import_statement",
         _ => return,
     };
 
@@ -335,7 +344,7 @@ fn collect_import_folds(tree: &SyntaxTree, snapshot: &BufferSnapshot, out: &mut 
                 import_count += 1;
             }
         } else if run_start.is_some()
-            && kind == "line_comment"
+            && matches!(kind, "line_comment" | "comment")
             && parse_region_marker(&read_byte_range_text(child.byte_range(), snapshot)).is_none()
         {
             // Non-region line comments between import statements do not split an import group,
