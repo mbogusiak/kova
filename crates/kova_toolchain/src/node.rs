@@ -27,6 +27,101 @@ pub const MAX_MONOREPO_PARENT_LEVELS: usize = 3;
 const TS_LANGUAGE_SERVER_BIN: &str = "typescript-language-server";
 const NODE_BIN: &str = "node";
 const NPM_BIN: &str = "npm";
+const BIOME_BIN: &str = "biome";
+const PRETTIER_BIN: &str = "prettier";
+const ESLINT_BIN: &str = "eslint";
+
+const BIOME_CONFIG_FILES: &[&str] = &["biome.json", "biome.jsonc"];
+
+const PRETTIER_CONFIG_FILES: &[&str] = &[
+    ".prettierrc",
+    ".prettierrc.json",
+    ".prettierrc.yml",
+    ".prettierrc.yaml",
+    ".prettierrc.js",
+    ".prettierrc.cjs",
+    ".prettierrc.mjs",
+    "prettier.config.js",
+    "prettier.config.cjs",
+    "prettier.config.mjs",
+    "prettier.config.ts",
+    "prettier.config.mts",
+    "prettier.config.cts",
+];
+
+const ESLINT_CONFIG_FILES: &[&str] = &[
+    "eslint.config.js",
+    "eslint.config.mjs",
+    "eslint.config.cjs",
+    "eslint.config.ts",
+    "eslint.config.mts",
+    "eslint.config.cts",
+    ".eslintrc",
+    ".eslintrc.js",
+    ".eslintrc.cjs",
+    ".eslintrc.yaml",
+    ".eslintrc.yml",
+    ".eslintrc.json",
+];
+
+/// Supported JavaScript/TypeScript project formatter and linter tools (`KOVA-129`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NodeJsToolKind {
+    /// Biome (`biome.json` / `biome.jsonc` + `node_modules/.bin/biome`).
+    Biome,
+    /// Prettier (`.prettierrc*` / `prettier.config.*` / `package.json#prettier` + `node_modules/.bin/prettier`).
+    Prettier,
+    /// `ESLint` (`eslint.config.*` / `.eslintrc*` / `package.json#eslintConfig` + `node_modules/.bin/eslint`).
+    Eslint,
+}
+
+impl NodeJsToolKind {
+    /// Executable name in `node_modules/.bin`.
+    #[must_use]
+    pub const fn binary_name(self) -> &'static str {
+        match self {
+            Self::Biome => BIOME_BIN,
+            Self::Prettier => PRETTIER_BIN,
+            Self::Eslint => ESLINT_BIN,
+        }
+    }
+
+    /// Human-readable display name for UI labels and notices.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Biome => "Biome",
+            Self::Prettier => "Prettier",
+            Self::Eslint => "ESLint",
+        }
+    }
+}
+
+/// Resolved local JS/TS tool binary, configuration file, and augmented `PATH` (`KOVA-129`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredJsTool {
+    /// Which tool was discovered.
+    pub kind: NodeJsToolKind,
+    /// Absolute path to the local `node_modules/.bin/<tool>` executable.
+    pub binary: PathBuf,
+    /// Path to the discovered configuration file (or `package.json` when configured inline).
+    pub config_path: PathBuf,
+    /// Directory containing `config_path` (used as working directory when invoking the tool).
+    pub config_dir: PathBuf,
+    /// Deduplicated `PATH` containing discovered Node bin dirs so `#!/usr/bin/env node` resolves.
+    pub augmented_path: OsString,
+}
+
+/// Discovered Biome, Prettier, and `ESLint` installations for a JS/TS project (`KOVA-129`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JsProjectTools {
+    /// Local Biome installation, if both config and `node_modules/.bin/biome` exist.
+    pub biome: Option<DiscoveredJsTool>,
+    /// Local Prettier installation, if both config and `node_modules/.bin/prettier` exist.
+    pub prettier: Option<DiscoveredJsTool>,
+    /// Local `ESLint` installation, if both config and `node_modules/.bin/eslint` exist.
+    pub eslint: Option<DiscoveredJsTool>,
+}
 
 static OMAKASE_TS_LSP_INSTALL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -358,6 +453,143 @@ async fn ensure_omakase_ts_language_server_in_dirs(
                 .to_string(),
         }
     })
+}
+
+/// Builds a deduplicated `PATH` containing discovered Node/npm binary directories (Volta, fnm,
+/// nvm, asdf, mise, Homebrew, plus the current `PATH`) with the resolved `node` directory placed
+/// first so `#!/usr/bin/env node` resolves when launched from `Kova.app` (`KOVA-129`).
+#[must_use]
+pub fn build_node_tool_path(extra_bin_dirs: &[PathBuf]) -> OsString {
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let base_path = std::env::var_os("PATH");
+    build_node_tool_path_with_env(extra_bin_dirs, home.as_deref(), base_path.as_deref())
+}
+
+/// Deterministic, environment-injectable variant of [`build_node_tool_path`] for tests (`KOVA-129`).
+#[must_use]
+pub fn build_node_tool_path_with_env(
+    extra_bin_dirs: &[PathBuf],
+    home: Option<&Path>,
+    base_path: Option<&OsStr>,
+) -> OsString {
+    let search_dirs = combined_node_bin_dirs(extra_bin_dirs, home, base_path);
+    let node_bin_dir = find_bin_dir_for_executable(&search_dirs, NODE_BIN);
+    build_node_augmented_path(node_bin_dir.as_deref(), &search_dirs)
+}
+
+/// Locates `node_modules/.bin/<bin_name>` in `project_root` or up to
+/// [`MAX_MONOREPO_PARENT_LEVELS`] enclosing parent directories, skipping any path inside
+/// `node_modules` (`KOVA-129`).
+#[must_use]
+pub fn discover_local_node_bin(project_root: &Path, bin_name: &str) -> Option<PathBuf> {
+    for dir in candidate_monorepo_dirs(project_root) {
+        let bin_dir = dir.join("node_modules").join(".bin");
+        if let Some(program) = find_executable_in_dir(&bin_dir, bin_name) {
+            return Some(program);
+        }
+    }
+    None
+}
+
+/// Discovers project- or monorepo-local Biome, Prettier, and `ESLint` installations (`KOVA-129`).
+///
+/// Each tool is reported only when both its configuration (file or `package.json` field) and its
+/// local `node_modules/.bin/<tool>` executable exist within `project_root` or up to
+/// [`MAX_MONOREPO_PARENT_LEVELS`] parent directories (skipping `node_modules` ancestors).
+#[must_use]
+pub fn discover_js_project_tools(project_root: &Path) -> JsProjectTools {
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let base_path = std::env::var_os("PATH");
+    discover_js_project_tools_with_env(project_root, &[], home.as_deref(), base_path.as_deref())
+}
+
+/// Deterministic, environment-injectable variant of [`discover_js_project_tools`] for tests
+/// (`KOVA-129`).
+#[must_use]
+pub fn discover_js_project_tools_with_env(
+    project_root: &Path,
+    extra_bin_dirs: &[PathBuf],
+    home: Option<&Path>,
+    base_path: Option<&OsStr>,
+) -> JsProjectTools {
+    let augmented_path = build_node_tool_path_with_env(extra_bin_dirs, home, base_path);
+    JsProjectTools {
+        biome: discover_single_js_tool(project_root, NodeJsToolKind::Biome, &augmented_path),
+        prettier: discover_single_js_tool(project_root, NodeJsToolKind::Prettier, &augmented_path),
+        eslint: discover_single_js_tool(project_root, NodeJsToolKind::Eslint, &augmented_path),
+    }
+}
+
+fn discover_single_js_tool(
+    project_root: &Path,
+    kind: NodeJsToolKind,
+    augmented_path: &OsStr,
+) -> Option<DiscoveredJsTool> {
+    let config_path = discover_js_tool_config(project_root, kind)?;
+    let binary = discover_local_node_bin(project_root, kind.binary_name())?;
+    let config_dir = config_path
+        .parent()
+        .map_or_else(|| project_root.to_path_buf(), Path::to_path_buf);
+    Some(DiscoveredJsTool {
+        kind,
+        binary,
+        config_path,
+        config_dir,
+        augmented_path: augmented_path.to_os_string(),
+    })
+}
+
+fn discover_js_tool_config(project_root: &Path, kind: NodeJsToolKind) -> Option<PathBuf> {
+    let (config_files, package_json_key): (&[&str], Option<&str>) = match kind {
+        NodeJsToolKind::Biome => (BIOME_CONFIG_FILES, None),
+        NodeJsToolKind::Prettier => (PRETTIER_CONFIG_FILES, Some("prettier")),
+        NodeJsToolKind::Eslint => (ESLINT_CONFIG_FILES, Some("eslintConfig")),
+    };
+
+    for dir in candidate_monorepo_dirs(project_root) {
+        for name in config_files {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if let Some(key) = package_json_key {
+            let package_json = dir.join("package.json");
+            if package_json_has_key(&package_json, key) {
+                return Some(package_json);
+            }
+        }
+    }
+    None
+}
+
+fn candidate_monorepo_dirs(project_root: &Path) -> Vec<&Path> {
+    project_root
+        .ancestors()
+        .take(MAX_MONOREPO_PARENT_LEVELS + 1)
+        .filter(|dir| {
+            !dir.as_os_str().is_empty()
+                && !dir
+                    .components()
+                    .any(|component| component.as_os_str() == "node_modules")
+        })
+        .collect()
+}
+
+fn package_json_has_key(package_json: &Path, key: &str) -> bool {
+    let Ok(contents) = fs::read_to_string(package_json) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&contents) else {
+        return false;
+    };
+    parsed
+        .as_object()
+        .is_some_and(|object| object.get(key).is_some_and(|value| !value.is_null()))
 }
 
 fn combined_node_bin_dirs(
@@ -774,5 +1006,170 @@ mod tests {
         let recorded_path = fs::read_to_string(&path_log).expect("read npm PATH");
         let path_parts: Vec<PathBuf> = std::env::split_paths(&recorded_path).collect();
         assert_eq!(path_parts.first(), Some(&fake_bin));
+    }
+
+    #[test]
+    fn discovers_biome_prettier_and_eslint_configs_with_local_binaries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("web-app");
+        let home = tmp.path().join("home");
+        let nvm_bin = home.join(".nvm/versions/node/v22.4.0/bin");
+        create_fake_executable(&nvm_bin.join(bin_name(NODE_BIN)), "#!/bin/sh\nexit 0\n");
+
+        fs::create_dir_all(&project).expect("project dir");
+        fs::write(project.join("biome.jsonc"), "{}").expect("biome.jsonc");
+        fs::write(project.join(".prettierrc.json"), "{}").expect(".prettierrc.json");
+        fs::write(project.join("eslint.config.mjs"), "export default [];")
+            .expect("eslint.config.mjs");
+
+        let biome_bin = project.join("node_modules/.bin").join(bin_name(BIOME_BIN));
+        let prettier_bin = project
+            .join("node_modules/.bin")
+            .join(bin_name(PRETTIER_BIN));
+        let eslint_bin = project.join("node_modules/.bin").join(bin_name(ESLINT_BIN));
+        for bin in [&biome_bin, &prettier_bin, &eslint_bin] {
+            create_fake_executable(bin, "#!/bin/sh\nexit 0\n");
+        }
+
+        let tools = discover_js_project_tools_with_env(
+            &project,
+            &[],
+            Some(&home),
+            Some(OsStr::new("/usr/bin:/bin")),
+        );
+
+        let biome = tools.biome.expect("biome discovered");
+        assert_eq!(biome.kind, NodeJsToolKind::Biome);
+        assert_eq!(biome.binary, biome_bin);
+        assert_eq!(biome.config_path, project.join("biome.jsonc"));
+        assert_eq!(biome.config_dir, project);
+        let biome_path_entries: Vec<PathBuf> =
+            std::env::split_paths(&biome.augmented_path).collect();
+        assert_eq!(biome_path_entries.first(), Some(&nvm_bin));
+
+        let prettier = tools.prettier.expect("prettier discovered");
+        assert_eq!(prettier.kind, NodeJsToolKind::Prettier);
+        assert_eq!(prettier.binary, prettier_bin);
+        assert_eq!(prettier.config_path, project.join(".prettierrc.json"));
+
+        let eslint = tools.eslint.expect("eslint discovered");
+        assert_eq!(eslint.kind, NodeJsToolKind::Eslint);
+        assert_eq!(eslint.binary, eslint_bin);
+        assert_eq!(eslint.config_path, project.join("eslint.config.mjs"));
+    }
+
+    #[test]
+    fn discovers_prettier_and_eslint_from_package_json_fields() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("pkg-json-app");
+        fs::create_dir_all(&project).expect("project dir");
+        fs::write(
+            project.join("package.json"),
+            r#"{"name":"demo","prettier":{"semi":false},"eslintConfig":{"extends":["eslint:recommended"]}}"#,
+        )
+        .expect("package.json");
+
+        let prettier_bin = project
+            .join("node_modules/.bin")
+            .join(bin_name(PRETTIER_BIN));
+        let eslint_bin = project.join("node_modules/.bin").join(bin_name(ESLINT_BIN));
+        create_fake_executable(&prettier_bin, "#!/bin/sh\nexit 0\n");
+        create_fake_executable(&eslint_bin, "#!/bin/sh\nexit 0\n");
+
+        let tools = discover_js_project_tools_with_env(
+            &project,
+            &[],
+            Some(&tmp.path().join("no-home")),
+            Some(OsStr::new("/usr/bin:/bin")),
+        );
+
+        assert!(tools.biome.is_none());
+        let prettier = tools.prettier.expect("prettier from package.json");
+        assert_eq!(prettier.config_path, project.join("package.json"));
+        let eslint = tools.eslint.expect("eslint from package.json");
+        assert_eq!(eslint.config_path, project.join("package.json"));
+    }
+
+    #[test]
+    fn discovers_js_tools_in_monorepo_up_to_three_parents_and_skips_node_modules() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let monorepo = tmp.path().join("monorepo");
+        let nested_3 = monorepo.join("packages/web/app");
+        let nested_4 = monorepo.join("a/b/c/d");
+        let inside_nm = monorepo.join("node_modules/some-pkg");
+        for dir in [&nested_3, &nested_4, &inside_nm] {
+            fs::create_dir_all(dir).expect("mkdir");
+        }
+
+        fs::write(monorepo.join("biome.json"), "{}").expect("biome.json");
+        let biome_bin = monorepo.join("node_modules/.bin").join(bin_name(BIOME_BIN));
+        create_fake_executable(&biome_bin, "#!/bin/sh\nexit 0\n");
+
+        // 3 levels up -> discovered
+        let tools_3 = discover_js_project_tools_with_env(&nested_3, &[], None, None);
+        let biome = tools_3.biome.expect("biome found 3 levels up");
+        assert_eq!(biome.binary, biome_bin);
+        assert_eq!(biome.config_path, monorepo.join("biome.json"));
+        assert_eq!(biome.config_dir, monorepo);
+
+        // 4 levels up -> beyond MAX_MONOREPO_PARENT_LEVELS
+        let tools_4 = discover_js_project_tools_with_env(&nested_4, &[], None, None);
+        assert!(tools_4.biome.is_none());
+
+        // Inside node_modules -> skipped
+        fs::write(inside_nm.join("biome.json"), "{}").expect("nested biome.json");
+        let nm_bin = inside_nm
+            .join("node_modules/.bin")
+            .join(bin_name(BIOME_BIN));
+        create_fake_executable(&nm_bin, "#!/bin/sh\nexit 0\n");
+        let tools_nm = discover_js_project_tools_with_env(&inside_nm, &[], None, None);
+        // Should resolve monorepo root (2 levels up, outside node_modules), never inside node_modules
+        let nm_resolved = tools_nm.biome.expect("falls back to non-node_modules root");
+        assert_eq!(nm_resolved.config_dir, monorepo);
+        assert_eq!(nm_resolved.binary, biome_bin);
+    }
+
+    #[test]
+    fn requires_both_config_and_local_binary_for_js_tools() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config_only = tmp.path().join("config-only");
+        let bin_only = tmp.path().join("bin-only");
+        fs::create_dir_all(&config_only).expect("mkdir");
+        fs::create_dir_all(&bin_only).expect("mkdir");
+
+        fs::write(config_only.join("biome.json"), "{}").expect("biome.json");
+        fs::write(
+            config_only.join("prettier.config.cjs"),
+            "module.exports = {};",
+        )
+        .expect("prettier.config.cjs");
+        fs::write(config_only.join(".eslintrc.json"), "{}").expect(".eslintrc.json");
+
+        let tools = discover_js_project_tools_with_env(&config_only, &[], None, None);
+        assert!(tools.biome.is_none());
+        assert!(tools.prettier.is_none());
+        assert!(tools.eslint.is_none());
+
+        create_fake_executable(
+            &bin_only.join("node_modules/.bin").join(bin_name(BIOME_BIN)),
+            "#!/bin/sh\nexit 0\n",
+        );
+        create_fake_executable(
+            &bin_only
+                .join("node_modules/.bin")
+                .join(bin_name(PRETTIER_BIN)),
+            "#!/bin/sh\nexit 0\n",
+        );
+        create_fake_executable(
+            &bin_only
+                .join("node_modules/.bin")
+                .join(bin_name(ESLINT_BIN)),
+            "#!/bin/sh\nexit 0\n",
+        );
+
+        let tools_bin = discover_js_project_tools_with_env(&bin_only, &[], None, None);
+        assert!(tools_bin.biome.is_none());
+        assert!(tools_bin.prettier.is_none());
+        assert!(tools_bin.eslint.is_none());
     }
 }

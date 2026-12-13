@@ -165,6 +165,8 @@ pub enum AppEvent {
         ticket: kova_ui::SaveTicket,
         /// `Err` carries a human-readable I/O error.
         result: Result<(), String>,
+        /// Formatted document text produced by Format on Save (`KOVA-129`), when changed.
+        formatted_text: Option<String>,
     },
     /// Theme or configuration update from the config watcher.
     Theme(ThemeWatchEvent),
@@ -816,8 +818,9 @@ pub fn build_io_runtime() -> std::io::Result<Runtime> {
         .build()
 }
 
-/// Creates the [`SaveSink`] that writes snapshots atomically on `runtime` and reports
-/// [`AppEvent::SaveFinished`] through `events`.
+/// Creates the [`SaveSink`] that writes snapshots atomically on `runtime` (running Format on Save
+/// via Biome/Prettier when enabled, `KOVA-129`) and reports [`AppEvent::SaveFinished`] through
+/// `events`.
 #[must_use]
 pub fn save_sink(runtime: Handle, events: mpsc::UnboundedSender<AppEvent>) -> SaveSink {
     Arc::new(move |request: SaveRequest| {
@@ -827,11 +830,37 @@ pub fn save_sink(runtime: Handle, events: mpsc::UnboundedSender<AppEvent>) -> Sa
                 path,
                 snapshot,
                 ticket,
+                project_root,
+                format_on_save,
             } = request;
-            let result = io::atomic_write_snapshot(&path, snapshot)
+            let (snapshot_to_write, formatted_text) =
+                if format_on_save && kova_tools::js_tools::is_js_tool_supported_path(&path) {
+                    let original = snapshot.text();
+                    match kova_tools::js_tools::format_js_document(
+                        project_root.as_deref(),
+                        &path,
+                        &original,
+                    )
+                    .await
+                    {
+                        Some(outcome) if outcome.formatted_text != original => (
+                            kova_buffer::Buffer::from_text(&outcome.formatted_text).snapshot(),
+                            Some(outcome.formatted_text),
+                        ),
+                        _ => (snapshot, None),
+                    }
+                } else {
+                    (snapshot, None)
+                };
+            let result = io::atomic_write_snapshot(&path, snapshot_to_write)
                 .await
                 .map_err(|err| err.to_string());
-            drop(events.send(AppEvent::SaveFinished { ticket, result }));
+            let formatted_text = if result.is_ok() { formatted_text } else { None };
+            drop(events.send(AppEvent::SaveFinished {
+                ticket,
+                result,
+                formatted_text,
+            }));
         });
     })
 }
@@ -992,8 +1021,12 @@ pub fn handle_app_event(
             }
             Err(err) => shell.report_open_error(err.to_string(), cx),
         },
-        AppEvent::SaveFinished { ticket, result } => {
-            shell.finish_save_with_window(ticket, result, window, cx);
+        AppEvent::SaveFinished {
+            ticket,
+            result,
+            formatted_text,
+        } => {
+            shell.finish_save_formatted_with_window(ticket, result, formatted_text, window, cx);
         }
         AppEvent::Theme(ThemeWatchEvent::ThemeChanged(theme)) => {
             kova_ui::apply_live_theme(theme, cx);

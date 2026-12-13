@@ -18,6 +18,8 @@ pub mod git;
 
 pub mod herdr;
 
+pub mod js_tools;
+
 pub mod port_probe;
 
 /// Name of this crate as declared in its `Cargo.toml`.
