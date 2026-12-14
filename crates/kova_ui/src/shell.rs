@@ -7695,6 +7695,11 @@ impl WorkspaceShell {
                 ProjectBuildTool::Cargo => Some(BuildTool::Cargo),
             });
         let mut label = detect_run_label(root, override_tool);
+        if matches!(label.as_str(), "Spring Boot" | "Application" | "Main Class")
+            && let Some(class_name) = detect_jvm_main_class_name(root)
+        {
+            label = class_name;
+        }
         if label.is_empty() {
             self.project.name().clone_into(&mut label);
         }
@@ -10254,6 +10259,59 @@ fn is_vim_insert_exit(keystroke: &gpui::Keystroke) -> bool {
 /// Line comment prefix for `Cmd+/` by file type (`#` for TOML, YAML, properties, shell and
 /// `.http` files; `--` for SQL/DDL/`PostgreSQL`/`HiveQL` files; `//` otherwise, including Java,
 /// Kotlin, Groovy and `.gradle`).
+fn detect_jvm_main_class_name(root: &Path) -> Option<String> {
+    let mut stack = Vec::new();
+    for rel in ["src/main/java", "src/main/kotlin", "src/main/groovy"] {
+        let dir = root.join(rel);
+        if dir.is_dir() {
+            stack.push((dir, 0usize));
+        }
+    }
+    let mut visited_files = 0usize;
+    let mut fallback_app_name: Option<String> = None;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 10 || visited_files >= 250 {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push((path, depth + 1));
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !matches!(ext, "java" | "kt" | "groovy") {
+                continue;
+            }
+            visited_files += 1;
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if stem.ends_with("Application") || stem.ends_with("App") {
+                if let Ok(content) = std::fs::read_to_string(&path)
+                    && content.contains("@SpringBootApplication")
+                {
+                    return Some(stem.to_owned());
+                }
+                if fallback_app_name.is_none() {
+                    fallback_app_name = Some(stem.to_owned());
+                }
+            } else if visited_files <= 60
+                && let Ok(content) = std::fs::read_to_string(&path)
+                && content.contains("@SpringBootApplication")
+            {
+                return Some(stem.to_owned());
+            }
+        }
+    }
+    fallback_app_name
+}
+
 fn test_counterpart_candidates(path: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {

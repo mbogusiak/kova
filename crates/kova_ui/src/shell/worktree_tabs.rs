@@ -11,14 +11,17 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    ClickEvent, Context, Div, FontWeight, InteractiveElement as _, ParentElement as _,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AppContext as _, ClickEvent, Context, Div, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px,
 };
 use kova_config::RunConfiguration;
 use kova_core::{
     ActiveWorkspaceContext, EditorDocumentKey, EditorDocumentMode, EditorTabKind,
     QueryConsoleState, WorktreeContextKey, WorktreeId,
 };
+
+use crate::theme::{KovaTheme, hsla_from_rgba};
 
 use super::build_tools::BuildToolsState;
 use super::{
@@ -489,13 +492,29 @@ impl WorkspaceShell {
         let actions = self.tab_bar_run_widget.actions();
         let dropdown_open = self.tab_bar_run_widget.is_dropdown_open();
 
+        let run_shortcut = if cfg!(target_os = "macos") {
+            "⌃R"
+        } else {
+            "Shift+F10"
+        };
+        let debug_shortcut = if cfg!(target_os = "macos") {
+            "⌃D"
+        } else {
+            "Shift+F9"
+        };
+        let stop_shortcut = if cfg!(target_os = "macos") {
+            "⌘F2"
+        } else {
+            "Ctrl+F2"
+        };
+
         let dropdown_btn = div()
             .id(SharedString::from(format!(
                 "tabbar-run-config-{}",
                 pane_id.0
             )))
             .h(px(22.0))
-            .max_w(px(140.0))
+            .max_w(px(185.0))
             .px(px(7.0))
             .flex()
             .items_center()
@@ -512,6 +531,14 @@ impl WorkspaceShell {
             .text_color(p.text_primary)
             .cursor_pointer()
             .hover(|s| s.bg(p.hover).border_color(p.text_muted))
+            .tooltip(|_window, cx| {
+                let tip = RunWidgetTooltip::new(
+                    "Run/Debug Configurations",
+                    None,
+                    cx.global::<KovaTheme>(),
+                );
+                cx.new(|_| tip).into()
+            })
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.handle_tab_bar_run_widget_action(
                     RunDebugWidgetAction::ToggleDropdown,
@@ -524,10 +551,12 @@ impl WorkspaceShell {
                     .min_w(px(0.0))
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .child(label),
+                    .text_ellipsis()
+                    .child(label.clone()),
             )
             .child(div().text_color(p.text_muted).child("▾"));
 
+        let run_tip_label = format!("Run '{label}'");
         let run_btn = div()
             .id(SharedString::from(format!("tabbar-run-play-{}", pane_id.0)))
             .w(px(22.0))
@@ -538,6 +567,14 @@ impl WorkspaceShell {
             .rounded(px(4.0))
             .cursor_pointer()
             .hover(|s| s.bg(p.hover))
+            .tooltip(move |_window, cx| {
+                let tip = RunWidgetTooltip::new(
+                    run_tip_label.clone(),
+                    Some(run_shortcut),
+                    cx.global::<KovaTheme>(),
+                );
+                cx.new(|_| tip).into()
+            })
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.handle_tab_bar_run_widget_action(RunDebugWidgetAction::Run, window, cx);
             }))
@@ -547,6 +584,7 @@ impl WorkspaceShell {
                 p.text_muted
             }));
 
+        let rerun_tip_label = format!("Rerun '{label}'");
         let rerun_btn = div()
             .id(SharedString::from(format!(
                 "tabbar-run-rerun-{}",
@@ -566,11 +604,20 @@ impl WorkspaceShell {
             })
             .cursor_pointer()
             .hover(|s| s.bg(p.hover))
+            .tooltip(move |_window, cx| {
+                let tip = RunWidgetTooltip::new(
+                    rerun_tip_label.clone(),
+                    Some(run_shortcut),
+                    cx.global::<KovaTheme>(),
+                );
+                cx.new(|_| tip).into()
+            })
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.handle_tab_bar_run_widget_action(RunDebugWidgetAction::Rerun, window, cx);
             }))
             .child("↻");
 
+        let stop_tip_label = format!("Stop '{label}'");
         let stop_btn = div()
             .id(SharedString::from(format!("tabbar-run-stop-{}", pane_id.0)))
             .w(px(22.0))
@@ -581,6 +628,14 @@ impl WorkspaceShell {
             .rounded(px(4.0))
             .cursor_pointer()
             .hover(|s| s.bg(p.hover))
+            .tooltip(move |_window, cx| {
+                let tip = RunWidgetTooltip::new(
+                    stop_tip_label.clone(),
+                    Some(stop_shortcut),
+                    cx.global::<KovaTheme>(),
+                );
+                cx.new(|_| tip).into()
+            })
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.handle_tab_bar_run_widget_action(RunDebugWidgetAction::Stop, window, cx);
             }))
@@ -590,6 +645,7 @@ impl WorkspaceShell {
                 p.text_muted
             }));
 
+        let debug_tip_label = format!("Debug '{label}'");
         let debug_btn = div()
             .id(SharedString::from(format!(
                 "tabbar-run-debug-{}",
@@ -603,6 +659,14 @@ impl WorkspaceShell {
             .rounded(px(4.0))
             .cursor_pointer()
             .hover(|s| s.bg(p.hover))
+            .tooltip(move |_window, cx| {
+                let tip = RunWidgetTooltip::new(
+                    debug_tip_label.clone(),
+                    Some(debug_shortcut),
+                    cx.global::<KovaTheme>(),
+                );
+                cx.new(|_| tip).into()
+            })
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.handle_tab_bar_run_widget_action(RunDebugWidgetAction::Debug, window, cx);
             }))
@@ -628,6 +692,10 @@ impl WorkspaceShell {
             .rounded(px(4.0))
             .cursor_pointer()
             .hover(|s| s.bg(p.hover))
+            .tooltip(|_window, cx| {
+                let tip = RunWidgetTooltip::new("Run All Tests", None, cx.global::<KovaTheme>());
+                cx.new(|_| tip).into()
+            })
             .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                 this.run_all_tests_action(cx);
             }))
@@ -789,5 +857,53 @@ impl WorkspaceShell {
             pane.tabs.set_read_only(id, existing_ro);
         }
         Some(id)
+    }
+}
+
+struct RunWidgetTooltip {
+    title: String,
+    shortcut: Option<&'static str>,
+    bg: gpui::Hsla,
+    border: gpui::Hsla,
+    text_primary: gpui::Hsla,
+    text_muted: gpui::Hsla,
+}
+
+impl RunWidgetTooltip {
+    fn new(title: impl Into<String>, shortcut: Option<&'static str>, theme: &KovaTheme) -> Self {
+        Self {
+            title: title.into(),
+            shortcut,
+            bg: hsla_from_rgba(theme.surfaces().elevated),
+            border: hsla_from_rgba(theme.borders().strong),
+            text_primary: hsla_from_rgba(theme.text().primary),
+            text_muted: hsla_from_rgba(theme.text().muted),
+        }
+    }
+}
+
+impl gpui::Render for RunWidgetTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let mut tip = div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(5.0))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .text_size(px(11.0))
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(self.text_primary)
+                    .child(self.title.clone()),
+            );
+        if let Some(shortcut) = self.shortcut {
+            tip = tip.child(div().text_color(self.text_muted).child(shortcut));
+        }
+        tip
     }
 }
