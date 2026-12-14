@@ -8,12 +8,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
     AppContext as _, ClickEvent, Context, Div, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px,
+    MouseButton, MouseDownEvent, ParentElement as _, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use kova_config::RunConfiguration;
 use kova_core::{
@@ -508,11 +509,13 @@ impl WorkspaceShell {
             "Ctrl+F2"
         };
 
+        let btn_bounds = Rc::clone(&self.run_config_btn_bounds);
         let dropdown_btn = div()
             .id(SharedString::from(format!(
                 "tabbar-run-config-{}",
                 pane_id.0
             )))
+            .relative()
             .h(px(22.0))
             .max_w(px(185.0))
             .px(px(7.0))
@@ -539,13 +542,27 @@ impl WorkspaceShell {
                 );
                 cx.new(|_| tip).into()
             })
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.handle_tab_bar_run_widget_action(
-                    RunDebugWidgetAction::ToggleDropdown,
-                    window,
-                    cx,
-                );
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.handle_tab_bar_run_widget_action(
+                        RunDebugWidgetAction::ToggleDropdown,
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .child(
+                gpui::canvas(
+                    move |bounds, _window, _cx| {
+                        btn_bounds.set(Some(bounds));
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(
                 div()
                     .min_w(px(0.0))
@@ -769,12 +786,18 @@ impl WorkspaceShell {
         }
         let selected = self.tab_bar_run_widget.selected_index();
         let configs = self.tab_bar_run_widget.configurations();
+        let (menu_left, menu_top) = self.run_config_btn_bounds.get().map_or_else(
+            || (px(280.0), px(72.0)),
+            |b| (b.left(), b.bottom() + px(4.0)),
+        );
         let mut menu = div()
             .id("tabbar-run-config-menu")
             .absolute()
-            .top(px(72.0))
-            .right(px(16.0))
-            .w(px(220.0))
+            .top(menu_top)
+            .left(menu_left)
+            .w(px(240.0))
+            .max_h(px(360.0))
+            .overflow_y_scroll()
             .py(px(4.0))
             .rounded(px(6.0))
             .border_1()
@@ -782,7 +805,8 @@ impl WorkspaceShell {
             .bg(p.island)
             .shadow_md()
             .flex()
-            .flex_col();
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         if configs.is_empty() {
             menu = menu.child(
@@ -806,13 +830,17 @@ impl WorkspaceShell {
                     .text_size(px(11.5))
                     .cursor_pointer()
                     .hover(|s| s.bg(p.hover))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.handle_tab_bar_run_widget_action(
-                            RunDebugWidgetAction::SelectConfiguration(idx),
-                            window,
-                            cx,
-                        );
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.handle_tab_bar_run_widget_action(
+                                RunDebugWidgetAction::SelectConfiguration(idx),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .child(config.name.clone());
                 row = if is_selected {
                     row.bg(p.tab_active)

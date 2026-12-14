@@ -791,6 +791,8 @@ pub struct WorkspaceShell {
     batch_review_host_sink: Option<crate::git::BatchReviewHostSink>,
     /// Bounds of the titlebar project pill captured at paint (dropdown anchor).
     project_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Measured screen bounds of the active editor tab bar's Run Configuration button.
+    run_config_btn_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Settings overlay state, created lazily on the first `Cmd+,` (`KOVA-029`).
     settings_view: Option<SettingsView>,
     /// Whether the Settings overlay is visible.
@@ -1128,6 +1130,7 @@ impl WorkspaceShell {
             batch_review: crate::git::BatchReviewStore::new(),
             batch_review_host_sink: None,
             project_pill_bounds: Rc::new(Cell::new(None)),
+            run_config_btn_bounds: Rc::new(Cell::new(None)),
             settings_view: None,
             settings_open: false,
             settings_source: None,
