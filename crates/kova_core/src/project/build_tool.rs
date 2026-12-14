@@ -142,6 +142,34 @@ pub fn detect_build_tool(root: &Path) -> Option<BuildToolKind> {
     }
 }
 
+/// Resolves the effective build tool root and kind for `root`, inspecting monorepo sub-modules
+/// (for example `backend/build.gradle.kts` or `backend/pom.xml`) when the repository root
+/// itself does not contain a Maven or Gradle manifest.
+#[must_use]
+pub fn resolve_build_tool_root(root: &Path) -> Option<(PathBuf, BuildToolKind)> {
+    let root_tool = detect_build_tool(root);
+    if matches!(
+        root_tool,
+        Some(BuildToolKind::Gradle | BuildToolKind::Maven)
+    ) {
+        return root_tool.map(|kind| (root.to_path_buf(), kind));
+    }
+    let modules = super::discover_workspace_modules(root, &[]);
+    if let Some(jvm_module) = modules.into_iter().find(|m| {
+        matches!(
+            m.build_system,
+            BuildSystemKind::Gradle | BuildSystemKind::Maven | BuildSystemKind::Mixed
+        )
+    }) {
+        let kind = match jvm_module.build_system {
+            BuildSystemKind::Maven => BuildToolKind::Maven,
+            _ => BuildToolKind::Gradle,
+        };
+        return Some((jvm_module.root, kind));
+    }
+    root_tool.map(|kind| (root.to_path_buf(), kind))
+}
+
 /// Parses Maven, Gradle, or Node.js (`package.json`) build files into the tool window tree.
 #[must_use]
 pub fn parse_build_tool_project(root: &Path) -> Option<BuildToolProject> {

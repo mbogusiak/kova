@@ -90,8 +90,9 @@ pub use project::{
     load_workspace_session_or_default, merge_gradle_live_tasks, module_for_path,
     parse_build_tool_project, parse_gradle_tasks_output, parse_package_json_scripts,
     parse_package_json_scripts_from_str, project_display_name, record_recent_workspace,
-    resolve_jvm_module_root, resolve_module_root_for_markers, save_recent_workspaces,
-    save_workspace_contexts, save_workspace_session, scan_project, stack_label_for_build_system,
+    resolve_build_tool_root, resolve_jvm_module_root, resolve_module_root_for_markers,
+    save_recent_workspaces, save_workspace_contexts, save_workspace_session, scan_project,
+    stack_label_for_build_system,
 };
 pub use quick_fix::{
     QuickFixCandidate, QuickFixContext, QuickFixItem, QuickFixKind, QuickFixPreview,

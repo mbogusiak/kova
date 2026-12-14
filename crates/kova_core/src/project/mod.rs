@@ -27,6 +27,7 @@ pub use build_tool::{
     detect_build_tool, detect_node_dev_base_port, gradle_debug_command, gradle_test_command,
     is_dev_server_script, merge_gradle_live_tasks, parse_build_tool_project,
     parse_gradle_tasks_output, parse_package_json_scripts, parse_package_json_scripts_from_str,
+    resolve_build_tool_root,
 };
 pub use editor_context::{
     CursorScrollState, EditorDocumentKey, EditorDocumentMode, EditorTabKind, WorktreeContextKey,

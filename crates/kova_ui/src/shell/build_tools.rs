@@ -16,7 +16,7 @@ use gpui::{
 use kova_core::{
     BuildCommandOptions, BuildToolCommand, BuildToolKind, BuildToolProject, BuildTreeNode,
     build_tool_command, gradle_debug_command, merge_gradle_live_tasks, parse_build_tool_project,
-    parse_gradle_tasks_output,
+    parse_gradle_tasks_output, resolve_build_tool_root,
 };
 
 use super::{Palette, WorkspaceShell, rgb_hex};
@@ -144,6 +144,9 @@ pub(super) const fn stripe_icon_for(tool: Option<BuildToolKind>) -> BuildToolStr
 #[derive(Debug, Clone, Default)]
 pub struct BuildToolsState {
     root: Option<PathBuf>,
+    /// Actual directory containing `build.gradle(.kts)` / `pom.xml` (may be a monorepo
+    /// sub-module such as `backend/`).
+    effective_root: Option<PathBuf>,
     project: Option<BuildToolProject>,
     selected: Option<String>,
     enabled_profiles: Vec<String>,
@@ -154,9 +157,15 @@ pub struct BuildToolsState {
 }
 
 impl BuildToolsState {
-    /// Reloads the Maven / Gradle project model for `root`.
+    /// Reloads the Maven / Gradle project model for `root` (including monorepo JVM sub-modules
+    /// such as `backend/build.gradle.kts` when the repository root has no JVM manifest).
     pub fn reload(&mut self, root: Option<PathBuf>) {
-        self.project = root.as_deref().and_then(parse_build_tool_project);
+        let resolved = root.as_deref().and_then(resolve_build_tool_root);
+        self.effective_root = resolved.as_ref().map(|(dir, _)| dir.clone());
+        self.project = self
+            .effective_root
+            .as_deref()
+            .and_then(parse_build_tool_project);
         self.root = root;
         self.selected = None;
         self.enabled_profiles.clear();
@@ -165,6 +174,13 @@ impl BuildToolsState {
         if let Some(project) = self.project.as_ref() {
             seed_default_expanded(project, &mut self.expanded_nodes);
         }
+    }
+
+    /// Returns the actual directory containing the Maven/Gradle build file (e.g. `backend/`
+    /// in a full-stack monorepo), falling back to [`Self::root`].
+    #[must_use]
+    pub fn execution_root(&self) -> Option<PathBuf> {
+        self.effective_root.clone().or_else(|| self.root.clone())
     }
 
     /// Returns the parsed Maven / Gradle project model, if one was detected.
@@ -182,7 +198,7 @@ impl BuildToolsState {
     /// Merges live-discovered Gradle task groups into the loaded project when `root` still matches
     /// (`KOVA-151`, `KOVA-154`).
     pub fn merge_live_gradle_tasks(&mut self, root: &Path, discovered: Vec<BuildTreeNode>) {
-        if self.root.as_deref() != Some(root) {
+        if self.root.as_deref() != Some(root) && self.effective_root.as_deref() != Some(root) {
             return;
         }
         if let Some(project) = self.project.as_mut() {
@@ -902,9 +918,9 @@ impl WorkspaceShell {
             icon_btn("reload", "↻", false, None).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     let root = this.project.root_owned();
-                    this.build_tools.reload(root.clone());
+                    this.build_tools.reload(root);
                     if this.build_tools.project().map(|p| p.tool) == Some(BuildToolKind::Gradle)
-                        && let Some(gradle_root) = root
+                        && let Some(gradle_root) = this.build_tools.execution_root()
                     {
                         this.spawn_gradle_live_task_refresh(gradle_root, cx);
                     }
@@ -1012,7 +1028,11 @@ impl WorkspaceShell {
     }
 
     fn run_gradle_refresh_dependencies(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(root) = self.project.root_owned() else {
+        let Some(root) = self
+            .build_tools
+            .execution_root()
+            .or_else(|| self.project.root_owned())
+        else {
             return;
         };
         let mut command = build_tool_command(
@@ -1033,7 +1053,11 @@ impl WorkspaceShell {
     }
 
     fn run_gradle_debug_task(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(root) = self.project.root_owned() else {
+        let Some(root) = self
+            .build_tools
+            .execution_root()
+            .or_else(|| self.project.root_owned())
+        else {
             return;
         };
         let target = self
@@ -1053,7 +1077,11 @@ impl WorkspaceShell {
     }
 
     fn run_build_tool(&mut self, download_sources: bool, cx: &mut Context<'_, Self>) {
-        let Some(root) = self.project.root_owned() else {
+        let Some(root) = self
+            .build_tools
+            .execution_root()
+            .or_else(|| self.project.root_owned())
+        else {
             return;
         };
         let Some(project) = self.build_tools.project.as_ref() else {
