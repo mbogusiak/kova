@@ -499,6 +499,13 @@ impl TerminalDock {
         }
     }
 
+    /// Injects UTF-8 text into the currently active terminal's PTY (`KOVA-155`).
+    #[must_use]
+    pub fn send_text_to_active(&self, text: &str, cx: &gpui::App) -> bool {
+        self.active_view()
+            .is_some_and(|view| view.read(cx).write_text(text))
+    }
+
     /// Opens a new tab and focuses it (`Cmd+T`).
     pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.renaming = None;

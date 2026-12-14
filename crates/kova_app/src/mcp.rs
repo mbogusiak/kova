@@ -343,6 +343,44 @@ pub fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "find_symbol",
+            "description": "Searches workspace source files (Java, Kotlin, TypeScript/React, Dart/Flutter, Rust) for symbol declarations matching a query.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Symbol name or substring." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Max results (default 50)." }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "find_references",
+            "description": "Finds whole-word references to an identifier across workspace source files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string", "description": "Exact identifier name." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Max results (default 50)." }
+                },
+                "required": ["symbol"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "go_to_definition",
+            "description": "Locates declaration(s) of an exact symbol identifier across the workspace.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string", "description": "Exact symbol name." }
+                },
+                "required": ["symbol"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -457,6 +495,42 @@ where
                 sql: sql.to_owned(),
             }
         }
+        "find_symbol" => {
+            let Some(query) = args.get("query").and_then(Value::as_str) else {
+                return mcp_tool_error("Missing required argument 'query'");
+            };
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(50);
+            IpcRequest::FindSymbol {
+                query: query.to_owned(),
+                limit,
+            }
+        }
+        "find_references" => {
+            let Some(symbol) = args.get("symbol").and_then(Value::as_str) else {
+                return mcp_tool_error("Missing required argument 'symbol'");
+            };
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(50);
+            IpcRequest::FindReferences {
+                symbol: symbol.to_owned(),
+                limit,
+            }
+        }
+        "go_to_definition" => {
+            let Some(symbol) = args.get("symbol").and_then(Value::as_str) else {
+                return mcp_tool_error("Missing required argument 'symbol'");
+            };
+            IpcRequest::GoToDefinition {
+                symbol: symbol.to_owned(),
+            }
+        }
         other => return mcp_tool_error(&format!("Unknown tool: {other}")),
     };
 
@@ -489,6 +563,10 @@ where
             mcp_tool_text(&text)
         }
         Ok(IpcResponse::ReviewComments { items }) => {
+            let text = serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_owned());
+            mcp_tool_text(&text)
+        }
+        Ok(IpcResponse::Symbols { items }) => {
             let text = serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_owned());
             mcp_tool_text(&text)
         }

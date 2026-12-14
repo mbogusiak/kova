@@ -686,6 +686,23 @@ pub struct IpcDiagnosticItem {
     pub message: String,
 }
 
+/// One workspace symbol / reference / definition match exposed over local IPC / MCP (`KOVA-145`).
+#[derive(Debug, Clone)]
+pub struct IpcSymbolMatch {
+    /// Matched symbol name.
+    pub name: String,
+    /// Kind label (`"class"`, `"fn"`, `"interface"`, `"reference"`, etc.).
+    pub kind: String,
+    /// Project-relative file path.
+    pub file: String,
+    /// 1-based line number.
+    pub line: usize,
+    /// 1-based column number.
+    pub col: usize,
+    /// Trimmed source line preview.
+    pub preview: String,
+}
+
 /// One debugger stack frame exposed over local IPC / MCP (`KOVA-149`).
 #[derive(Debug, Clone)]
 pub struct IpcDebugFrame {
@@ -4760,6 +4777,19 @@ impl WorkspaceShell {
                 cx.notify();
                 return true;
             }
+        }
+        if keystroke.key.eq_ignore_ascii_case("l")
+            && keystroke.modifiers.shift
+            && !keystroke.modifiers.alt
+            && (if cfg!(target_os = "macos") {
+                keystroke.modifiers.platform && !keystroke.modifiers.control
+            } else {
+                keystroke.modifiers.control && !keystroke.modifiers.platform
+            })
+        {
+            self.send_selection_to_terminal(window, cx);
+            cx.stop_propagation();
+            return true;
         }
         if keystroke.key == "escape"
             && !keystroke.modifiers.platform
@@ -11042,6 +11072,247 @@ impl WorkspaceShell {
             sql.trim()
         ))
     }
+
+    /// Searches project source files for symbol declarations matching `query` (`KOVA-145`).
+    #[must_use]
+    pub fn ipc_find_symbol(&self, query: &str, limit: usize) -> Vec<IpcSymbolMatch> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let Some(root) = self.project.root() else {
+            return Vec::new();
+        };
+        let lower = trimmed.to_ascii_lowercase();
+        let cap = limit.clamp(1, 200);
+        let mut results = Vec::new();
+        for rel in self.project_tree.file_paths() {
+            if results.len() >= cap {
+                break;
+            }
+            if !is_searchable_source_file(rel) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(root.join(rel)) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy();
+            for (idx, line) in text.lines().enumerate() {
+                if let Some((kind, name, col)) = extract_symbol_declaration(line)
+                    && name.to_ascii_lowercase().contains(&lower)
+                {
+                    results.push(IpcSymbolMatch {
+                        name: name.to_owned(),
+                        kind: kind.to_owned(),
+                        file: rel_str.to_string(),
+                        line: idx + 1,
+                        col,
+                        preview: line.trim().to_owned(),
+                    });
+                    if results.len() >= cap {
+                        break;
+                    }
+                }
+            }
+        }
+        results.sort_by_key(|m| usize::from(!m.name.eq_ignore_ascii_case(trimmed)));
+        results
+    }
+
+    /// Searches project source files for whole-word references to `symbol` (`KOVA-145`).
+    #[must_use]
+    pub fn ipc_find_references(&self, symbol: &str, limit: usize) -> Vec<IpcSymbolMatch> {
+        let trimmed = symbol.trim();
+        if !is_valid_identifier(trimmed) {
+            return Vec::new();
+        }
+        let Some(root) = self.project.root() else {
+            return Vec::new();
+        };
+        let cap = limit.clamp(1, 200);
+        let mut results = Vec::new();
+        for rel in self.project_tree.file_paths() {
+            if results.len() >= cap {
+                break;
+            }
+            if !is_searchable_source_file(rel) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(root.join(rel)) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy();
+            for (idx, line) in text.lines().enumerate() {
+                if let Some(col) = find_whole_word_column(line, trimmed) {
+                    results.push(IpcSymbolMatch {
+                        name: trimmed.to_owned(),
+                        kind: "reference".to_owned(),
+                        file: rel_str.to_string(),
+                        line: idx + 1,
+                        col,
+                        preview: line.trim().to_owned(),
+                    });
+                    if results.len() >= cap {
+                        break;
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    /// Resolves declaration locations for exact `symbol` name across the workspace (`KOVA-145`).
+    #[must_use]
+    pub fn ipc_go_to_definition(&self, symbol: &str) -> Vec<IpcSymbolMatch> {
+        let trimmed = symbol.trim();
+        self.ipc_find_symbol(trimmed, 50)
+            .into_iter()
+            .filter(|m| m.name == trimmed)
+            .collect()
+    }
+
+    /// Sends `@path:start-end ` for the active editor's selection (or caret line) straight into
+    /// the active terminal (`⌘⇧L` / `Ctrl+Shift+L`, `KOVA-155`).
+    pub fn send_selection_to_terminal(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(rel_path) = self.active_document_key() else {
+            self.set_notice(
+                StatusKind::Info,
+                "Open a file first to send a reference to the terminal".to_owned(),
+                cx,
+            );
+            return;
+        };
+        let (start_line, end_line) = self.active_editor().map_or((1, 1), |editor| {
+            let ed = editor.read(cx);
+            let row_1based = ed.caret_row() + 1;
+            let extra_lines = ed
+                .primary_selection_text()
+                .map_or(0, |sel| sel.matches('\n').count());
+            (row_1based, row_1based + extra_lines)
+        });
+        let mention = format_editor_selection_mention(&rel_path, start_line, end_line);
+        if self.dock_layout.right_open != Some(DockToolId::Terminal) {
+            self.dock_layout.right_open = Some(DockToolId::Terminal);
+        }
+        let dock = self.ensure_terminal(window, cx);
+        let sent = dock.read(cx).send_text_to_active(&mention, cx);
+        if sent {
+            dock.read(cx).focus_active(window, cx);
+            self.set_notice(StatusKind::Info, format!("Sent {mention}to terminal"), cx);
+        } else {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(mention.trim().to_owned()));
+            self.set_notice(
+                StatusKind::Info,
+                format!("Copied {} (no active terminal session)", mention.trim()),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+}
+
+/// Formats an `@path:line` or `@path:start-end` mention for injection into an agent terminal
+/// (`KOVA-155`).
+#[must_use]
+pub(crate) fn format_editor_selection_mention(
+    path: &Path,
+    start_line: usize,
+    end_line: usize,
+) -> String {
+    let display = path.to_string_lossy();
+    if end_line > start_line {
+        format!("@{display}:{start_line}-{end_line} ")
+    } else {
+        format!("@{display}:{start_line} ")
+    }
+}
+
+fn is_searchable_source_file(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some(
+            "java"
+                | "kt"
+                | "kts"
+                | "groovy"
+                | "scala"
+                | "rs"
+                | "ts"
+                | "tsx"
+                | "js"
+                | "jsx"
+                | "mjs"
+                | "cjs"
+                | "dart"
+                | "py"
+                | "go"
+                | "sql"
+        )
+    )
+}
+
+fn extract_symbol_declaration(line: &str) -> Option<(&'static str, &str, usize)> {
+    const KEYWORDS: &[(&str, &str)] = &[
+        ("class ", "class"),
+        ("interface ", "interface"),
+        ("enum ", "enum"),
+        ("record ", "record"),
+        ("struct ", "struct"),
+        ("trait ", "trait"),
+        ("fn ", "fn"),
+        ("function ", "function"),
+        ("type ", "type"),
+        ("def ", "def"),
+        ("fun ", "fun"),
+    ];
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with('#') {
+        return None;
+    }
+    for &(kw, kind) in KEYWORDS {
+        if let Some(pos) = line.find(kw) {
+            let before_ok = pos == 0
+                || !line.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                    && line.as_bytes()[pos - 1] != b'_';
+            if !before_ok {
+                continue;
+            }
+            let after = &line[pos + kw.len()..];
+            let name_len = after
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+                .count();
+            if name_len > 0 {
+                let name = &after[..name_len];
+                return Some((kind, name, pos + kw.len() + 1));
+            }
+        }
+    }
+    None
+}
+
+fn find_whole_word_column(line: &str, word: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let needle = word.as_bytes();
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if bytes[i..].starts_with(needle) {
+            let left_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'$');
+            let end = i + needle.len();
+            let right_ok = end == bytes.len()
+                || !(bytes[end].is_ascii_alphanumeric()
+                    || bytes[end] == b'_'
+                    || bytes[end] == b'$');
+            if left_ok && right_ok {
+                return Some(i + 1);
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn is_valid_identifier(name: &str) -> bool {
@@ -12432,5 +12703,21 @@ mod tests {
             replace_whole_word("fn foo(foo_bar: i32) { foo(foo_bar); }", "foo", "baz");
         assert_eq!(count, 2);
         assert_eq!(renamed, "fn baz(foo_bar: i32) { baz(foo_bar); }");
+        assert_eq!(
+            format_editor_selection_mention(Path::new("src/App.tsx"), 42, 42),
+            "@src/App.tsx:42 "
+        );
+        assert_eq!(
+            format_editor_selection_mention(Path::new("src/App.tsx"), 42, 68),
+            "@src/App.tsx:42-68 "
+        );
+        assert_eq!(
+            extract_symbol_declaration("public class OrderService extends Base {"),
+            Some(("class", "OrderService", 14))
+        );
+        assert_eq!(
+            find_whole_word_column("let x = foo(foo_bar);", "foo"),
+            Some(9)
+        );
     }
 }

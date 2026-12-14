@@ -255,6 +255,15 @@ impl TerminalView {
                 .is_some_and(PtySession::needs_attention)
     }
 
+    /// Writes UTF-8 text directly to the running PTY session (`KOVA-155`).
+    #[must_use]
+    pub fn write_text(&self, text: &str) -> bool {
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        session.write_bytes(text.as_bytes()).is_ok()
+    }
+
     /// Clears the pending attention indicator for this terminal tab.
     pub fn clear_attention(&mut self, cx: &mut Context<'_, Self>) {
         if let Some(session) = &self.session {

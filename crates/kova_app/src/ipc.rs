@@ -116,6 +116,42 @@ pub enum IpcRequest {
         /// Read-only SQL query text.
         sql: String,
     },
+    /// Search workspace symbol declarations matching `query` (`KOVA-145`).
+    FindSymbol {
+        /// Case-insensitive symbol query.
+        query: String,
+        /// Maximum number of matches to return.
+        limit: usize,
+    },
+    /// Search workspace source files for whole-word references to `symbol` (`KOVA-145`).
+    FindReferences {
+        /// Exact identifier to search for.
+        symbol: String,
+        /// Maximum number of matches to return.
+        limit: usize,
+    },
+    /// Resolve declaration locations for exact `symbol` name (`KOVA-145`).
+    GoToDefinition {
+        /// Exact symbol identifier.
+        symbol: String,
+    },
+}
+
+/// Serializable symbol / reference match returned by `KOVA-145` IPC/MCP requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcSymbolMatchDto {
+    /// Matched symbol name.
+    pub name: String,
+    /// Kind label (`"class"`, `"fn"`, `"reference"`, etc.).
+    pub kind: String,
+    /// Project-relative file path.
+    pub file: String,
+    /// 1-based line number.
+    pub line: usize,
+    /// 1-based column number.
+    pub col: usize,
+    /// Trimmed source line preview.
+    pub preview: String,
 }
 
 /// Serializable debugger stack frame returned by [`IpcRequest::DebugState`].
@@ -313,6 +349,12 @@ pub enum IpcResponse {
     ReviewComments {
         /// Pending Batch Review comments.
         items: Vec<IpcReviewCommentDto>,
+    },
+    /// Reply to [`IpcRequest::FindSymbol`], [`IpcRequest::FindReferences`], and
+    /// [`IpcRequest::GoToDefinition`].
+    Symbols {
+        /// Matching symbol locations.
+        items: Vec<IpcSymbolMatchDto>,
     },
     /// Request failed with an actionable error message.
     Error {

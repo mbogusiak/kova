@@ -1355,7 +1355,30 @@ fn handle_ipc_request(
                 Err(message) => ipc::IpcResponse::Error { message },
             }
         }
+        ipc::IpcRequest::FindSymbol { query, limit } => ipc::IpcResponse::Symbols {
+            items: map_symbol_matches(shell.ipc_find_symbol(&query, limit)),
+        },
+        ipc::IpcRequest::FindReferences { symbol, limit } => ipc::IpcResponse::Symbols {
+            items: map_symbol_matches(shell.ipc_find_references(&symbol, limit)),
+        },
+        ipc::IpcRequest::GoToDefinition { symbol } => ipc::IpcResponse::Symbols {
+            items: map_symbol_matches(shell.ipc_go_to_definition(&symbol)),
+        },
     }
+}
+
+fn map_symbol_matches(items: Vec<kova_ui::IpcSymbolMatch>) -> Vec<ipc::IpcSymbolMatchDto> {
+    items
+        .into_iter()
+        .map(|m| ipc::IpcSymbolMatchDto {
+            name: m.name,
+            kind: m.kind,
+            file: m.file,
+            line: m.line,
+            col: m.col,
+            preview: m.preview,
+        })
+        .collect()
 }
 
 fn apply_worktree_app_event(

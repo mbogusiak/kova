@@ -224,6 +224,10 @@ fn run_ipc_command(request: &kova_app::ipc::IpcRequest, json: bool) -> ExitCode 
             let text = serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_owned());
             write_line(&mut std::io::stdout().lock(), &text)
         }
+        Ok(kova_app::ipc::IpcResponse::Symbols { items }) => {
+            let text = serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_owned());
+            write_line(&mut std::io::stdout().lock(), &text)
+        }
         Ok(kova_app::ipc::IpcResponse::Pong { version, pid }) => write_line(
             &mut std::io::stdout().lock(),
             &format!("Kova v{version} (pid {pid})"),
