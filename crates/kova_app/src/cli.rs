@@ -58,6 +58,21 @@ pub enum CliCommand {
         /// Explicit configuration directory (`--config-dir`).
         config_dir_override: Option<PathBuf>,
     },
+    /// Open the Git diff view for an optional file in a running Kova instance (`KOVA-143`).
+    Diff {
+        /// Optional file path to diff (defaults to active file).
+        path: Option<PathBuf>,
+    },
+    /// Deliver an explicit attention notification to a running Kova instance (`KOVA-143`).
+    Notify {
+        /// Notification message shown in the IDE and attention queue.
+        message: String,
+    },
+    /// Query live status of the running Kova instance (`KOVA-143`).
+    Status {
+        /// Emit machine-readable JSON instead of human-readable text.
+        json: bool,
+    },
     /// Print usage and exit with code `0`.
     PrintHelp,
     /// Print the package version and exit with code `0`.
@@ -106,7 +121,66 @@ where
     S: Into<OsString>,
     F: Fn(&Path) -> bool,
 {
-    let mut iter = args.into_iter().map(Into::into).skip(1);
+    let mut iter = args.into_iter().map(Into::into).skip(1).peekable();
+    if let Some(first_raw) = iter.peek()
+        && let Some(first) = first_raw.to_str()
+    {
+        match first {
+            "diff" => {
+                iter.next();
+                let mut path = None;
+                for raw in iter {
+                    let arg = raw.into_string().map_err(|os| {
+                        CliParseError::NonUtf8Argument(os.to_string_lossy().into_owned())
+                    })?;
+                    if arg == "-h" || arg == "--help" {
+                        return Ok(CliCommand::PrintHelp);
+                    }
+                    if path.is_some() {
+                        return Err(CliParseError::UnexpectedArgument(arg));
+                    }
+                    path = Some(PathBuf::from(arg));
+                }
+                return Ok(CliCommand::Diff { path });
+            }
+            "notify" => {
+                iter.next();
+                let mut parts = Vec::new();
+                for raw in iter {
+                    let arg = raw.into_string().map_err(|os| {
+                        CliParseError::NonUtf8Argument(os.to_string_lossy().into_owned())
+                    })?;
+                    if parts.is_empty() && (arg == "-h" || arg == "--help") {
+                        return Ok(CliCommand::PrintHelp);
+                    }
+                    parts.push(arg);
+                }
+                if parts.is_empty() {
+                    return Err(CliParseError::MissingValue("notify <MESSAGE>"));
+                }
+                return Ok(CliCommand::Notify {
+                    message: parts.join(" "),
+                });
+            }
+            "status" => {
+                iter.next();
+                let mut json = false;
+                for raw in iter {
+                    let arg = raw.into_string().map_err(|os| {
+                        CliParseError::NonUtf8Argument(os.to_string_lossy().into_owned())
+                    })?;
+                    match arg.as_str() {
+                        "--json" => json = true,
+                        "-h" | "--help" => return Ok(CliCommand::PrintHelp),
+                        other => return Err(CliParseError::UnknownOption(other.to_owned())),
+                    }
+                }
+                return Ok(CliCommand::Status { json });
+            }
+            _ => {}
+        }
+    }
+
     let mut target: Option<FileTarget> = None;
     let mut config_dir_override = None;
     let mut positional_only = false;
@@ -195,6 +269,9 @@ pub fn help_text() -> String {
         "Kova IDE {version}\n\
          \n\
          Usage: kova [OPTIONS] [FILE[:LINE[:COLUMN]] | PROJECT_DIR]\n\
+                kova diff [FILE]\n\
+                kova notify <MESSAGE>\n\
+                kova status [--json]\n\
          \n\
          Arguments:\n\
          \x20 [FILE[:LINE[:COLUMN]]]   File to open; LINE and COLUMN are 1-based\n\
@@ -343,6 +420,32 @@ mod tests {
         assert_eq!(
             parse(&["a.java", "b.java"]),
             Err(CliParseError::UnexpectedArgument("b.java".into()))
+        );
+    }
+
+    #[test]
+    fn parses_diff_notify_and_status_subcommands() {
+        assert_eq!(parse(&["diff"]), Ok(CliCommand::Diff { path: None }));
+        assert_eq!(
+            parse(&["diff", "src/App.tsx"]),
+            Ok(CliCommand::Diff {
+                path: Some(PathBuf::from("src/App.tsx")),
+            })
+        );
+        assert_eq!(
+            parse(&["notify", "Waiting", "for", "approval"]),
+            Ok(CliCommand::Notify {
+                message: "Waiting for approval".into(),
+            })
+        );
+        assert_eq!(
+            parse(&["notify"]),
+            Err(CliParseError::MissingValue("notify <MESSAGE>"))
+        );
+        assert_eq!(parse(&["status"]), Ok(CliCommand::Status { json: false }));
+        assert_eq!(
+            parse(&["status", "--json"]),
+            Ok(CliCommand::Status { json: true })
         );
     }
 

@@ -18,6 +18,7 @@ pub mod diagnostics;
 pub mod herdr;
 pub mod hover_doc;
 pub mod io;
+pub mod ipc;
 pub mod menus;
 pub mod parameter_info;
 pub mod project_lifecycle;
@@ -318,6 +319,13 @@ pub enum AppEvent {
     FinishOperationCompleted(FinishOperationResult),
     /// Completed Crash/Debug-to-Agent handoff delivery (`KOVA-106`).
     AgentHandoffCompleted(AgentHandoffResult),
+    /// Local IPC request arrived from the `kova` CLI or `kova mcp` (`KOVA-142`, `KOVA-143`).
+    IpcRequest {
+        /// Decoded IPC command.
+        request: ipc::IpcRequest,
+        /// Oneshot channel for delivering the response back to the socket handler.
+        reply: oneshot::Sender<ipc::IpcResponse>,
+    },
 }
 
 /// Process-wide events independent of any single window's lifetime (`KOVA-054`).
@@ -1145,6 +1153,68 @@ pub fn handle_app_event(
         | AppEvent::FinishOperationCompleted(_)
         | AppEvent::AgentHandoffCompleted(_)) => {
             apply_worktree_app_event(shell, event, cx);
+        }
+        AppEvent::IpcRequest { request, reply } => {
+            let response = handle_ipc_request(shell, request, window, cx);
+            drop(reply.send(response));
+        }
+    }
+}
+
+fn handle_ipc_request(
+    shell: &mut WorkspaceShell,
+    request: ipc::IpcRequest,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<'_, WorkspaceShell>,
+) -> ipc::IpcResponse {
+    let app_version = || {
+        option_env!("KOVA_APP_VERSION")
+            .unwrap_or(env!("CARGO_PKG_VERSION"))
+            .to_owned()
+    };
+    match request {
+        ipc::IpcRequest::Ping => ipc::IpcResponse::Pong {
+            version: app_version(),
+            pid: std::process::id(),
+        },
+        ipc::IpcRequest::Open { path, line, column } => ipc::IpcResponse::Ok {
+            message: shell.ipc_open_path(&path, line, column, window, cx),
+        },
+        ipc::IpcRequest::Diff { path } => ipc::IpcResponse::Ok {
+            message: shell.ipc_open_diff(path.as_deref(), window, cx),
+        },
+        ipc::IpcRequest::Notify {
+            message,
+            project_root,
+            worktree_id,
+        } => {
+            shell.ipc_notify_attention(
+                &message,
+                project_root.as_deref(),
+                worktree_id.as_deref(),
+                cx,
+            );
+            ipc::IpcResponse::Ok {
+                message: "Notification delivered to Kova".to_owned(),
+            }
+        }
+        ipc::IpcRequest::Status => {
+            let state = shell.ipc_workspace_state(cx);
+            ipc::IpcResponse::Status {
+                snapshot: ipc::WorkspaceStatusSnapshot {
+                    version: app_version(),
+                    pid: std::process::id(),
+                    active_project: state.active_project,
+                    active_project_root: state.active_project_root,
+                    active_worktree_branch: state.active_worktree_branch,
+                    active_file: state.active_file,
+                    open_tabs: state.open_tabs,
+                    open_projects: state.open_projects,
+                    modules: state.modules,
+                    is_running: state.is_running,
+                    blocked_count: state.blocked_count,
+                },
+            }
         }
     }
 }
@@ -2360,6 +2430,10 @@ fn install_shell_sinks(
     ));
     let (quick_fix_sink, quick_fix_execute_sink) =
         quick_fix::quick_fix_sinks(runtime, events, typescript_lsp);
+    #[cfg(unix)]
+    if let Ok(socket_path) = ipc::default_socket_path() {
+        ipc::start_ipc_server(runtime, &socket_path, events.clone());
+    }
     shell.set_quick_fix_sink(quick_fix_sink);
     shell.set_quick_fix_execute_sink(quick_fix_execute_sink);
     shell.set_project_host_sink(project_host_sink);

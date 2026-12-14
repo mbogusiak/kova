@@ -671,6 +671,29 @@ pub(super) struct LastTestRun {
 /// Root GPUI view rendering the *Kova Islands* `IntelliJ` New UI workspace.
 /// Cached per-project UI state restored immediately when switching projects in the left
 /// `Project Rail` (`KOVA-137`), followed by a silent background refresh.
+/// Live workspace snapshot exposed to the local IPC server (`KOVA-142`, `KOVA-143`).
+#[derive(Debug, Clone)]
+pub struct IpcWorkspaceState {
+    /// Active project display name, if any.
+    pub active_project: Option<String>,
+    /// Active project/worktree root directory, if any.
+    pub active_project_root: Option<PathBuf>,
+    /// Active Git branch / worktree label, if any.
+    pub active_worktree_branch: Option<String>,
+    /// Active editor file path, if any.
+    pub active_file: Option<PathBuf>,
+    /// Open tab paths in the active pane.
+    pub open_tabs: Vec<PathBuf>,
+    /// Names of all projects in the Project Rail.
+    pub open_projects: Vec<String>,
+    /// Discovered monorepo module names in the active project.
+    pub modules: Vec<String>,
+    /// Whether any Run / Build / Test process is active.
+    pub is_running: bool,
+    /// Total number of attention alerts across projects/terminals.
+    pub blocked_count: usize,
+}
+
 /// Context menu opened by right-clicking a project tile in the left `Project Rail`.
 #[derive(Clone)]
 struct ProjectRailContextMenu {
@@ -10309,6 +10332,176 @@ impl WorkspaceShell {
                 cx.notify();
             }
         }
+    }
+
+    /// Returns a live workspace state snapshot for local IPC (`kova status`, `kova mcp`) (`KOVA-142`).
+    #[must_use]
+    pub fn ipc_workspace_state(&self, cx: &Context<'_, Self>) -> IpcWorkspaceState {
+        let active_project_root = self.project.root_owned();
+        let active_project = active_project_root
+            .as_ref()
+            .map(|_| self.project.name().to_owned());
+        let active_worktree_branch =
+            (!self.status_bar.git_branch.is_empty()).then(|| self.status_bar.git_branch.clone());
+        let active_file = self.active_document_key();
+        let open_tabs = self
+            .panes
+            .get(&self.active_pane)
+            .map(|pane| {
+                pane.tabs
+                    .tabs()
+                    .iter()
+                    .filter_map(|tab| tab.path.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let open_projects = self
+            .project_rail
+            .entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        let modules = self
+            .workspace_modules
+            .iter()
+            .map(|m| m.name.clone())
+            .collect();
+        let blocked_count = self.blocked_queue.items().len()
+            + self
+                .project_rail
+                .entries
+                .iter()
+                .map(|entry| self.project_terminal_attention_count(&entry.root, cx))
+                .sum::<usize>();
+        IpcWorkspaceState {
+            active_project,
+            active_project_root,
+            active_worktree_branch,
+            active_file,
+            open_tabs,
+            open_projects,
+            modules,
+            is_running: self.is_any_run_active(),
+            blocked_count,
+        }
+    }
+
+    /// Opens a file or directory in the running window on behalf of an IPC request (`KOVA-143`).
+    pub fn ipc_open_path(
+        &mut self,
+        path: &Path,
+        line: Option<usize>,
+        column: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> String {
+        window.activate_window();
+        if path.is_dir() {
+            self.switch_project_from_rail(path.to_path_buf(), window, cx);
+            return format!("Switched to project {}", path.display());
+        }
+        let relative = self
+            .project
+            .root()
+            .and_then(|root| path.strip_prefix(root).ok())
+            .unwrap_or(path);
+        let jump = line.map(|l| {
+            (
+                l.saturating_sub(1),
+                column.map_or(0, |c| c.saturating_sub(1)),
+            )
+        });
+        self.open_path(relative, jump, window, cx);
+        format!("Opened {}", relative.display())
+    }
+
+    /// Opens the Git diff view for `path` (or the active file) on behalf of an IPC request (`KOVA-143`).
+    pub fn ipc_open_diff(
+        &mut self,
+        path: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> String {
+        window.activate_window();
+        let target = if let Some(p) = path {
+            let rel = self
+                .project
+                .root()
+                .and_then(|root| p.strip_prefix(root).ok())
+                .unwrap_or(p);
+            Some(rel.to_string_lossy().into_owned())
+        } else {
+            self.active_document_key()
+                .map(|p| p.to_string_lossy().into_owned())
+        };
+        if let Some(rel) = target {
+            self.open_diff_view(
+                crate::DiffSource::LocalChanges { path: rel.clone() },
+                window,
+                cx,
+            );
+            format!("Opened diff for {rel}")
+        } else {
+            self.dock_layout.left_open = Some(DockToolId::Commit);
+            cx.notify();
+            "Opened Git panel".to_owned()
+        }
+    }
+
+    /// Raises an explicit agent attention alert from `kova notify` or MCP (`KOVA-142`, `KOVA-143`).
+    pub fn ipc_notify_attention(
+        &mut self,
+        message: &str,
+        project_root: Option<&Path>,
+        worktree_id: Option<&str>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let project_name = project_root
+            .and_then(|root| {
+                self.project_rail
+                    .entries
+                    .iter()
+                    .find(|e| e.root == root || root.starts_with(&e.root))
+                    .map(|e| e.name.clone())
+                    .or_else(|| root.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+            })
+            .unwrap_or_else(|| self.project.name().to_owned());
+        let branch = if self.status_bar.git_branch.is_empty() {
+            "main".to_owned()
+        } else {
+            self.status_bar.git_branch.clone()
+        };
+        let target_root = project_root
+            .or_else(|| self.canonical_project_root())
+            .or_else(|| self.project.root());
+        let resolved_ids = target_root.and_then(|r| {
+            let paths = kova_config::KovaPaths::resolve().ok()?;
+            let pid = kova_core::ProjectId::from_root(r, &paths).ok()?;
+            let wid = kova_core::WorktreeId::from_root(r, &paths)
+                .ok()
+                .or_else(|| self.active_worktree_id())?;
+            Some((pid, wid))
+        });
+        if let Some((project_id, wt_id)) = resolved_ids {
+            let session_id = format!(
+                "ipc-notify-{}",
+                worktree_id.unwrap_or_else(|| wt_id.as_str())
+            );
+            let item = BlockedQueueItem {
+                project_id,
+                project_name,
+                worktree_id: wt_id,
+                worktree_branch: branch,
+                session_id,
+                agent_name: "CLI Hook".to_owned(),
+                reason_badge: "NOTIFY".to_owned(),
+                summary: message.to_owned(),
+                since: Some("now".to_owned()),
+            };
+            self.blocked_queue.push_item(item);
+        }
+        self.set_notice(StatusKind::Info, format!("Agent: {message}"), cx);
+        cx.notify();
     }
 
     fn close_project_from_rail(

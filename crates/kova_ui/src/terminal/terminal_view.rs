@@ -87,6 +87,17 @@ impl TerminalLaunch {
             java_home.as_deref(),
         );
         config.scrollback = self.scrollback;
+        if let Ok(paths) = kova_config::KovaPaths::resolve() {
+            config
+                .env
+                .set("KOVA_SOCKET", paths.cache_dir().join("kova.sock"));
+            if let Some(cwd) = &self.cwd {
+                config.env.set("KOVA_PROJECT_ROOT", cwd);
+                if let Ok(wt_id) = kova_core::WorktreeId::from_root(cwd, &paths) {
+                    config.env.set("KOVA_WORKTREE_ID", wt_id.as_str());
+                }
+            }
+        }
         (config, java_home)
     }
 }

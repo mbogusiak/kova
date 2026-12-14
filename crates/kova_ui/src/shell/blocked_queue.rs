@@ -86,6 +86,19 @@ impl BlockedQueueModel {
         self.is_open
     }
 
+    /// Appends or replaces an attention alert item (used by `kova notify` / IPC, `KOVA-143`).
+    pub fn push_item(&mut self, item: BlockedQueueItem) {
+        if let Some(existing) = self
+            .items
+            .iter_mut()
+            .find(|existing| existing.session_id == item.session_id)
+        {
+            *existing = item;
+        } else {
+            self.items.push(item);
+        }
+    }
+
     /// Total number of blocked agents across all projects.
     #[must_use]
     pub fn count(&self) -> usize {
