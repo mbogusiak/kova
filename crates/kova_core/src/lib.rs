@@ -87,10 +87,11 @@ pub use project::{
     build_tool_command, detect_build_tool, detect_node_dev_base_port, discover_workspace_modules,
     distinct_module_stacks, is_dev_server_script, is_monorepo, load_recent_workspaces,
     load_workspace_contexts, load_workspace_session, load_workspace_session_or_default,
-    module_for_path, parse_build_tool_project, parse_package_json_scripts,
-    parse_package_json_scripts_from_str, project_display_name, record_recent_workspace,
-    resolve_jvm_module_root, resolve_module_root_for_markers, save_recent_workspaces,
-    save_workspace_contexts, save_workspace_session, scan_project, stack_label_for_build_system,
+    merge_gradle_live_tasks, module_for_path, parse_build_tool_project, parse_gradle_tasks_output,
+    parse_package_json_scripts, parse_package_json_scripts_from_str, project_display_name,
+    record_recent_workspace, resolve_jvm_module_root, resolve_module_root_for_markers,
+    save_recent_workspaces, save_workspace_contexts, save_workspace_session, scan_project,
+    stack_label_for_build_system,
 };
 pub use quick_fix::{
     QuickFixCandidate, QuickFixContext, QuickFixItem, QuickFixKind, QuickFixPreview,

@@ -553,14 +553,21 @@ fn parse_gradle(root: &Path) -> BuildToolProject {
         .as_ref()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default();
-    let name = root
-        .file_name()
-        .map_or_else(|| "Gradle".to_owned(), |n| n.to_string_lossy().into_owned());
+    let settings = ["settings.gradle.kts", "settings.gradle"]
+        .into_iter()
+        .map(|f| root.join(f))
+        .find(|p| p.is_file())
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    let name = gradle_root_project_name(&settings).unwrap_or_else(|| {
+        root.file_name()
+            .map_or_else(|| "Gradle".to_owned(), |n| n.to_string_lossy().into_owned())
+    });
     let task_groups = gradle_task_groups(&text);
     let dependencies = gradle_dependencies(&text);
     let repositories = gradle_repositories(&text);
     let plugins = gradle_plugins(&text);
-    let modules = gradle_modules(root, &text);
+    let modules = gradle_modules(root, &settings, &text);
     let mut sections = vec![
         BuildTreeNode::branch("Tasks", task_groups),
         BuildTreeNode::branch("Plugins", plugins),
@@ -575,6 +582,113 @@ fn parse_gradle(root: &Path) -> BuildToolProject {
         name,
         profiles: Vec::new(),
         sections,
+    }
+}
+
+fn gradle_root_project_name(settings: &str) -> Option<String> {
+    for line in settings.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("rootProject.name") {
+            let value = rest
+                .trim_start()
+                .strip_prefix('=')?
+                .trim()
+                .trim_matches(['"', '\'']);
+            if !value.is_empty() {
+                return Some(value.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Parses the plain-text output of `./gradlew tasks --all --console=plain` into grouped
+/// [`BuildTreeNode`] branches (`application`, `build`, `verification`, `publishing`, `help`,
+/// `other`) preserving task descriptions in [`BuildTreeNode::detail`] (`KOVA-151`).
+#[must_use]
+pub fn parse_gradle_tasks_output(stdout: &str) -> Vec<BuildTreeNode> {
+    let mut groups: Vec<(String, Vec<BuildTreeNode>)> = Vec::new();
+    let mut current_group: Option<String> = None;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.chars().all(|c| c == '-') {
+            continue;
+        }
+        if let Some(header) = line.strip_suffix(" tasks")
+            && !header.contains(" - ")
+            && !header.starts_with('>')
+        {
+            current_group = Some(header.trim().to_ascii_lowercase());
+            continue;
+        }
+        if line.starts_with("Rules") || line.starts_with("To see ") || line.starts_with("BUILD ") {
+            current_group = None;
+            continue;
+        }
+        let Some(group_name) = current_group.as_deref() else {
+            continue;
+        };
+        let (task_name, detail) = match line.split_once(" - ") {
+            Some((name, desc)) => (name.trim(), Some(desc.trim().to_owned())),
+            None => (line, None),
+        };
+        if task_name.is_empty() || task_name.contains(' ') {
+            continue;
+        }
+        if let Some((_, bucket)) = groups.iter_mut().find(|(g, _)| g == group_name) {
+            if !bucket.iter().any(|existing| existing.name == task_name) {
+                bucket.push(BuildTreeNode::item(task_name, detail, true));
+            }
+        } else {
+            groups.push((
+                group_name.to_owned(),
+                vec![BuildTreeNode::item(task_name, detail, true)],
+            ));
+        }
+    }
+
+    groups
+        .into_iter()
+        .filter(|(_, items)| !items.is_empty())
+        .map(|(name, items)| BuildTreeNode::branch(&name, items))
+        .collect()
+}
+
+/// Merges live-discovered Gradle task groups (from [`parse_gradle_tasks_output`]) into an
+/// existing [`BuildToolProject`]'s `Tasks` section without duplicating task names (`KOVA-151`).
+pub fn merge_gradle_live_tasks(project: &mut BuildToolProject, discovered: Vec<BuildTreeNode>) {
+    if discovered.is_empty() || project.tool != BuildToolKind::Gradle {
+        return;
+    }
+    let Some(tasks_section) = project.sections.iter_mut().find(|s| s.name == "Tasks") else {
+        project
+            .sections
+            .insert(0, BuildTreeNode::branch("Tasks", discovered));
+        return;
+    };
+    for group in discovered {
+        if let Some(existing_group) = tasks_section
+            .children
+            .iter_mut()
+            .find(|g| g.name.eq_ignore_ascii_case(&group.name))
+        {
+            for task in group.children {
+                if let Some(existing) = existing_group
+                    .children
+                    .iter_mut()
+                    .find(|t| t.name == task.name)
+                {
+                    if existing.detail.is_none() {
+                        existing.detail = task.detail;
+                    }
+                } else {
+                    existing_group.children.push(task);
+                }
+            }
+        } else {
+            tasks_section.children.push(group);
+        }
     }
 }
 
@@ -653,53 +767,19 @@ fn gradle_task_groups(text: &str) -> Vec<BuildTreeNode> {
     task_groups
 }
 
-fn gradle_modules(root: &Path, build_file: &str) -> Vec<BuildTreeNode> {
-    let settings = ["settings.gradle.kts", "settings.gradle"]
-        .into_iter()
-        .map(|file| root.join(file))
-        .find(|path| path.is_file())
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .unwrap_or_default();
-    let mut included = settings
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            line.strip_prefix("include")
-        })
-        .flat_map(|rest| {
-            rest.trim_start_matches([' ', '('])
-                .trim_end_matches([')', ' '])
-                .split(',')
-                .map(|entry| {
-                    entry
-                        .trim_matches([' ', '\'', '"'])
-                        .trim_start_matches(':')
-                        .replace(':', "/")
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    if build_file.trim().starts_with("include(") {
-        included.extend(
-            build_file
-                .lines()
-                .filter_map(|line| line.trim().strip_prefix("include("))
-                .flat_map(|rest| {
-                    rest.trim_end_matches(')')
-                        .split(',')
-                        .map(|entry| {
-                            entry
-                                .trim_matches([' ', '\'', '"'])
-                                .trim_start_matches(':')
-                                .replace(':', "/")
-                        })
-                        .collect::<Vec<_>>()
-                }),
-        );
+fn gradle_modules(root: &Path, settings: &str, build_file: &str) -> Vec<BuildTreeNode> {
+    let mut included = extract_gradle_includes(settings);
+    if build_file.contains("include(") {
+        included.extend(extract_gradle_includes(build_file));
     }
-    included
+    let mut unique = Vec::new();
+    for module in included {
+        if !module.is_empty() && !unique.contains(&module) {
+            unique.push(module);
+        }
+    }
+    unique
         .into_iter()
-        .filter(|module| !module.is_empty())
         .filter_map(|module| {
             let module_root = root.join(&module);
             let has_build = ["build.gradle.kts", "build.gradle"]
@@ -714,82 +794,202 @@ fn gradle_modules(root: &Path, build_file: &str) -> Vec<BuildTreeNode> {
         .collect()
 }
 
-fn gradle_dependencies(text: &str) -> Vec<BuildTreeNode> {
-    text.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let (configuration, rest) = if let Some((configuration, rest)) = line.split_once('(') {
-                (configuration, rest.trim_matches([')', ' ']))
+/// Extracts subproject paths from both single-line and multi-line `include(...)` / `include '...'`
+/// statements in `settings.gradle(.kts)` (`KOVA-151`).
+fn extract_gradle_includes(text: &str) -> Vec<String> {
+    let mut modules = Vec::new();
+    let mut in_multiline_include = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let body = if in_multiline_include {
+            if let Some((before_close, _)) = line.split_once(')') {
+                in_multiline_include = false;
+                before_close
             } else {
-                let (configuration, rest) = line.split_once(char::is_whitespace)?;
-                (configuration, rest)
-            };
-            if !matches!(
-                configuration,
-                "implementation"
-                    | "api"
-                    | "compileOnly"
-                    | "runtimeOnly"
-                    | "testImplementation"
-                    | "testRuntimeOnly"
-            ) {
-                return None;
+                line
             }
-            let coordinate = rest.trim_matches([')', '\'', '"', ' ']);
-            Some(BuildTreeNode::item(
-                coordinate,
-                Some(configuration.to_owned()),
-                false,
-            ))
-        })
+        } else if let Some(rest) = line.strip_prefix("include") {
+            let rest = rest.trim_start();
+            if let Some(after_paren) = rest.strip_prefix('(') {
+                if let Some((inside, _)) = after_paren.split_once(')') {
+                    inside
+                } else {
+                    in_multiline_include = true;
+                    after_paren
+                }
+            } else if rest.starts_with(['\'', '"']) {
+                rest
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+
+        for entry in body.split(',') {
+            let cleaned = entry
+                .trim_matches([' ', '\t', '\'', '"', ')'])
+                .trim_start_matches(':')
+                .replace(':', "/");
+            if !cleaned.is_empty() {
+                modules.push(cleaned);
+            }
+        }
+    }
+    modules
+}
+
+fn gradle_dependencies(text: &str) -> Vec<BuildTreeNode> {
+    let mut grouped: Vec<(&'static str, Vec<BuildTreeNode>)> = Vec::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.split("//").next().unwrap_or("").trim();
+        let (configuration, rest) = if let Some((configuration, rest)) = line.split_once('(') {
+            (configuration.trim(), rest.trim_end_matches([')', ' ']))
+        } else if let Some((configuration, rest)) = line.split_once(char::is_whitespace) {
+            (configuration.trim(), rest.trim())
+        } else {
+            continue;
+        };
+        let classpath_group = match configuration {
+            "implementation" | "api" | "compileOnly" => "compileClasspath",
+            "runtimeOnly" | "developmentOnly" => "runtimeClasspath",
+            "testImplementation" | "testCompileOnly" => "testCompileClasspath",
+            "testRuntimeOnly" => "testRuntimeClasspath",
+            "annotationProcessor" | "kapt" | "ksp" => "annotationProcessor",
+            _ => continue,
+        };
+        let unwrapped = rest
+            .strip_prefix("platform(")
+            .or_else(|| rest.strip_prefix("enforcedPlatform("))
+            .map_or(rest, |inner| inner.trim_end_matches([')', ' ']));
+        let coordinate = unwrapped.trim_matches([')', '\'', '"', ' ']);
+        if coordinate.is_empty() {
+            continue;
+        }
+        let item = BuildTreeNode::item(coordinate, Some(configuration.to_owned()), false);
+        if let Some((_, list)) = grouped.iter_mut().find(|(g, _)| *g == classpath_group) {
+            list.push(item);
+        } else {
+            grouped.push((classpath_group, vec![item]));
+        }
+    }
+
+    if grouped.len() <= 1 {
+        return grouped
+            .into_iter()
+            .next()
+            .map_or_else(Vec::new, |(_, items)| items);
+    }
+
+    grouped
+        .into_iter()
+        .map(|(group, items)| BuildTreeNode::branch(group, items))
         .collect()
 }
 
 fn gradle_repositories(text: &str) -> Vec<BuildTreeNode> {
-    text.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            ["mavenCentral()", "google()", "mavenLocal()"]
-                .contains(&line)
-                .then(|| BuildTreeNode::item(line.trim_end_matches("()"), None, false))
-                .or_else(|| {
-                    line.strip_prefix("url ").map(|url| {
-                        BuildTreeNode::item(url.trim_matches(['\'', '"', ' ']), None, false)
-                    })
-                })
-        })
-        .collect()
+    let mut repos = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        let candidate = if [
+            "mavenCentral()",
+            "google()",
+            "mavenLocal()",
+            "gradlePluginPortal()",
+        ]
+        .contains(&line)
+        {
+            Some(line.trim_end_matches("()").to_owned())
+        } else if let Some(rest) = line.strip_prefix("maven(") {
+            let url = rest
+                .split_once(')')
+                .map_or(rest, |(u, _)| u)
+                .trim_matches(['"', '\'', ' ']);
+            (!url.is_empty()).then(|| url.to_owned())
+        } else if let Some(idx) = line.find("url") {
+            let rest = &line[idx + 3..];
+            let trimmed = rest
+                .trim_start()
+                .trim_start_matches('=')
+                .trim()
+                .trim_end_matches(['}', ' ']);
+            let unwrapped = trimmed
+                .strip_prefix("uri(")
+                .map_or(trimmed, |inner| inner.trim_end_matches([')', ' ']));
+            let url = unwrapped.trim_matches(['\'', '"', ' ']);
+            (!url.is_empty()).then(|| url.to_owned())
+        } else {
+            None
+        };
+        if let Some(name) = candidate
+            && !repos.iter().any(|r: &BuildTreeNode| r.name == name)
+        {
+            repos.push(BuildTreeNode::item(name, None, false));
+        }
+    }
+    repos
 }
 
 fn gradle_plugins(text: &str) -> Vec<BuildTreeNode> {
     let mut in_plugins = false;
-    text.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.starts_with("plugins {") {
-                in_plugins = true;
-                return None;
-            }
-            if in_plugins && line.starts_with('}') {
-                in_plugins = false;
-                return None;
-            }
-            if !in_plugins {
-                return None;
-            }
-            let id = line
-                .strip_prefix("id(")
-                .or_else(|| line.strip_prefix("id "))?;
-            let id = id
-                .split_once(')')
-                .map_or(id, |(value, _)| value)
+    let mut plugins = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.split("//").next().unwrap_or("").trim();
+        if line.starts_with("plugins {") {
+            in_plugins = true;
+            continue;
+        }
+        if in_plugins && line.starts_with('}') {
+            in_plugins = false;
+            continue;
+        }
+        if !in_plugins || line.is_empty() {
+            continue;
+        }
+        let id = if let Some(rest) = line
+            .strip_prefix("id(")
+            .or_else(|| line.strip_prefix("id "))
+        {
+            rest.split_once(')')
+                .map_or(rest, |(value, _)| value)
                 .split_whitespace()
                 .next()
                 .unwrap_or_default()
-                .trim_matches(['\'', '"', ' ', '(']);
-            (!id.is_empty()).then(|| BuildTreeNode::item(id, None, false))
-        })
-        .collect()
+                .trim_matches(['\'', '"', ' ', '('])
+                .to_owned()
+        } else if let Some(rest) = line.strip_prefix("kotlin(") {
+            let plugin = rest
+                .split_once(')')
+                .map_or(rest, |(value, _)| value)
+                .trim_matches(['\'', '"', ' ']);
+            if plugin.is_empty() {
+                String::new()
+            } else {
+                format!("org.jetbrains.kotlin.{plugin}")
+            }
+        } else if let Some(rest) = line.strip_prefix("alias(") {
+            rest.split_once(')')
+                .map_or(rest, |(value, _)| value)
+                .trim()
+                .to_owned()
+        } else if matches!(line, "java" | "application" | "groovy" | "jacoco" | "war") {
+            line.to_owned()
+        } else {
+            String::new()
+        };
+        if !id.is_empty() && !plugins.iter().any(|p: &BuildTreeNode| p.name == id) {
+            plugins.push(BuildTreeNode::item(id, None, false));
+        }
+    }
+    plugins
 }
 
 fn xml_blocks<'a>(text: &'a str, tag: &str) -> Vec<&'a str> {
@@ -1264,5 +1464,141 @@ mod tests {
         );
         assert_eq!(npm_linked.computed_port, Some(5176));
         assert_eq!(npm_linked.env.get("PORT").map(String::as_str), Some("5176"));
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end Gradle Kotlin/Groovy DSL + live tasks verification"
+    )]
+    fn parses_gradle_multiline_settings_grouped_dependencies_kotlin_dsl_and_live_tasks() {
+        let dir = tempfile::tempdir().expect("gradle temp dir");
+        let root = dir.path();
+        std::fs::write(
+            root.join("settings.gradle.kts"),
+            "rootProject.name = \"orders-platform\"\ninclude(\n    \":backend\",\n    \":shared\",\n)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("build.gradle.kts"),
+            r#"
+plugins {
+    kotlin("jvm") version "2.1.0"
+    id("org.springframework.boot") version "3.4.0"
+    java
+}
+repositories {
+    mavenCentral()
+    gradlePluginPortal()
+    maven { url = uri("https://repo.spring.io/milestone") }
+}
+dependencies {
+    implementation(platform("org.springframework.boot:spring-boot-dependencies:3.4.0"))
+    implementation("org.springframework.boot:spring-boot-starter-web")
+    runtimeOnly("org.postgresql:postgresql")
+    testImplementation("org.junit.jupiter:junit-jupiter:5.11.0")
+    annotationProcessor("org.projectlombok:lombok:1.18.34")
+}
+"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("backend")).unwrap();
+        std::fs::write(root.join("backend/build.gradle.kts"), "").unwrap();
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::write(root.join("shared/build.gradle.kts"), "").unwrap();
+
+        let mut project = parse_build_tool_project(root).expect("gradle project");
+        assert_eq!(project.name, "orders-platform");
+
+        // Multi-line includes
+        let modules = project
+            .sections
+            .iter()
+            .find(|s| s.name == "Modules")
+            .expect("Modules section");
+        assert!(modules.children.iter().any(|m| m.name == "backend"));
+        assert!(modules.children.iter().any(|m| m.name == "shared"));
+
+        // Grouped dependencies by classpath
+        let deps = project
+            .sections
+            .iter()
+            .find(|s| s.name == "Dependencies")
+            .expect("Dependencies section");
+        assert!(deps.children.iter().any(|g| g.name == "compileClasspath"));
+        assert!(deps.children.iter().any(|g| g.name == "runtimeClasspath"));
+        assert!(
+            deps.children
+                .iter()
+                .any(|g| g.name == "testCompileClasspath")
+        );
+        assert!(
+            deps.children
+                .iter()
+                .any(|g| g.name == "annotationProcessor")
+        );
+
+        // Kotlin DSL repositories & plugins
+        let repos = project
+            .sections
+            .iter()
+            .find(|s| s.name == "Repositories")
+            .expect("Repositories section");
+        assert!(
+            repos
+                .children
+                .iter()
+                .any(|r| r.name == "gradlePluginPortal")
+        );
+        assert!(
+            repos
+                .children
+                .iter()
+                .any(|r| r.name == "https://repo.spring.io/milestone")
+        );
+
+        let plugins = project
+            .sections
+            .iter()
+            .find(|s| s.name == "Plugins")
+            .expect("Plugins section");
+        assert!(
+            plugins
+                .children
+                .iter()
+                .any(|p| p.name == "org.jetbrains.kotlin.jvm")
+        );
+
+        // Live `./gradlew tasks --all` output parsing & merge
+        let live_output = "\
+> Task :tasks
+
+Application tasks
+-----------------
+bootRun - Runs this project as a Spring Boot application.
+
+Verification tasks
+------------------
+spotlessCheck - Runs spotless formatting checks.
+test - Runs the unit tests.
+
+Publishing tasks
+----------------
+publishToMavenLocal - Publishes all Maven publications.
+";
+        let discovered = parse_gradle_tasks_output(live_output);
+        merge_gradle_live_tasks(&mut project, discovered);
+
+        let tasks = project
+            .sections
+            .iter()
+            .find(|s| s.name == "Tasks")
+            .expect("Tasks section");
+        assert!(tasks.children.iter().any(|g| {
+            g.name == "verification" && g.children.iter().any(|t| t.name == "spotlessCheck")
+        }));
+        assert!(tasks.children.iter().any(|g| {
+            g.name == "publishing" && g.children.iter().any(|t| t.name == "publishToMavenLocal")
+        }));
     }
 }
