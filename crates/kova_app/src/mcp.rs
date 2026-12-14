@@ -129,6 +129,10 @@ where
 
 /// Returns the MCP tool manifest exposed by `kova mcp` (`KOVA-144`).
 #[must_use]
+#[allow(
+    clippy::too_many_lines,
+    reason = "declarative JSON schema manifest of all Kova MCP tools"
+)]
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -228,6 +232,57 @@ pub fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "list_run_configs",
+            "description": "Lists all available Run Configurations in the active Kova project (including auto-discovered monorepo module runners).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "run_tests",
+            "description": "Runs all project tests or a specific test class / method target inside Kova's Test Runner.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Optional test target (e.g. 'OrderServiceTest' or 'OrderServiceTest#createsOrder'). Omit to run all tests."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "list_datasources",
+            "description": "Lists configured database datasources in Kova's Database Explorer along with environment tags, read-only status, and loaded schemas.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_schema_ddl",
+            "description": "Returns SQL DDL (CREATE TABLE with columns, types, nullability, and primary keys) from a connected Kova datasource.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "datasource": {
+                        "type": "string",
+                        "description": "Datasource name or id (see list_datasources)."
+                    },
+                    "table": {
+                        "type": "string",
+                        "description": "Optional table name or substring filter."
+                    }
+                },
+                "required": ["datasource"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -286,6 +341,23 @@ where
         "run_config" => IpcRequest::RunConfig {
             name: args.get("name").and_then(Value::as_str).map(str::to_owned),
         },
+        "list_run_configs" => IpcRequest::ListRunConfigs,
+        "run_tests" => IpcRequest::RunTests {
+            target: args
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        },
+        "list_datasources" => IpcRequest::ListDataSources,
+        "get_schema_ddl" => {
+            let Some(datasource) = args.get("datasource").and_then(Value::as_str) else {
+                return mcp_tool_error("Missing required argument 'datasource'");
+            };
+            IpcRequest::GetSchemaDdl {
+                datasource: datasource.to_owned(),
+                table: args.get("table").and_then(Value::as_str).map(str::to_owned),
+            }
+        }
         other => return mcp_tool_error(&format!("Unknown tool: {other}")),
     };
 
@@ -304,6 +376,15 @@ where
             let text = serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_owned());
             mcp_tool_text(&text)
         }
+        Ok(IpcResponse::RunConfigs { items }) => {
+            let text = serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_owned());
+            mcp_tool_text(&text)
+        }
+        Ok(IpcResponse::DataSources { items }) => {
+            let text = serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_owned());
+            mcp_tool_text(&text)
+        }
+        Ok(IpcResponse::SchemaDdl { ddl }) => mcp_tool_text(&ddl),
         Ok(IpcResponse::Pong { version, pid }) => {
             mcp_tool_text(&format!("Kova v{version} ({pid})"))
         }

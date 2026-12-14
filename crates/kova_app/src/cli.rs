@@ -104,6 +104,13 @@ pub enum CliCommand {
         /// Target branch name or substring.
         branch: String,
     },
+    /// Install a `kova` CLI symlink into `PATH` (default `~/.local/bin`) (`KOVA-150`).
+    InstallCli {
+        /// Optional target directory override (`--dir <DIR>`).
+        dir: Option<PathBuf>,
+    },
+    /// Register `kova mcp` in Claude Code, Gemini CLI, and Codex CLI (`KOVA-150`).
+    InstallMcp,
     /// Print usage and exit with code `0`.
     PrintHelp,
     /// Print the package version and exit with code `0`.
@@ -333,6 +340,37 @@ where
                     other => return Err(CliParseError::UnknownOption(other.to_owned())),
                 }
             }
+            "install-cli" => {
+                iter.next();
+                let mut dir = None;
+                while let Some(raw) = iter.next() {
+                    let arg = raw.into_string().map_err(|os| {
+                        CliParseError::NonUtf8Argument(os.to_string_lossy().into_owned())
+                    })?;
+                    match arg.as_str() {
+                        "--dir" => {
+                            let val = iter.next().ok_or(CliParseError::MissingValue("--dir"))?;
+                            dir = Some(PathBuf::from(val));
+                        }
+                        "-h" | "--help" => return Ok(CliCommand::PrintHelp),
+                        other => return Err(CliParseError::UnknownOption(other.to_owned())),
+                    }
+                }
+                return Ok(CliCommand::InstallCli { dir });
+            }
+            "install-mcp" => {
+                iter.next();
+                if let Some(raw) = iter.next() {
+                    let arg = raw.into_string().map_err(|os| {
+                        CliParseError::NonUtf8Argument(os.to_string_lossy().into_owned())
+                    })?;
+                    if arg == "-h" || arg == "--help" {
+                        return Ok(CliCommand::PrintHelp);
+                    }
+                    return Err(CliParseError::UnknownOption(arg));
+                }
+                return Ok(CliCommand::InstallMcp);
+            }
             _ => {}
         }
     }
@@ -433,6 +471,8 @@ pub fn help_text() -> String {
                 kova logs [--tail N] [--errors]\n\
                 kova wt list [--json] | switch <BRANCH>\n\
                 kova mcp\n\
+                kova install-cli [--dir <DIR>]\n\
+                kova install-mcp\n\
          \n\
          Arguments:\n\
          \x20 [FILE[:LINE[:COLUMN]]]   File to open; LINE and COLUMN are 1-based\n\
@@ -639,6 +679,13 @@ mod tests {
                 branch: "feat/demo".into(),
             })
         );
+        assert_eq!(
+            parse(&["install-cli", "--dir", "/usr/local/bin"]),
+            Ok(CliCommand::InstallCli {
+                dir: Some(PathBuf::from("/usr/local/bin")),
+            })
+        );
+        assert_eq!(parse(&["install-mcp"]), Ok(CliCommand::InstallMcp));
     }
 
     #[test]

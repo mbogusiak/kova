@@ -10,6 +10,10 @@ use kova_app::cli::{self, CliCommand};
 /// Exit code for invalid command-line usage.
 const USAGE_EXIT_CODE: u8 = 2;
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "top-level CLI subcommand dispatch table"
+)]
 fn main() -> ExitCode {
     let process_start = Instant::now();
     match cli::parse_args(std::env::args_os()) {
@@ -65,6 +69,32 @@ fn main() -> ExitCode {
         Ok(CliCommand::WtSwitch { branch }) => {
             run_ipc_command(&kova_app::ipc::IpcRequest::SwitchWorktree { branch }, false)
         }
+        Ok(CliCommand::InstallCli { dir }) => {
+            #[cfg(unix)]
+            match kova_app::install::install_cli_symlink(dir.as_deref()) {
+                Ok(msg) => write_line(&mut std::io::stdout().lock(), &msg),
+                Err(err) => {
+                    let _ = write_line(&mut std::io::stderr().lock(), &format!("kova: {err}"));
+                    ExitCode::FAILURE
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = dir;
+                let _ = write_line(
+                    &mut std::io::stderr().lock(),
+                    "kova: install-cli is currently supported on Unix platforms only",
+                );
+                ExitCode::FAILURE
+            }
+        }
+        Ok(CliCommand::InstallMcp) => match kova_app::install::register_mcp_clients() {
+            Ok(msg) => write_line(&mut std::io::stdout().lock(), &msg),
+            Err(err) => {
+                let _ = write_line(&mut std::io::stderr().lock(), &format!("kova: {err}"));
+                ExitCode::FAILURE
+            }
+        },
         Ok(CliCommand::Open {
             target,
             config_dir_override,
@@ -174,6 +204,17 @@ fn run_ipc_command(request: &kova_app::ipc::IpcRequest, json: bool) -> ExitCode 
                     .join("\n")
             };
             write_line(&mut std::io::stdout().lock(), &text)
+        }
+        Ok(kova_app::ipc::IpcResponse::RunConfigs { items }) => {
+            let text = serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_owned());
+            write_line(&mut std::io::stdout().lock(), &text)
+        }
+        Ok(kova_app::ipc::IpcResponse::DataSources { items }) => {
+            let text = serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_owned());
+            write_line(&mut std::io::stdout().lock(), &text)
+        }
+        Ok(kova_app::ipc::IpcResponse::SchemaDdl { ddl }) => {
+            write_line(&mut std::io::stdout().lock(), &ddl)
         }
         Ok(kova_app::ipc::IpcResponse::Pong { version, pid }) => write_line(
             &mut std::io::stdout().lock(),

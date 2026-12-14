@@ -17,6 +17,7 @@ pub mod definition;
 pub mod diagnostics;
 pub mod herdr;
 pub mod hover_doc;
+pub mod install;
 pub mod io;
 pub mod ipc;
 pub mod mcp;
@@ -1162,6 +1163,10 @@ pub fn handle_app_event(
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "central match table dispatching all local IPC commands onto WorkspaceShell"
+)]
 fn handle_ipc_request(
     shell: &mut WorkspaceShell,
     request: ipc::IpcRequest,
@@ -1254,6 +1259,44 @@ fn handle_ipc_request(
         ipc::IpcRequest::SwitchWorktree { branch } => {
             match shell.ipc_switch_worktree(&branch, cx) {
                 Ok(message) => ipc::IpcResponse::Ok { message },
+                Err(message) => ipc::IpcResponse::Error { message },
+            }
+        }
+        ipc::IpcRequest::ListRunConfigs => {
+            let items = shell
+                .ipc_list_run_configs()
+                .into_iter()
+                .map(|c| ipc::IpcRunConfig {
+                    name: c.name,
+                    kind: c.kind.to_owned(),
+                    working_dir: c.working_dir,
+                    task: c.task,
+                })
+                .collect();
+            ipc::IpcResponse::RunConfigs { items }
+        }
+        ipc::IpcRequest::RunTests { target } => ipc::IpcResponse::Ok {
+            message: shell.ipc_run_tests(target.as_deref(), cx),
+        },
+        ipc::IpcRequest::ListDataSources => {
+            let items = shell
+                .ipc_list_datasources()
+                .into_iter()
+                .map(|d| ipc::IpcDataSource {
+                    id: d.id,
+                    name: d.name,
+                    engine: d.engine,
+                    environment: d.environment,
+                    read_only: d.read_only,
+                    connected: d.connected,
+                    schemas: d.schemas,
+                })
+                .collect();
+            ipc::IpcResponse::DataSources { items }
+        }
+        ipc::IpcRequest::GetSchemaDdl { datasource, table } => {
+            match shell.ipc_get_schema_ddl(&datasource, table.as_deref()) {
+                Ok(ddl) => ipc::IpcResponse::SchemaDdl { ddl },
                 Err(message) => ipc::IpcResponse::Error { message },
             }
         }

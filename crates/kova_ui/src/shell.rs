@@ -686,6 +686,38 @@ pub struct IpcDiagnosticItem {
     pub message: String,
 }
 
+/// One run configuration entry exposed over local IPC / MCP (`KOVA-146`).
+#[derive(Debug, Clone)]
+pub struct IpcRunConfigItem {
+    /// Display name (e.g. `"backend · bootRun"` or `"storefront · pnpm dev"`).
+    pub name: String,
+    /// Configuration kind label (e.g. `"Gradle"`, `"Node"`, `"Flutter"`).
+    pub kind: &'static str,
+    /// Optional module working directory relative to project root.
+    pub working_dir: Option<String>,
+    /// Optional task/script/goal string.
+    pub task: Option<String>,
+}
+
+/// One database datasource summary exposed over local IPC / MCP (`KOVA-146`).
+#[derive(Debug, Clone)]
+pub struct IpcDataSourceItem {
+    /// Stable datasource identifier.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Engine label (e.g. `"PostgreSQL"`, `"MySQL"`, `"SQLite"`).
+    pub engine: String,
+    /// Environment tag (e.g. `"LOCAL"`, `"STAGING"`, `"PROD"`).
+    pub environment: String,
+    /// Whether the datasource is marked read-only.
+    pub read_only: bool,
+    /// Whether a live connection is currently established.
+    pub connected: bool,
+    /// Loaded schema names.
+    pub schemas: Vec<String>,
+}
+
 /// One worktree entry exposed over local IPC (`KOVA-147`).
 #[derive(Debug, Clone)]
 pub struct IpcWorktreeItem {
@@ -10677,6 +10709,139 @@ impl WorkspaceShell {
         });
         cx.notify();
         Ok(format!("Switched to worktree '{}'", target.branch))
+    }
+
+    /// Lists available Run Configurations for the active project (`KOVA-146`).
+    #[must_use]
+    pub fn ipc_list_run_configs(&self) -> Vec<IpcRunConfigItem> {
+        self.run_configs
+            .iter()
+            .map(|c| IpcRunConfigItem {
+                name: c.name.clone(),
+                kind: c.kind.label(),
+                working_dir: c.working_dir.clone(),
+                task: c.task.clone(),
+            })
+            .collect()
+    }
+
+    /// Runs all tests or a specific test class/method target (`KOVA-146`).
+    pub fn ipc_run_tests(&mut self, target: Option<&str>, cx: &mut Context<'_, Self>) -> String {
+        if let Some(t) = target.map(str::trim).filter(|t| !t.is_empty()) {
+            let request = self.test_runner.new_request_in_worktree(
+                self.active_worktree_id(),
+                test_label(t),
+                vec![t.to_owned()],
+                self.project.root_owned(),
+                None,
+            );
+            self.start_test_run(request, cx);
+            format!("Started test run for '{t}'")
+        } else {
+            self.run_all_tests_action(cx);
+            "Started all project tests".to_owned()
+        }
+    }
+
+    /// Lists configured database datasources in Kova's Database Explorer (`KOVA-146`).
+    #[must_use]
+    pub fn ipc_list_datasources(&self) -> Vec<IpcDataSourceItem> {
+        self.db_explorer
+            .sources()
+            .iter()
+            .map(|entry| {
+                let cfg = &entry.summary.config;
+                let connected = matches!(entry.summary.status, ConnectionStatus::Connected { .. });
+                let schemas = self.db_explorer.schema_names(&cfg.id);
+                IpcDataSourceItem {
+                    id: cfg.id.0.clone(),
+                    name: cfg.name.clone(),
+                    engine: format!("{:?}", cfg.engine),
+                    environment: format!("{:?}", cfg.environment),
+                    read_only: cfg.read_only,
+                    connected,
+                    schemas,
+                }
+            })
+            .collect()
+    }
+
+    /// Returns formatted SQL DDL for a datasource table (or all loaded tables) (`KOVA-146`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no matching datasource or loaded schema is found.
+    pub fn ipc_get_schema_ddl(
+        &self,
+        datasource: &str,
+        table: Option<&str>,
+    ) -> Result<String, String> {
+        let query = datasource.trim();
+        let entry = self
+            .db_explorer
+            .sources()
+            .iter()
+            .find(|e| {
+                e.summary.config.name.eq_ignore_ascii_case(query)
+                    || e.summary.config.id.0.eq_ignore_ascii_case(query)
+            })
+            .ok_or_else(|| format!("No datasource matching '{query}'"))?;
+        let schemas = self.db_explorer.schemas_for(&entry.summary.config.id);
+        if schemas.is_empty() {
+            return Err(format!(
+                "Datasource '{}' has no loaded schema yet (open/connect it in Kova Database panel first).",
+                entry.summary.config.name
+            ));
+        }
+
+        let table_filter = table.map(|t| t.trim().to_ascii_lowercase());
+        let mut out = String::new();
+        for schema in schemas {
+            let crate::database::LoadState::Loaded(objects) = &schema.objects_state else {
+                continue;
+            };
+            for tbl in &objects.tables {
+                if let Some(ref filter) = table_filter
+                    && !tbl.name.to_ascii_lowercase().contains(filter)
+                {
+                    continue;
+                }
+                let _ = fmt::Write::write_fmt(
+                    &mut out,
+                    format_args!("CREATE TABLE {}.{} (\n", tbl.schema, tbl.name),
+                );
+                if let crate::database::LoadState::Loaded(cols) = &tbl.columns_state {
+                    for (idx, col) in cols.iter().enumerate() {
+                        let sep = if idx + 1 == cols.len() { "" } else { "," };
+                        let null_flag = if col.nullable { "" } else { " NOT NULL" };
+                        let pk_flag = if col.is_primary_key {
+                            " PRIMARY KEY"
+                        } else {
+                            ""
+                        };
+                        let _ = fmt::Write::write_fmt(
+                            &mut out,
+                            format_args!(
+                                "  {} {}{}{}{sep}\n",
+                                col.name, col.data_type, null_flag, pk_flag
+                            ),
+                        );
+                    }
+                } else {
+                    out.push_str("  -- columns not yet expanded\n");
+                }
+                out.push_str(");\n\n");
+            }
+        }
+
+        if out.is_empty() {
+            Err(format!(
+                "No matching loaded tables in datasource '{}'",
+                entry.summary.config.name
+            ))
+        } else {
+            Ok(out.trim_end().to_owned())
+        }
     }
 
     fn close_project_from_rail(

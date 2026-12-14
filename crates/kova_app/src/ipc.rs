@@ -78,6 +78,54 @@ pub enum IpcRequest {
         /// Target branch name or substring.
         branch: String,
     },
+    /// List available Run Configurations for the active project (`KOVA-146`).
+    ListRunConfigs,
+    /// Run all project tests or a specific test class/method target (`KOVA-146`).
+    RunTests {
+        /// Optional test target (class or `Class#method`); `None` runs all tests.
+        target: Option<String>,
+    },
+    /// List configured database datasources in Kova's Database Explorer (`KOVA-146`).
+    ListDataSources,
+    /// Fetch SQL DDL for a datasource table (or all loaded tables) (`KOVA-146`).
+    GetSchemaDdl {
+        /// Datasource name or id.
+        datasource: String,
+        /// Optional table name or substring filter.
+        table: Option<String>,
+    },
+}
+
+/// Serializable run configuration summary returned by [`IpcRequest::ListRunConfigs`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcRunConfig {
+    /// Display name.
+    pub name: String,
+    /// Runner kind label.
+    pub kind: String,
+    /// Optional module working directory relative to project root.
+    pub working_dir: Option<String>,
+    /// Optional task/script/goal string.
+    pub task: Option<String>,
+}
+
+/// Serializable database datasource summary returned by [`IpcRequest::ListDataSources`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcDataSource {
+    /// Stable datasource identifier.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Engine label.
+    pub engine: String,
+    /// Environment tag.
+    pub environment: String,
+    /// Whether the datasource is marked read-only.
+    pub read_only: bool,
+    /// Whether a live connection is currently established.
+    pub connected: bool,
+    /// Loaded schema names.
+    pub schemas: Vec<String>,
 }
 
 /// Serializable diagnostic entry returned by [`IpcRequest::Diagnostics`].
@@ -170,6 +218,21 @@ pub enum IpcResponse {
     Worktrees {
         /// Worktrees attached to the active project.
         items: Vec<IpcWorktree>,
+    },
+    /// Reply to [`IpcRequest::ListRunConfigs`].
+    RunConfigs {
+        /// Available Run Configurations in the active project.
+        items: Vec<IpcRunConfig>,
+    },
+    /// Reply to [`IpcRequest::ListDataSources`].
+    DataSources {
+        /// Configured database datasources.
+        items: Vec<IpcDataSource>,
+    },
+    /// Reply to [`IpcRequest::GetSchemaDdl`].
+    SchemaDdl {
+        /// Generated SQL DDL text.
+        ddl: String,
     },
     /// Request failed with an actionable error message.
     Error {
