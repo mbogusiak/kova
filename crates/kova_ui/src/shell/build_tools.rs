@@ -449,11 +449,7 @@ fn collect_all_branch_paths(project: &BuildToolProject, expanded: &mut BTreeSet<
     }
 }
 
-fn collect_node_branch_paths(
-    node: &BuildTreeNode,
-    path: &str,
-    expanded: &mut BTreeSet<String>,
-) {
+fn collect_node_branch_paths(node: &BuildTreeNode, path: &str, expanded: &mut BTreeSet<String>) {
     if !node.children.is_empty() {
         expanded.insert(path.to_owned());
         for child in &node.children {
@@ -704,9 +700,11 @@ impl WorkspaceShell {
                 .min_h(px(0.0))
                 .overflow_scroll()
                 .py(px(4.0))
-                .children(rows.into_iter().enumerate().map(|(index, entry)| {
-                    self.render_build_tool_row(index, entry, p, cx)
-                }))
+                .children(
+                    rows.into_iter()
+                        .enumerate()
+                        .map(|(index, entry)| self.render_build_tool_row(index, entry, p, cx)),
+                )
         } else {
             div()
                 .id("build-tools-empty")
@@ -884,16 +882,14 @@ impl WorkspaceShell {
             Some(p.text_muted)
         };
 
-        let mut bar = div()
-            .flex()
-            .items_center()
-            .gap(px(2.0))
-            .child(icon_btn("reload", "↻", false, None).on_click(cx.listener(
+        let mut bar = div().flex().items_center().gap(px(2.0)).child(
+            icon_btn("reload", "↻", false, None).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     this.build_tools.reload(this.project.root_owned());
                     cx.notify();
                 },
-            )));
+            )),
+        );
 
         if tool == Some(BuildToolKind::Maven) {
             bar = bar.child(icon_btn("sources", "↓", false, None).on_click(cx.listener(
@@ -1090,7 +1086,14 @@ fn render_row_icon(kind: BuildRowKind, p: Palette) -> AnyElement {
         BuildRowKind::Metadata => {
             let dot_color = p.text_muted;
             vector_icon(16.0, 16.0, move |ox, oy, window| {
-                paint_outlined_rounded_rect(window, (ox, oy), (4.5, 4.5, 7.0, 7.0), 1.5, 1.2, dot_color);
+                paint_outlined_rounded_rect(
+                    window,
+                    (ox, oy),
+                    (4.5, 4.5, 7.0, 7.0),
+                    1.5,
+                    1.2,
+                    dot_color,
+                );
             })
         }
     }
@@ -1272,10 +1275,8 @@ mod tests {
 
     #[test]
     fn maven_visible_rows_default_expand_project_and_lifecycle_like_intellij() {
-        let root = std::env::temp_dir().join(format!(
-            "kova-ui-maven-visible-rows-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("kova-ui-maven-visible-rows-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&root));
         std::fs::create_dir_all(&root).expect("create temp maven project");
         std::fs::write(
@@ -1298,7 +1299,10 @@ mod tests {
         assert_eq!(rows[0].name, "Profiles");
         assert!(!rows[0].is_expanded);
         assert_eq!(rows[1].name, "kitchen-management-api");
-        assert_eq!(rows[1].kind, BuildRowKind::ProjectRoot(BuildToolKind::Maven));
+        assert_eq!(
+            rows[1].kind,
+            BuildRowKind::ProjectRoot(BuildToolKind::Maven)
+        );
         assert!(rows[1].is_expanded);
         assert!(rows.iter().any(|r| r.name == "Lifecycle" && r.is_expanded));
         assert!(rows.iter().any(|r| r.name == "clean" && r.runnable));
