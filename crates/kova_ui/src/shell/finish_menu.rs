@@ -14,9 +14,8 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    ClickEvent, Context, Div, FontWeight, InteractiveElement as _, Keystroke, MouseButton,
-    MouseDownEvent, ParentElement as _, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px,
+    Context, Div, FontWeight, InteractiveElement as _, Keystroke, MouseButton, MouseDownEvent,
+    ParentElement as _, Stateful, Styled as _, Window, div, px,
 };
 use kova_config::redact_sensitive_text;
 use kova_core::{ProjectId, WorktreeId};
@@ -497,10 +496,14 @@ impl WorkspaceShell {
                         .items_center()
                         .cursor_pointer()
                         .text_color(p.text_secondary)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                            this.finish_menu.cancel_confirmation();
-                            cx.notify();
-                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
+                                this.finish_menu.cancel_confirmation();
+                                cx.notify();
+                            }),
+                        )
                         .child("Cancel"),
                 )
                 .child(
@@ -515,12 +518,16 @@ impl WorkspaceShell {
                         .cursor_pointer()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(hsla_from_rgba(theme.text().inverse))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                            if let Some(cmd) = this.finish_menu.confirm() {
-                                this.emit_worktree_command(cmd);
-                            }
-                            cx.notify();
-                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
+                                if let Some(cmd) = this.finish_menu.confirm() {
+                                    this.emit_worktree_command(cmd);
+                                }
+                                cx.notify();
+                            }),
+                        )
                         .child("Confirm"),
                 ),
         );
@@ -590,14 +597,18 @@ impl WorkspaceShell {
                     .when(action.enabled, |el| {
                         el.cursor_pointer()
                             .hover(move |style| style.bg(p.hover))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                                if let FinishOutcome::Dispatch(cmd) =
-                                    this.finish_menu.select_action(kind)
-                                {
-                                    this.emit_worktree_command(cmd);
-                                }
-                                cx.notify();
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                    cx.stop_propagation();
+                                    if let FinishOutcome::Dispatch(cmd) =
+                                        this.finish_menu.select_action(kind)
+                                    {
+                                        this.emit_worktree_command(cmd);
+                                    }
+                                    cx.notify();
+                                }),
+                            )
                     })
                     .child(
                         div()

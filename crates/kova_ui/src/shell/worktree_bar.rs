@@ -2192,6 +2192,10 @@ impl WorkspaceShell {
     }
 
     /// Renders the per-worktree item context menu overlay when open.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "declarative GPUI worktree item context menu with backdrop and action handlers"
+    )]
     pub(crate) fn render_worktree_item_menu_overlay(
         &self,
         p: Palette,
@@ -2232,7 +2236,17 @@ impl WorkspaceShell {
                 cx.stop_propagation();
             });
 
-        for (idx, (action, enabled)) in actions.into_iter().enumerate() {
+        let is_active = self.worktree_bar.active_worktree_id() == Some(&item.worktree_id);
+        let visible_actions: Vec<(WorktreeItemMenuAction, bool)> = actions
+            .into_iter()
+            .filter(|(action, _)| match action {
+                WorktreeItemMenuAction::OpenTerminalAgent => false,
+                WorktreeItemMenuAction::Switch => !is_active,
+                _ => true,
+            })
+            .collect();
+
+        for (idx, (action, enabled)) in visible_actions.into_iter().enumerate() {
             let item_clone = item.clone();
             let text_color = if !enabled {
                 p.text_muted
@@ -2241,63 +2255,88 @@ impl WorkspaceShell {
             } else {
                 p.text_primary
             };
-            card = card.child(
-                div()
-                    .id(("worktree-item-menu-row", idx))
-                    .h(px(28.0))
-                    .px(px(12.0))
-                    .flex()
-                    .items_center()
-                    .text_size(px(12.0))
-                    .text_color(text_color)
-                    .when(enabled, |el| {
-                        el.cursor_pointer()
-                            .hover(move |style| style.bg(p.hover))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                                this.worktree_bar.close_item_menu();
-                                match action {
-                                    WorktreeItemMenuAction::Switch => {
-                                        this.emit_worktree_command(
-                                            WorktreeHostCommand::SelectWorktree {
-                                                project_id: item_clone.project_id.clone(),
-                                                worktree_id: item_clone.worktree_id.clone(),
-                                            },
-                                        );
-                                    }
-                                    WorktreeItemMenuAction::OpenTerminalAgent => {
-                                        this.emit_worktree_command(
-                                            WorktreeHostCommand::OpenWorktreeTerminal {
-                                                project_id: item_clone.project_id.clone(),
-                                                worktree_id: item_clone.worktree_id.clone(),
-                                            },
-                                        );
-                                    }
-                                    WorktreeItemMenuAction::CopyPath => {
-                                        if let Some(root) = &item_clone.root_path {
-                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                                root.display().to_string(),
-                                            ));
+            card =
+                card.child(
+                    div()
+                        .id(("worktree-item-menu-row", idx))
+                        .h(px(28.0))
+                        .px(px(12.0))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.0))
+                        .text_color(text_color)
+                        .when(enabled, |el| {
+                            el.cursor_pointer()
+                                .hover(move |style| style.bg(p.hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.worktree_bar.close_item_menu();
+                                        match action {
+                                            WorktreeItemMenuAction::Switch => {
+                                                this.emit_worktree_command(
+                                                    WorktreeHostCommand::SelectWorktree {
+                                                        project_id: item_clone.project_id.clone(),
+                                                        worktree_id: item_clone.worktree_id.clone(),
+                                                    },
+                                                );
+                                            }
+                                            WorktreeItemMenuAction::OpenTerminalAgent => {
+                                                this.emit_worktree_command(
+                                                    WorktreeHostCommand::OpenWorktreeTerminal {
+                                                        project_id: item_clone.project_id.clone(),
+                                                        worktree_id: item_clone.worktree_id.clone(),
+                                                    },
+                                                );
+                                            }
+                                            WorktreeItemMenuAction::CopyPath => {
+                                                if let Some(root) = &item_clone.root_path {
+                                                    let path_str = root.display().to_string();
+                                                    cx.write_to_clipboard(
+                                                        gpui::ClipboardItem::new_string(
+                                                            path_str.clone(),
+                                                        ),
+                                                    );
+                                                    this.set_notice(
+                                                        super::StatusKind::Info,
+                                                        format!("Copied {path_str}"),
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                            WorktreeItemMenuAction::Finish => {
+                                                this.finish_menu.open_for(item_clone.clone());
+                                            }
+                                            WorktreeItemMenuAction::Remove => {
+                                                this.finish_menu.open_for(item_clone.clone());
+                                                drop(this.finish_menu.select_action(
+                                                    FinishActionKind::CleanupWorktree,
+                                                ));
+                                            }
                                         }
-                                    }
-                                    WorktreeItemMenuAction::Finish => {
-                                        this.finish_menu.open_for(item_clone.clone());
-                                    }
-                                    WorktreeItemMenuAction::Remove => {
-                                        this.finish_menu.open_for(item_clone.clone());
-                                        drop(
-                                            this.finish_menu
-                                                .select_action(FinishActionKind::CleanupWorktree),
-                                        );
-                                    }
-                                }
-                                cx.notify();
-                            }))
-                    })
-                    .child(action.label()),
-            );
+                                        cx.notify();
+                                    }),
+                                )
+                        })
+                        .child(action.label()),
+                );
         }
 
-        Some(card)
+        Some(
+            div()
+                .id("worktree-item-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.worktree_bar.close_item_menu();
+                        cx.notify();
+                    }),
+                )
+                .child(card),
+        )
     }
 
     /// Renders the `+ Task` (`⌘N`) modal overlay when open.
