@@ -9410,9 +9410,10 @@ impl WorkspaceShell {
         }
     }
 
-    /// Renders Row 2 of the code editor header (`28 px`, `#1e1f22`, `UI Spec §3 & §4.4`):
-    /// breadcrumbs (`project › src › ... › File.java`) on the left, `[Code | Diff]` and
-    /// `[⌘B Symbols]` (plus optional Markdown / split actions) on the right.
+    /// Renders Row 2 of the code editor header (`24 px`, `#1e1f22`):
+    /// clean breadcrumbs (`project › src › ... › File.java`) on the left and only
+    /// context-relevant switches (`[Code | Diff]` when the file has Git changes, or Markdown
+    /// preview switcher for `.md` files) on the right.
     fn render_editor_breadcrumbs_bar(
         &self,
         pane_id: PaneId,
@@ -9425,40 +9426,19 @@ impl WorkspaceShell {
         let active_tab_id = pane.tabs.active_tab_id();
         let breadcrumbs = self.editor_breadcrumb_text(active_tab);
 
-        let code_diff_toggle = active_tab
-            .and_then(|tab| tab.path.as_deref())
-            .is_some()
-            .then(|| self.render_code_diff_toggle(pane_id, p, cx));
-
-        let symbols_label = if cfg!(target_os = "macos") {
-            "⌘B Symbols"
-        } else {
-            "Ctrl+B Symbols"
-        };
-        let symbols_btn = div()
-            .id(SharedString::from(format!(
-                "breadcrumbs-symbols-{}",
-                pane_id.0
-            )))
-            .h(px(20.0))
-            .px(px(6.0))
-            .rounded(px(4.0))
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .border_1()
-            .border_color(p.border_subtle)
-            .bg(p.input)
-            .text_size(px(10.5))
-            .text_color(p.text_secondary)
-            .cursor_pointer()
-            .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.set_active_pane(pane_id, cx);
-                this.open_search_scope(SearchScope::Symbols, window, cx);
-            }))
-            .child(symbols_label);
+        let active_path = active_tab.and_then(|tab| tab.path.as_deref());
+        let has_git_changes = active_path.is_some_and(|path| {
+            let root = self.project.root();
+            let rel = root.and_then(|r| path.strip_prefix(r).ok()).unwrap_or(path);
+            self.pinned_changed_files
+                .entries()
+                .iter()
+                .any(|entry| Path::new(&entry.path) == rel)
+        });
+        let show_code_diff = active_path.is_some()
+            && (has_git_changes
+                || self.active_document_mode() == kova_core::EditorDocumentMode::Diff);
+        let code_diff_toggle = show_code_diff.then(|| self.render_code_diff_toggle(pane_id, p, cx));
 
         let md_switcher =
             pane.active_markdown_mode()
@@ -9467,28 +9447,8 @@ impl WorkspaceShell {
                     Self::render_markdown_mode_switcher(pane_id, active_mode, tab_id, p, cx)
                 });
 
-        let split_action = |id: &'static str, glyph: &'static str, axis: SplitAxis| {
-            div()
-                .id(SharedString::from(format!("{id}-{}", pane_id.0)))
-                .w(px(20.0))
-                .h(px(20.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(4.0))
-                .text_size(px(11.0))
-                .text_color(p.text_muted)
-                .cursor_pointer()
-                .hover(|s| s.bg(p.hover).text_color(p.text_primary))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.set_active_pane(pane_id, cx);
-                    this.split_active_pane(axis, window, cx);
-                }))
-                .child(glyph)
-        };
-
         div()
-            .h(px(28.0))
+            .h(px(24.0))
             .w_full()
             .flex_none()
             .overflow_hidden()
@@ -9518,10 +9478,7 @@ impl WorkspaceShell {
                     .items_center()
                     .gap(px(5.0))
                     .children(code_diff_toggle)
-                    .child(symbols_btn)
-                    .children(md_switcher)
-                    .child(split_action("split-right", "◫", SplitAxis::Horizontal))
-                    .child(split_action("split-down", "⬓", SplitAxis::Vertical)),
+                    .children(md_switcher),
             )
     }
 

@@ -615,6 +615,24 @@ impl WorkspaceShell {
                 },
             ));
 
+        let run_tests_btn = div()
+            .id(SharedString::from(format!(
+                "tabbar-run-all-tests-{}",
+                pane_id.0
+            )))
+            .w(px(22.0))
+            .h(px(22.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover))
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.run_all_tests_action(cx);
+            }))
+            .child(render_tool_icon(DockToolId::Tests, p.run_icon));
+
         let mut strip = div()
             .flex()
             .flex_none()
@@ -628,7 +646,7 @@ impl WorkspaceShell {
         } else {
             strip = strip.child(run_btn);
         }
-        strip = strip.child(debug_btn);
+        strip = strip.child(debug_btn).child(run_tests_btn);
 
         if let Some(badge_vm) = self.active_port_badge_view_model() {
             let (bg_rgb, border_rgb, fg_rgb) = badge_vm.variant.colors_rgb();
