@@ -154,7 +154,7 @@ action = "editor.duplicate_line"
 
 [[bindings]]
 context = "EditorText"
-key = "cmd+backspace"
+key = ["cmd+backspace", "cmd+y"]
 action = "editor.delete_line"
 
 [[bindings]]
@@ -452,7 +452,7 @@ action = "tool_window.structure"
 
 [[bindings]]
 context = "Workspace"
-key = "cmd+9"
+key = ["cmd+9", "cmd+0"]
 action = "tool_window.git"
 
 [[bindings]]

@@ -4490,6 +4490,7 @@ impl WorkspaceShell {
             ShellAction::OpenSettings => self.open_settings(window, cx),
             ShellAction::CheckForUpdates => self.trigger_check_for_updates(window, cx),
             ShellAction::ToggleCommitPanel => self.toggle_commit_panel(window, cx),
+            ShellAction::UpdateProject => self.pull_main_from_status_bar(cx),
             ShellAction::ToggleBranchesPopup => self.toggle_branches_popup(window, cx),
             ShellAction::DiffNextChange => self.git_view_navigate(true, cx),
             ShellAction::DiffPrevChange => self.git_view_navigate(false, cx),

@@ -246,6 +246,8 @@ pub enum ShellAction {
     CheckForUpdates,
     /// Open or close the Git *Commit* panel (`Cmd+Shift+K` / `Ctrl+Shift+K`, `KOVA-115`).
     ToggleCommitPanel,
+    /// Update / pull project changes from Git (`Cmd+T` / `Ctrl+T`).
+    UpdateProject,
     /// Open or close the *Git Branches* popup (`Ctrl+V` / `Cmd+Shift+grave` on macOS, `Alt+grave` / `Ctrl+Shift+grave` on Linux).
     ToggleBranchesPopup,
     /// Jump to symbol declaration at the active caret (`Cmd+B` / `Ctrl+B`).
@@ -424,12 +426,15 @@ impl ShellAction {
             ids::NAVIGATION_GO_TO_LINE => Self::GoToLine,
             ids::NAVIGATION_NEXT_ERROR => Self::NextProblem,
             ids::NAVIGATION_PREV_ERROR => Self::PrevProblem,
-            ids::NAVIGATION_GO_TO_DECLARATION => Self::GoToDefinition,
+            ids::NAVIGATION_GO_TO_DECLARATION
+            | ids::NAVIGATION_GO_TO_IMPLEMENTATION
+            | ids::NAVIGATION_GO_TO_SUPER
+            | ids::NAVIGATION_FIND_USAGES => Self::GoToDefinition,
             ids::NAVIGATION_BACK => Self::NavigateBack,
             ids::NAVIGATION_FORWARD => Self::NavigateForward,
             ids::EDITOR_SAVE => Self::Save,
             ids::EDITOR_ESCAPE => Self::EditorEscape,
-            ids::EDITOR_COMPLETE_BASIC => Self::CompleteBasic,
+            ids::EDITOR_COMPLETE_BASIC | ids::EDITOR_COMPLETE_SMART => Self::CompleteBasic,
             ids::EDITOR_PARAMETER_INFO => Self::ParameterInfo,
             ids::EDITOR_SHOW_INTENTIONS => Self::ShowIntentions,
             ids::REFACTOR_RENAME => Self::RenameReference,
@@ -438,11 +443,11 @@ impl ShellAction {
             ids::EDITOR_DELETE_LINE => Self::DeleteLine,
             ids::EDITOR_TOGGLE_LINE_COMMENT => Self::ToggleLineComment,
             ids::EDITOR_TOGGLE_BLOCK_COMMENT => Self::ToggleBlockComment,
-            ids::EDITOR_MOVE_LINE_UP => Self::MoveLine(true),
-            ids::EDITOR_MOVE_LINE_DOWN => Self::MoveLine(false),
+            ids::EDITOR_MOVE_LINE_UP | ids::EDITOR_MOVE_STATEMENT_UP => Self::MoveLine(true),
+            ids::EDITOR_MOVE_LINE_DOWN | ids::EDITOR_MOVE_STATEMENT_DOWN => Self::MoveLine(false),
             ids::EDITOR_EXTEND_SELECTION => Self::ExtendSelection,
             ids::EDITOR_SHRINK_SELECTION => Self::ShrinkSelection,
-            ids::EDITOR_REFORMAT_CODE => Self::ReformatCode,
+            ids::EDITOR_REFORMAT_CODE | ids::EDITOR_OPTIMIZE_IMPORTS => Self::ReformatCode,
             ids::EDITOR_ADD_NEXT_OCCURRENCE => Self::AddNextOccurrence,
             ids::EDITOR_UNSELECT_OCCURRENCE => Self::UnselectOccurrence,
             ids::EDITOR_SELECT_ALL_OCCURRENCES => Self::SelectAllOccurrences,
@@ -454,7 +459,7 @@ impl ShellAction {
             ids::EDITOR_REPLACE => Self::Replace,
             ids::EDITOR_FIND_NEXT => Self::FindNext,
             ids::EDITOR_FIND_PREV => Self::FindPrev,
-            ids::EDITOR_FIND_IN_FILES => Self::FindInFiles,
+            ids::EDITOR_FIND_IN_FILES | ids::EDITOR_REPLACE_IN_FILES => Self::FindInFiles,
             ids::EDITOR_START_NEW_LINE => Self::StartNewLine,
             ids::EDITOR_START_NEW_LINE_BEFORE => Self::StartNewLineBefore,
             ids::EDITOR_JOIN_LINES => Self::JoinLines,
@@ -476,7 +481,8 @@ impl ShellAction {
     /// commands.
     fn tools_from_action_id(action: &str) -> Option<Self> {
         Some(match action {
-            ids::GIT_COMMIT => Self::ToggleCommitPanel,
+            ids::GIT_COMMIT | ids::GIT_PUSH => Self::ToggleCommitPanel,
+            ids::GIT_UPDATE_PROJECT => Self::UpdateProject,
             ids::GIT_BRANCHES => Self::ToggleBranchesPopup,
             ids::GIT_DIFF_NEXT_CHANGE => Self::DiffNextChange,
             ids::GIT_DIFF_PREV_CHANGE => Self::DiffPrevChange,
