@@ -15,7 +15,8 @@ use gpui::{
 };
 use kova_core::{
     BuildCommandOptions, BuildToolCommand, BuildToolKind, BuildToolProject, BuildTreeNode,
-    build_tool_command, parse_build_tool_project,
+    build_tool_command, gradle_debug_command, merge_gradle_live_tasks, parse_build_tool_project,
+    parse_gradle_tasks_output,
 };
 
 use super::{Palette, WorkspaceShell, rgb_hex};
@@ -176,6 +177,17 @@ impl BuildToolsState {
     #[must_use]
     pub fn root(&self) -> Option<&Path> {
         self.root.as_deref()
+    }
+
+    /// Merges live-discovered Gradle task groups into the loaded project when `root` still matches
+    /// (`KOVA-151`, `KOVA-154`).
+    pub fn merge_live_gradle_tasks(&mut self, root: &Path, discovered: Vec<BuildTreeNode>) {
+        if self.root.as_deref() != Some(root) {
+            return;
+        }
+        if let Some(project) = self.project.as_mut() {
+            merge_gradle_live_tasks(project, discovered);
+        }
     }
 
     /// Returns the currently selected goal/task target, if any.
@@ -843,6 +855,10 @@ impl WorkspaceShell {
         }))
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Maven/Gradle action toolbar keeps Reload, Refresh/Sources, Run, Debug, Offline, Skip Tests, and Expand/Collapse together"
+    )]
     fn build_tools_toolbar(
         &self,
         p: Palette,
@@ -885,7 +901,13 @@ impl WorkspaceShell {
         let mut bar = div().flex().items_center().gap(px(2.0)).child(
             icon_btn("reload", "↻", false, None).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
-                    this.build_tools.reload(this.project.root_owned());
+                    let root = this.project.root_owned();
+                    this.build_tools.reload(root.clone());
+                    if this.build_tools.project().map(|p| p.tool) == Some(BuildToolKind::Gradle)
+                        && let Some(gradle_root) = root
+                    {
+                        this.spawn_gradle_live_task_refresh(gradle_root, cx);
+                    }
                     cx.notify();
                 },
             )),
@@ -897,6 +919,22 @@ impl WorkspaceShell {
                     this.run_build_tool(true, cx);
                 },
             )));
+        } else if tool == Some(BuildToolKind::Gradle) {
+            bar = bar
+                .child(
+                    icon_btn("refresh-deps", "↓", false, None).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.run_gradle_refresh_dependencies(cx);
+                        },
+                    )),
+                )
+                .child(
+                    icon_btn("debug-jvm", "🐞", false, None).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.run_gradle_debug_task(cx);
+                        },
+                    )),
+                );
         }
 
         bar.child(sep())
@@ -934,6 +972,84 @@ impl WorkspaceShell {
                     cx.notify();
                 },
             )))
+    }
+
+    fn spawn_gradle_live_task_refresh(&self, root: PathBuf, cx: &mut Context<'_, Self>) {
+        let offline = self.build_tools.offline;
+        let task = cx.background_executor().spawn(async move {
+            let mut cmd = build_tool_command(
+                &root,
+                BuildToolKind::Gradle,
+                "tasks",
+                &BuildCommandOptions {
+                    offline,
+                    ..BuildCommandOptions::default()
+                },
+            );
+            cmd.args.push("--all".to_owned());
+            cmd.args.push("--console=plain".to_owned());
+            let output = std::process::Command::new(&cmd.program)
+                .args(&cmd.args)
+                .current_dir(&cmd.working_directory)
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let discovered = parse_gradle_tasks_output(&stdout);
+            (!discovered.is_empty()).then_some((root, discovered))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Some((root, discovered)) = task.await {
+                drop(this.update(cx, |this, cx| {
+                    this.build_tools.merge_live_gradle_tasks(&root, discovered);
+                    cx.notify();
+                }));
+            }
+        })
+        .detach();
+    }
+
+    fn run_gradle_refresh_dependencies(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(root) = self.project.root_owned() else {
+            return;
+        };
+        let mut command = build_tool_command(
+            &root,
+            BuildToolKind::Gradle,
+            "dependencies",
+            &self.build_tools.options(false),
+        );
+        command.args.push("--refresh-dependencies".to_owned());
+        self.launch_build_command_run(
+            root,
+            "Gradle --refresh-dependencies".to_owned(),
+            command,
+            BTreeMap::new(),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn run_gradle_debug_task(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(root) = self.project.root_owned() else {
+            return;
+        };
+        let target = self
+            .build_tools
+            .selected
+            .clone()
+            .unwrap_or_else(|| "test".to_owned());
+        let command = gradle_debug_command(&root, &target, &self.build_tools.options(false));
+        self.launch_build_command_run(
+            root,
+            format!("Gradle Debug {target} (--debug-jvm)"),
+            command,
+            BTreeMap::new(),
+            cx,
+        );
+        cx.notify();
     }
 
     fn run_build_tool(&mut self, download_sources: bool, cx: &mut Context<'_, Self>) {

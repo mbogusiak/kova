@@ -1103,6 +1103,55 @@ pub fn build_tool_command(
     }
 }
 
+/// Builds a Gradle test invocation (`./gradlew test --tests ...`) supporting both root and
+/// subproject targets (`module:backend::com.acme.OrderTest#creates`) (`KOVA-153`).
+#[must_use]
+pub fn gradle_test_command(
+    root: &Path,
+    target: Option<&str>,
+    options: &BuildCommandOptions,
+) -> BuildToolCommand {
+    let mut cmd = build_tool_command(
+        root,
+        BuildToolKind::Gradle,
+        "test",
+        &BuildCommandOptions {
+            skip_tests: false,
+            ..options.clone()
+        },
+    );
+    if let Some(raw_target) = target.map(str::trim).filter(|t| !t.is_empty()) {
+        let (module, spec) = raw_target
+            .strip_prefix("module:")
+            .and_then(|rest| rest.split_once("::"))
+            .map_or((None, raw_target), |(m, s)| (Some(m), s));
+        if let Some(module) = module {
+            let gradle_module = module.replace('/', ":");
+            if let Some(first) = cmd.args.first_mut() {
+                *first = format!(":{gradle_module}:test");
+            }
+        }
+        let normalized = spec.replace('#', ".");
+        cmd.args.push("--tests".to_owned());
+        cmd.args.push(normalized);
+    }
+    cmd
+}
+
+/// Builds a Gradle debug invocation (`--debug-jvm` for JDWP/DAP attach) (`KOVA-153`).
+#[must_use]
+pub fn gradle_debug_command(
+    root: &Path,
+    task: &str,
+    options: &BuildCommandOptions,
+) -> BuildToolCommand {
+    let mut cmd = build_tool_command(root, BuildToolKind::Gradle, task, options);
+    if !cmd.args.iter().any(|arg| arg == "--debug-jvm") {
+        cmd.args.push("--debug-jvm".to_owned());
+    }
+    cmd
+}
+
 fn split_module_target(target: &str) -> (Option<&str>, &str) {
     target
         .strip_prefix("module:")
@@ -1600,5 +1649,38 @@ publishToMavenLocal - Publishes all Maven publications.
         assert!(tasks.children.iter().any(|g| {
             g.name == "publishing" && g.children.iter().any(|t| t.name == "publishToMavenLocal")
         }));
+    }
+
+    #[test]
+    fn gradle_test_and_debug_commands_support_subprojects_tests_filter_and_debug_jvm() {
+        let dir = tempfile::tempdir().expect("gradle cmd dir");
+        let root = dir.path();
+        std::fs::write(root.join("gradlew"), "#!/bin/sh\n").unwrap();
+
+        let opts = BuildCommandOptions {
+            offline: true,
+            ..BuildCommandOptions::default()
+        };
+        let test_cmd = gradle_test_command(
+            root,
+            Some("module:backend::com.acme.OrderTest#creates"),
+            &opts,
+        );
+        assert_eq!(test_cmd.program, root.join("gradlew"));
+        assert_eq!(
+            test_cmd.args,
+            [
+                ":backend:test",
+                "--offline",
+                "--tests",
+                "com.acme.OrderTest.creates"
+            ]
+        );
+
+        let debug_cmd = gradle_debug_command(root, "module:backend::bootRun", &opts);
+        assert_eq!(
+            debug_cmd.args,
+            [":backend:bootRun", "--offline", "--debug-jvm"]
+        );
     }
 }

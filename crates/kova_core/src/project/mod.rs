@@ -24,9 +24,9 @@ pub use active::{ActiveProject, ProjectGeneration, ProjectPhase};
 pub use build_tool::{
     BuildCommandOptions, BuildToolCommand, BuildToolKind, BuildToolProject, BuildTreeNode,
     NodeScriptLaunchSpec, PackageJsonScript, build_node_script_launch, build_tool_command,
-    detect_build_tool, detect_node_dev_base_port, is_dev_server_script, merge_gradle_live_tasks,
-    parse_build_tool_project, parse_gradle_tasks_output, parse_package_json_scripts,
-    parse_package_json_scripts_from_str,
+    detect_build_tool, detect_node_dev_base_port, gradle_debug_command, gradle_test_command,
+    is_dev_server_script, merge_gradle_live_tasks, parse_build_tool_project,
+    parse_gradle_tasks_output, parse_package_json_scripts, parse_package_json_scripts_from_str,
 };
 pub use editor_context::{
     CursorScrollState, EditorDocumentKey, EditorDocumentMode, EditorTabKind, WorktreeContextKey,
