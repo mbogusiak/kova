@@ -104,6 +104,8 @@ const fn narrow(value: f64) -> f32 {
 pub enum TerminalViewEvent {
     /// The program exited (e.g. `exit` typed in the shell).
     Exited,
+    /// The terminal's agent attention state changed (`true` = needs user attention).
+    AttentionChanged(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +136,7 @@ pub struct TerminalView {
     selecting: bool,
     scroll_remainder: f32,
     java_home: Option<PathBuf>,
+    last_attention: bool,
     _spawn: Task<()>,
     _poll: Task<()>,
 }
@@ -186,6 +189,7 @@ impl TerminalView {
             selecting: false,
             scroll_remainder: 0.0,
             java_home: None,
+            last_attention: false,
             _spawn: spawn,
             _poll: poll,
         }
@@ -222,7 +226,34 @@ impl TerminalView {
             self.status = Status::Exited;
             cx.emit(TerminalViewEvent::Exited);
         }
+        let now_attention = session.needs_attention() && self.status == Status::Running;
+        if now_attention != self.last_attention {
+            self.last_attention = now_attention;
+            cx.emit(TerminalViewEvent::AttentionChanged(now_attention));
+        }
         cx.notify();
+    }
+
+    /// Whether an agent or CLI process in this terminal currently needs user attention.
+    #[must_use]
+    pub fn needs_attention(&self) -> bool {
+        self.status == Status::Running
+            && self
+                .session
+                .as_ref()
+                .is_some_and(PtySession::needs_attention)
+    }
+
+    /// Clears the pending attention indicator for this terminal tab.
+    pub fn clear_attention(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(session) = &self.session {
+            session.clear_attention();
+        }
+        if self.last_attention {
+            self.last_attention = false;
+            cx.emit(TerminalViewEvent::AttentionChanged(false));
+            cx.notify();
+        }
     }
 
     /// Focus handle of the grid (keyboard input goes to the shell while it is focused).

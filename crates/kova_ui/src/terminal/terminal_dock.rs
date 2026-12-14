@@ -264,6 +264,8 @@ pub enum TerminalDockEvent {
     ToggleMaximize,
     /// User minimized/collapsed the terminal panel via the header button (`—`).
     Minimize,
+    /// A terminal tab's agent attention indicator changed.
+    AttentionChanged,
 }
 
 /// Headless per-worktree terminal session store keyed by physical worktree root (`KOVA-120`).
@@ -409,6 +411,10 @@ impl TerminalDock {
         let view = cx.new(|cx| TerminalView::new(&launch, cx));
         let subscription = cx.subscribe(&view, move |dock, _view, event, cx| match event {
             TerminalViewEvent::Exited => dock.close_tab(id, cx),
+            TerminalViewEvent::AttentionChanged(_) => {
+                cx.emit(TerminalDockEvent::AttentionChanged);
+                cx.notify();
+            }
         });
         self.views.insert(id, (view, subscription));
         id
@@ -424,6 +430,45 @@ impl TerminalDock {
     #[must_use]
     pub const fn launch(&self) -> &TerminalLaunch {
         &self.launch
+    }
+
+    /// Returns `true` when the given terminal tab currently needs user attention.
+    #[must_use]
+    pub fn tab_needs_attention(&self, id: TerminalTabId, cx: &gpui::App) -> bool {
+        self.views
+            .get(&id)
+            .is_some_and(|(view, _)| view.read(cx).needs_attention())
+    }
+
+    /// Counts how many open terminal tabs in this dock currently need user attention.
+    #[must_use]
+    pub fn attention_count(&self, cx: &gpui::App) -> usize {
+        self.tabs
+            .ids()
+            .filter(|id| self.tab_needs_attention(*id, cx))
+            .count()
+    }
+
+    /// Returns the display title of the first tab that needs user attention, if any.
+    #[must_use]
+    pub fn first_attention_tab_title(&self, cx: &gpui::App) -> Option<String> {
+        self.tabs
+            .ids()
+            .find(|id| self.tab_needs_attention(*id, cx))
+            .and_then(|id| self.tabs.title(id))
+    }
+
+    /// Selects and focuses the first tab in this dock that needs user attention.
+    pub fn focus_first_attention_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let Some(target) = self.tabs.ids().find(|id| self.tab_needs_attention(*id, cx)) else {
+            return false;
+        };
+        self.select_tab(target, window, cx);
+        true
     }
 
     /// View of the active tab.
@@ -585,6 +630,8 @@ impl TerminalDock {
         let indicator = hsla_from_rgba(theme.borders().tab_indicator);
         let input_bg = hsla_from_rgba(theme.surfaces().input);
         let is_active = Some(id) == active;
+        let needs_attention = self.tab_needs_attention(id, cx);
+        let attention_amber = hsla_from_rgba(theme.status().blocked_staging);
         let label = match &self.renaming {
             Some((rid, buffer)) if *rid == id => format!("{buffer}▏"),
             _ => self.tabs.title(id).unwrap_or_default(),
@@ -621,12 +668,42 @@ impl TerminalDock {
             tab.text_color(text_primary)
                 .font_weight(FontWeight::SEMIBOLD)
                 .border_b_2()
-                .border_color(indicator)
+                .border_color(if needs_attention {
+                    attention_amber
+                } else {
+                    indicator
+                })
+        } else if needs_attention {
+            tab.text_color(attention_amber)
+                .font_weight(FontWeight::SEMIBOLD)
+                .border_b_2()
+                .border_color(attention_amber)
         } else {
             tab.text_color(text_muted)
         };
         if renaming {
             tab = tab.bg(input_bg);
+        }
+        if needs_attention {
+            tab = tab.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "terminal-tab-attention-{}",
+                        id.0
+                    )))
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .bg(attention_amber)
+                    .text_size(px(9.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(gpui::hsla(0.0, 0.0, 0.08, 1.0))
+                    .child("!"),
+            );
         }
         tab.child(label).child(
             div()

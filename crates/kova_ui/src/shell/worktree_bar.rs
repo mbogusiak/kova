@@ -1457,6 +1457,11 @@ impl WorkspaceShell {
         let is_active = self.worktree_bar.active_worktree_id() == Some(&item.worktree_id);
         let accent_color = hsla_from_rgba(item.accent.color(theme.worktree()));
         let status_color = hsla_from_rgba(item.status.color(theme.status(), theme.text().muted));
+        let attention_amber = hsla_from_rgba(theme.status().blocked_staging);
+        let terminal_attention = item
+            .root_path
+            .as_deref()
+            .map_or(0, |root| self.worktree_attention_count(root, cx));
         let recessed_bg = hsla_from_rgba(theme.surfaces().input);
         let project_id = item.project_id.clone();
         let worktree_id = item.worktree_id.clone();
@@ -1471,6 +1476,8 @@ impl WorkspaceShell {
             .border_1()
             .border_color(if is_active {
                 accent_color
+            } else if terminal_attention > 0 {
+                attention_amber
             } else {
                 p.border_subtle
             })
@@ -1560,6 +1567,21 @@ impl WorkspaceShell {
                 );
         }
 
+        if terminal_attention > 0 {
+            pill = pill.child(
+                div()
+                    .id(("worktree-pill-attention", idx))
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(attention_amber)
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(hsla_from_rgba(theme.text().inverse))
+                    .child(format!("▲ {terminal_attention}")),
+            );
+        }
+
         if item.changed_count > 0 {
             pill = pill.child(
                 div()
@@ -1606,8 +1628,8 @@ impl WorkspaceShell {
     fn render_worktree_right_controls(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
         let theme = cx.global::<KovaTheme>();
         let status = *theme.status();
-        let blocked_count = self.blocked_queue.count();
-        let blocked_is_alert = self.blocked_queue.badge_is_alert();
+        let blocked_count = self.blocked_queue.count() + self.total_terminal_attention_count(cx);
+        let blocked_is_alert = blocked_count > 0;
         let blocked_surface = if blocked_is_alert {
             hsla_from_rgba(status.blocked_staging)
         } else {
@@ -1658,8 +1680,14 @@ impl WorkspaceShell {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
-                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                        this.toggle_blocked_queue(cx);
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        if this.blocked_queue.count() == 0
+                            && this.total_terminal_attention_count(cx) > 0
+                        {
+                            this.jump_to_first_terminal_attention(window, cx);
+                        } else {
+                            this.toggle_blocked_queue(cx);
+                        }
                     }))
                     .child(
                         div()
@@ -1698,13 +1726,17 @@ impl WorkspaceShell {
             )
             .child({
                 let terminal_open = self.terminal_panel_mode().is_open();
-                div()
+                let active_attention = self.active_worktree_attention_count(cx);
+                let amber = hsla_from_rgba(status.blocked_staging);
+                let mut btn = div()
                     .id("topbar-terminal-toggle-btn")
                     .h(px(28.0))
                     .px(px(8.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(if terminal_open {
+                    .border_color(if active_attention > 0 {
+                        amber
+                    } else if terminal_open {
                         p.border_focus
                     } else {
                         p.border_subtle
@@ -1718,15 +1750,18 @@ impl WorkspaceShell {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .gap(px(4.0))
                     .cursor_pointer()
                     .font_family("JetBrains Mono")
                     .text_size(px(11.0))
-                    .font_weight(if terminal_open {
+                    .font_weight(if terminal_open || active_attention > 0 {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::NORMAL
                     })
-                    .text_color(if terminal_open {
+                    .text_color(if active_attention > 0 {
+                        amber
+                    } else if terminal_open {
                         p.text_primary
                     } else {
                         p.text_secondary
@@ -1737,7 +1772,21 @@ impl WorkspaceShell {
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.toggle_right_terminal(window, cx);
                     }))
-                    .child(">_")
+                    .child(">_");
+                if active_attention > 0 {
+                    btn = btn.child(
+                        div()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(amber)
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(hsla_from_rgba(theme.text().inverse))
+                            .child(active_attention.to_string()),
+                    );
+                }
+                btn
             });
 
         if can_finish {

@@ -108,6 +108,7 @@ pub struct PtySession {
     child: Option<Box<dyn Child + Send + Sync>>,
     dirty: Arc<AtomicBool>,
     output_closed: Arc<AtomicBool>,
+    needs_attention: Arc<AtomicBool>,
     pid: Option<u32>,
 }
 
@@ -198,6 +199,7 @@ impl PtySession {
         let state = Arc::new(Mutex::new(TermState::new(config.size, config.scrollback)));
         let dirty = Arc::new(AtomicBool::new(true));
         let output_closed = Arc::new(AtomicBool::new(false));
+        let needs_attention = Arc::new(AtomicBool::new(false));
         let pid = child.process_id();
 
         let reader_ctx = ReaderContext {
@@ -205,6 +207,7 @@ impl PtySession {
             writer: Arc::clone(&writer),
             dirty: Arc::clone(&dirty),
             output_closed: Arc::clone(&output_closed),
+            needs_attention: Arc::clone(&needs_attention),
         };
         thread::Builder::new()
             .name("kova-pty-reader".to_owned())
@@ -217,6 +220,7 @@ impl PtySession {
             child: Some(child),
             dirty,
             output_closed,
+            needs_attention,
             pid,
         })
     }
@@ -235,10 +239,28 @@ impl PtySession {
         if bytes.is_empty() {
             return Ok(());
         }
+        // User input acknowledges any pending agent attention request in this terminal.
+        if self.needs_attention.swap(false, Ordering::AcqRel) {
+            self.dirty.store(true, Ordering::Release);
+        }
         let mut writer = lock(&self.writer);
         writer.write_all(bytes)?;
         writer.flush()?;
         Ok(())
+    }
+
+    /// Whether an agent or CLI process in this PTY recently signaled that it needs user attention
+    /// (via `BEL`, `OSC 9/99/777`, or an interactive confirmation prompt).
+    #[must_use]
+    pub fn needs_attention(&self) -> bool {
+        self.needs_attention.load(Ordering::Acquire)
+    }
+
+    /// Clears the pending attention flag (for example when the user focuses or answers the tab).
+    pub fn clear_attention(&self) {
+        if self.needs_attention.swap(false, Ordering::AcqRel) {
+            self.dirty.store(true, Ordering::Release);
+        }
     }
 
     /// Resizes the PTY (`TIOCSWINSZ`, delivering `SIGWINCH`) and the emulator grid.
@@ -336,6 +358,7 @@ struct ReaderContext {
     writer: SharedWriter,
     dirty: Arc<AtomicBool>,
     output_closed: Arc<AtomicBool>,
+    needs_attention: Arc<AtomicBool>,
 }
 
 impl ReaderContext {
@@ -345,9 +368,13 @@ impl ReaderContext {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    let chunk = &buf[..n];
+                    if detect_terminal_attention(chunk) {
+                        self.needs_attention.store(true, Ordering::Release);
+                    }
                     let responses = {
                         let mut state = lock(&self.state);
-                        state.advance(&buf[..n]);
+                        state.advance(chunk);
                         state.take_pty_responses()
                     };
                     if !responses.is_empty() {
@@ -365,5 +392,172 @@ impl ReaderContext {
         }
         self.output_closed.store(true, Ordering::Release);
         self.dirty.store(true, Ordering::Release);
+    }
+}
+
+/// Inspects a raw PTY output chunk for agent attention signals:
+/// - Standalone `BEL` (`0x07`, outside OSC string terminators),
+/// - Desktop/terminal notification sequences (`OSC 9;`, `OSC 99;`, `OSC 777;notify`),
+/// - Window title markers (`OSC 0;` / `OSC 2;` containing attention indicators),
+/// - Interactive CLI agent decision prompts (Claude Code, Codex CLI, Gemini CLI).
+#[must_use]
+pub fn detect_terminal_attention(chunk: &[u8]) -> bool {
+    if has_terminal_bell_or_osc_notification(chunk) {
+        return true;
+    }
+    let plain = strip_ansi_escape_sequences(chunk);
+    let lower = plain.to_ascii_lowercase();
+    ATTENTION_PROMPT_NEEDLES
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+const ATTENTION_PROMPT_NEEDLES: &[&str] = &[
+    "do you want to proceed?",
+    "do you want to make this edit",
+    "do you want to run",
+    "allow once",
+    "allow for this session",
+    "allow all edits",
+    "yes, allow",
+    "waiting for your input",
+    "waiting for approval",
+    "approve this command",
+    "apply this change",
+    "permission required",
+    "[y/n]",
+    "(y/n)",
+    "press enter to continue",
+];
+
+fn has_terminal_bell_or_osc_notification(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            0x07 => return true,
+            0x1b if i + 1 < bytes.len() && bytes[i + 1] == b']' => {
+                // Parse OSC sequence: ESC ] <code> ; <payload> (BEL | ESC \)
+                let osc_start = i + 2;
+                let mut j = osc_start;
+                while j < bytes.len() {
+                    if bytes[j] == 0x07 {
+                        break;
+                    }
+                    if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                        break;
+                    }
+                    j += 1;
+                }
+                let osc_body = &bytes[osc_start..j];
+                if is_attention_osc(osc_body) {
+                    return true;
+                }
+                i = if j < bytes.len() && bytes[j] == 0x1b {
+                    j + 2
+                } else {
+                    j + 1
+                };
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn is_attention_osc(osc_body: &[u8]) -> bool {
+    // OSC 9; (iTerm2/ConEmu/Claude Code), OSC 99; (Kitty), OSC 777;notify (VTE/rxvt).
+    if osc_body.starts_with(b"9;")
+        || osc_body.starts_with(b"99;")
+        || osc_body.starts_with(b"777;notify")
+    {
+        return true;
+    }
+    // OSC 0; / OSC 2; window title carrying explicit waiting/bell markers.
+    if (osc_body.starts_with(b"0;") || osc_body.starts_with(b"2;"))
+        && let Ok(title) = std::str::from_utf8(&osc_body[2..])
+    {
+        let lower = title.to_ascii_lowercase();
+        if title.contains('🔔')
+            || title.contains('⚠')
+            || lower.contains("waiting")
+            || lower.contains("needs input")
+            || lower.contains("permission")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_ansi_escape_sequences(bytes: &[u8]) -> String {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 >= bytes.len() {
+                break;
+            }
+            match bytes[i + 1] {
+                b'[' => {
+                    i += 2;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b']' => {
+                    i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => i += 2,
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod attention_tests {
+    use super::detect_terminal_attention;
+
+    #[test]
+    fn detects_standalone_bell_and_osc_notifications_without_false_positive_on_title() {
+        assert!(detect_terminal_attention(b"\x07"));
+        assert!(detect_terminal_attention(b"\x1b]9;Claude needs input\x07"));
+        assert!(detect_terminal_attention(b"\x1b]99;i=1:d=0;Blocked\x1b\\"));
+        assert!(detect_terminal_attention(
+            b"\x1b]777;notify;Agent;Approve command\x07"
+        ));
+        assert!(detect_terminal_attention(
+            b"\x1b]0;\xf0\x9f\x94\x94 claude\x07"
+        ));
+        // Normal window title ending with BEL terminator must NOT trigger attention.
+        assert!(!detect_terminal_attention(b"\x1b]0;zsh - ~/kova\x07"));
+        assert!(!detect_terminal_attention(b"\x1b]2;orders-jvm\x07"));
+    }
+
+    #[test]
+    fn detects_claude_codex_and_gemini_confirmation_prompts_through_ansi() {
+        assert!(detect_terminal_attention(
+            b"\x1b[33mDo you want to proceed?\x1b[0m\n  1. Yes\n  2. No"
+        ));
+        assert!(detect_terminal_attention(b"Run `cargo test`? [Y/n] "));
+        assert!(detect_terminal_attention(b"\x1b[1mAllow once\x1b[0m"));
+        assert!(!detect_terminal_attention(b"Compiling kova_ui v0.1.0...\n"));
     }
 }

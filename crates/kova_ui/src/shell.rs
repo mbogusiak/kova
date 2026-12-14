@@ -797,6 +797,9 @@ pub struct WorkspaceShell {
     /// Per-worktree PTY terminal docks shown in the right panel, keyed by physical worktree root
     /// (`KOVA-120`).
     worktree_terminals: HashMap<PathBuf, (Entity<TerminalDock>, Subscription)>,
+    /// Maps each worktree root in `worktree_terminals` to its owning canonical project root
+    /// so project-level attention badges aggregate across all worktrees (`KOVA-136`).
+    worktree_terminal_owners: HashMap<PathBuf, PathBuf>,
     /// `JUnit` / `Cargo` *Test Runner* state (`KOVA-040`, `KOVA-058`).
     test_runner: TestRunnerModel,
     tests_scroll: UniformListScrollHandle,
@@ -1119,6 +1122,7 @@ impl WorkspaceShell {
             settings_error: None,
             terminal: None,
             worktree_terminals: HashMap::new(),
+            worktree_terminal_owners: HashMap::new(),
             test_runner: TestRunnerModel::default(),
             tests_scroll: UniformListScrollHandle::new(),
             test_sink: None,
@@ -3025,11 +3029,116 @@ impl WorkspaceShell {
                     TerminalDockEvent::Minimize => {
                         this.minimize_right_terminal(window, cx);
                     }
+                    TerminalDockEvent::AttentionChanged => {
+                        cx.notify();
+                    }
                 },
             );
+        let owner_project = self
+            .active_project_root
+            .clone()
+            .unwrap_or_else(|| root.clone());
+        self.worktree_terminal_owners
+            .insert(root.clone(), owner_project);
         self.worktree_terminals
             .insert(root, (dock.clone(), subscription));
         Some(dock)
+    }
+
+    /// Counts open terminal tabs requiring user attention inside `worktree_root` (`KOVA-135`).
+    pub(super) fn worktree_attention_count(&self, worktree_root: &Path, cx: &gpui::App) -> usize {
+        self.worktree_terminals
+            .get(worktree_root)
+            .map_or(0, |(dock, _)| dock.read(cx).attention_count(cx))
+    }
+
+    /// Counts open terminal tabs requiring user attention in the active worktree (`KOVA-134`).
+    pub(super) fn active_worktree_attention_count(&self, cx: &gpui::App) -> usize {
+        self.project
+            .root_owned()
+            .as_deref()
+            .map_or(0, |root| self.worktree_attention_count(root, cx))
+    }
+
+    /// Aggregates terminal attention counts across all worktrees belonging to `project_root`
+    /// (`KOVA-136`).
+    pub(super) fn project_terminal_attention_count(
+        &self,
+        project_root: &Path,
+        cx: &gpui::App,
+    ) -> usize {
+        self.worktree_terminals
+            .iter()
+            .filter(|(wt_root, _)| {
+                wt_root.as_path() == project_root
+                    || self
+                        .worktree_terminal_owners
+                        .get(*wt_root)
+                        .is_some_and(|owner| owner.as_path() == project_root)
+            })
+            .map(|(_, (dock, _))| dock.read(cx).attention_count(cx))
+            .sum()
+    }
+
+    /// Global count of PTY terminal tabs across all open projects/worktrees awaiting user input.
+    pub(super) fn total_terminal_attention_count(&self, cx: &gpui::App) -> usize {
+        self.worktree_terminals
+            .values()
+            .map(|(dock, _)| dock.read(cx).attention_count(cx))
+            .sum()
+    }
+
+    /// Jumps directly to the first PTY terminal tab across all projects/worktrees that needs
+    /// user attention (`KOVA-136`, wired into `⌘J`).
+    pub(super) fn jump_to_first_terminal_attention(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let target_wt = self
+            .worktree_terminals
+            .iter()
+            .find(|(_, (dock, _))| dock.read(cx).attention_count(cx) > 0)
+            .map(|(wt_root, _)| wt_root.clone());
+        let Some(wt_root) = target_wt else {
+            return false;
+        };
+        let active_wt = self.project.root_owned();
+        if active_wt.as_deref() != Some(wt_root.as_path()) {
+            let owner = self
+                .worktree_terminal_owners
+                .get(&wt_root)
+                .cloned()
+                .unwrap_or_else(|| wt_root.clone());
+            if self.active_project_root.as_deref() != Some(owner.as_path()) {
+                self.switch_project_from_rail(owner, window, cx);
+            }
+            if let Some(item) = self
+                .worktree_bar
+                .items()
+                .iter()
+                .find(|item| item.root_path.as_deref() == Some(wt_root.as_path()))
+            {
+                self.emit_worktree_command(WorktreeHostCommand::SelectWorktree {
+                    project_id: item.project_id.clone(),
+                    worktree_id: item.worktree_id.clone(),
+                });
+            }
+        }
+        if !self.terminal_panel_mode().is_open() {
+            self.toggle_right_terminal(window, cx);
+        }
+        if let Some(dock) = self
+            .worktree_terminals
+            .get(&wt_root)
+            .map(|(dock, _)| dock.clone())
+        {
+            dock.update(cx, |dock, cx| {
+                dock.focus_first_attention_tab(window, cx);
+            });
+        }
+        cx.notify();
+        true
     }
 
     /// Returns the existing right-panel terminal dock for the active worktree, if created.
@@ -3047,6 +3156,7 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) {
         self.worktree_terminals.remove(worktree_root);
+        self.worktree_terminal_owners.remove(worktree_root);
         if self.project.root_owned().as_deref() == Some(worktree_root) {
             self.minimize_right_terminal(window, cx);
         }
@@ -3098,6 +3208,9 @@ impl WorkspaceShell {
                         cx.notify();
                     }
                     TerminalDockEvent::ToggleMaximize => {}
+                    TerminalDockEvent::AttentionChanged => {
+                        cx.notify();
+                    }
                 },
             );
         self.terminal = Some((dock.clone(), subscription));
@@ -4537,7 +4650,13 @@ impl WorkspaceShell {
                 self.toggle_query_history_overlay(cx);
             }
             ShellAction::NewTaskWorktree => self.open_new_task_modal(cx),
-            ShellAction::OpenBlockedQueue => self.toggle_blocked_queue(cx),
+            ShellAction::OpenBlockedQueue => {
+                if self.blocked_queue.count() == 0 && self.total_terminal_attention_count(cx) > 0 {
+                    self.jump_to_first_terminal_attention(window, cx);
+                } else {
+                    self.toggle_blocked_queue(cx);
+                }
+            }
             ShellAction::Debug(action) => self.run_debug_action(action, window, cx),
         }
     }
@@ -7623,7 +7742,8 @@ impl WorkspaceShell {
                     .items()
                     .iter()
                     .filter(|item| item.project_name == entry.name)
-                    .count();
+                    .count()
+                    + self.project_terminal_attention_count(&entry.root, cx);
                 let label_color = if is_active {
                     p.text_primary
                 } else {
