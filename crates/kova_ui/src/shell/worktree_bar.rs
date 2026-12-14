@@ -312,6 +312,7 @@ pub struct WorktreeTopBarModel {
     active_worktree_id: Option<WorktreeId>,
     items: Vec<WorktreeBarItem>,
     open_item_menu: Option<WorktreeId>,
+    open_item_menu_x: Option<i32>,
     overflow_menu_open: bool,
     last_finish_banner: Option<(bool, String)>,
 }
@@ -325,8 +326,30 @@ impl WorktreeTopBarModel {
             active_worktree_id: None,
             items: Vec::new(),
             open_item_menu: None,
+            open_item_menu_x: None,
             overflow_menu_open: false,
             last_finish_banner: None,
+        }
+    }
+
+    /// Returns the horizontal anchor (`x` in logical pixels) of the open item menu, if known.
+    #[must_use]
+    pub const fn open_item_menu_x(&self) -> Option<i32> {
+        self.open_item_menu_x
+    }
+
+    /// Toggles the item menu for `worktree_id` anchored horizontally at `anchor_x`.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Window X coordinate in logical pixels fits well inside i32."
+    )]
+    pub fn toggle_item_menu_at(&mut self, worktree_id: WorktreeId, anchor_x: f32) {
+        if self.open_item_menu.as_ref() == Some(&worktree_id) {
+            self.open_item_menu = None;
+            self.open_item_menu_x = None;
+        } else {
+            self.open_item_menu = Some(worktree_id);
+            self.open_item_menu_x = Some(anchor_x.round() as i32);
         }
     }
 
@@ -1570,15 +1593,17 @@ impl WorkspaceShell {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _, _, cx| {
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     if is_main_base {
                         return;
                     }
                     cx.stop_propagation();
                     this.finish_menu.close();
                     this.worktree_bar.close_overflow_menu();
-                    this.worktree_bar
-                        .toggle_item_menu(right_click_wt_id.clone());
+                    this.worktree_bar.toggle_item_menu_at(
+                        right_click_wt_id.clone(),
+                        f32::from(event.position.x),
+                    );
                     cx.notify();
                 }),
             );
@@ -1701,11 +1726,14 @@ impl WorkspaceShell {
                     .hover(move |style| style.bg(p.hover).text_color(p.text_primary))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             this.finish_menu.close();
                             this.worktree_bar.close_overflow_menu();
-                            this.worktree_bar.toggle_item_menu(menu_wt_id.clone());
+                            this.worktree_bar.toggle_item_menu_at(
+                                menu_wt_id.clone(),
+                                f32::from(event.position.x),
+                            );
                             cx.notify();
                         }),
                     )
@@ -2111,10 +2139,13 @@ impl WorkspaceShell {
                         .hover(move |s| s.bg(p.island).text_color(p.text_primary))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
                                 this.worktree_bar.close_overflow_menu();
-                                this.worktree_bar.toggle_item_menu(menu_wt_id.clone());
+                                this.worktree_bar.toggle_item_menu_at(
+                                    menu_wt_id.clone(),
+                                    f32::from(event.position.x),
+                                );
                                 cx.notify();
                             }),
                         )
@@ -2176,11 +2207,19 @@ impl WorkspaceShell {
         let actions = self.worktree_bar.item_menu_actions(&menu_wt_id);
         let theme = cx.global::<KovaTheme>();
 
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "Window pixel coordinate is small and exact in f32."
+        )]
+        let anchor_left = self
+            .worktree_bar
+            .open_item_menu_x()
+            .map_or(16.0, |x| ((x as f32) - 110.0).max(16.0));
         let mut card = div()
             .id("worktree-item-menu-card")
             .absolute()
             .top(px(WORKTREE_BAR_HEIGHT_PX + 4.0))
-            .left(px(16.0))
+            .left(px(anchor_left))
             .w(px(220.0))
             .py(px(6.0))
             .rounded(px(8.0))
