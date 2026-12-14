@@ -301,6 +301,27 @@ impl WorktreeUiCoordinator {
         Ok(project_id)
     }
 
+    /// Registers the project at `root` in memory without running synchronous Git commands,
+    /// returning its [`ProjectId`] and any cached [`WorktreeBarSnapshot`] for instant UI switching
+    /// (`KOVA-137`).
+    ///
+    /// Callers follow up with [`spawn_worktree_bar_refresh`] on a background worker thread.
+    ///
+    /// # Errors
+    /// Returns [`ProjectError`] when `root` cannot be canonicalized or registered.
+    pub fn open_project_fast(
+        &mut self,
+        root: &Path,
+    ) -> Result<(ProjectId, Option<WorktreeBarSnapshot>), ProjectError> {
+        let project_id = self.contexts.open_project(root, &self.paths)?;
+        if let Some(project) = self.contexts.projects.get(&project_id) {
+            self.project_names
+                .insert(project_id.clone(), project_display_name(&project.root));
+        }
+        let cached = self.cached_bar_snapshots.get(&project_id).cloned();
+        Ok((project_id, cached))
+    }
+
     /// Registers any existing, non-prunable Git linked worktrees for `project_id` into
     /// `self.contexts` so clicking a discovered worktree pill in the top bar can activate it
     /// immediately even across app restarts or CLI-created worktrees.
@@ -424,6 +445,10 @@ impl WorktreeUiCoordinator {
             if entry.is_prunable || !entry.root.is_dir() {
                 continue;
             }
+            drop(
+                self.contexts
+                    .register_worktree(project_id, &entry.root, &self.paths),
+            );
             let worktree_id = WorktreeId::from_root(&entry.root, &self.paths)?;
             let is_registered = self
                 .contexts

@@ -669,6 +669,16 @@ pub(super) struct LastTestRun {
 }
 
 /// Root GPUI view rendering the *Kova Islands* `IntelliJ` New UI workspace.
+/// Cached per-project UI state restored immediately when switching projects in the left
+/// `Project Rail` (`KOVA-137`), followed by a silent background refresh.
+#[derive(Clone)]
+struct ProjectSwitchCache {
+    project_tree: ProjectTreeModel,
+    build_tools: BuildToolsState,
+    git_branch: String,
+}
+
+/// Root GPUI view implementing the `IntelliJ` New UI Islands shell.
 #[allow(
     clippy::struct_excessive_bools,
     reason = "independent startup, loading and Vim flags of the root view"
@@ -796,6 +806,8 @@ pub struct WorkspaceShell {
     terminal: Option<(Entity<TerminalDock>, Subscription)>,
     /// Per-worktree PTY terminal docks shown in the right panel, keyed by physical worktree root
     /// (`KOVA-120`).
+    /// Per-project snapshot cache for instant `<20 ms` Project Rail switching (`KOVA-137`).
+    project_switch_cache: HashMap<PathBuf, ProjectSwitchCache>,
     worktree_terminals: HashMap<PathBuf, (Entity<TerminalDock>, Subscription)>,
     /// Maps each worktree root in `worktree_terminals` to its owning canonical project root
     /// so project-level attention badges aggregate across all worktrees (`KOVA-136`).
@@ -1121,6 +1133,7 @@ impl WorkspaceShell {
             show_status_bar: true,
             settings_error: None,
             terminal: None,
+            project_switch_cache: HashMap::new(),
             worktree_terminals: HashMap::new(),
             worktree_terminal_owners: HashMap::new(),
             test_runner: TestRunnerModel::default(),
@@ -1497,10 +1510,21 @@ impl WorkspaceShell {
                 .and_then(|r| r.status().ok())
                 .unwrap_or_default();
             let run_configs = load_run_configurations(&root);
-            (tree, repo, branch, changed_files, run_configs)
+            let mut build_tools_state = BuildToolsState::default();
+            build_tools_state.reload(Some(root.clone()));
+            (
+                root,
+                tree,
+                repo,
+                branch,
+                changed_files,
+                run_configs,
+                build_tools_state,
+            )
         });
         self.project_task = Some(cx.spawn(async move |this, cx| {
-            let (tree, repo, branch, changed_files, run_configs) = scan.await;
+            let (root, tree, repo, branch, changed_files, run_configs, build_tools_state) =
+                scan.await;
             this.update(cx, |this, cx| {
                 let outcome = tree.as_ref().map(|_| ()).map_err(ToString::to_string);
                 if !this.project.finish_load(generation, outcome) {
@@ -1524,6 +1548,9 @@ impl WorkspaceShell {
                         .bottom_panel
                         .run_logs
                         .push(format!("Project scan failed: {err}")),
+                }
+                if !silent || this.build_tools.root() != Some(root.as_path()) {
+                    this.build_tools = build_tools_state;
                 }
                 this.apply_run_configurations(run_configs);
                 this.set_git_repo(repo, branch, cx);

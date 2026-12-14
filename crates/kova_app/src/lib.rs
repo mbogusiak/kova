@@ -1864,21 +1864,17 @@ fn handle_window_project_changed(window_id: WindowId, root: &Path, cx: &mut App)
 }
 
 fn sync_window_worktree_bar(window: WindowHandle<WorkspaceShell>, root: &Path, cx: &mut App) {
-    let snapshot = {
+    let opened = {
         let host = cx.global_mut::<AppHostState>();
-        host.worktree_coordinator
-            .open_project(root)
-            .ok()
-            .and_then(|project_id| {
-                host.worktree_coordinator
-                    .build_worktree_bar_snapshot(&project_id)
-                    .ok()
-            })
+        host.worktree_coordinator.open_project_fast(root).ok()
     };
-    if let Some(snapshot) = snapshot {
-        drop(window.update(cx, |shell, _, cx| {
-            shell.apply_worktree_bar_snapshot(snapshot, cx);
-        }));
+    if let Some((project_id, cached_snapshot)) = opened {
+        if let Some(snapshot) = cached_snapshot {
+            drop(window.update(cx, |shell, _, cx| {
+                shell.apply_worktree_bar_snapshot(snapshot, cx);
+            }));
+        }
+        spawn_worktree_bar_refresh(project_id, root.to_path_buf(), cx);
     }
 }
 

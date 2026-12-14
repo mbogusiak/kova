@@ -908,9 +908,20 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) {
         self.emit_save_session(cx);
+        if let Some(prev_root) = self.active_project_root.clone()
+            && self.project_tree.node_count() > 0
+        {
+            self.project_switch_cache.insert(
+                prev_root,
+                super::ProjectSwitchCache {
+                    project_tree: self.project_tree.clone(),
+                    build_tools: self.build_tools.clone(),
+                    git_branch: self.status_bar.git_branch.clone(),
+                },
+            );
+        }
         self.active_project_root = Some(root.clone());
         self.project.switch_to(root.clone());
-        self.build_tools.reload(Some(root.clone()));
         self.reset_project_state(cx);
         if let Ok(paths) = KovaPaths::resolve()
             && let Ok(project_id) = ProjectId::from_root(&root, &paths)
@@ -918,7 +929,14 @@ impl WorkspaceShell {
             self.switch_worktree_bar_project(project_id, cx);
         }
         self.sync_project_rail();
-        self.load_project(cx);
+        if let Some(cached) = self.project_switch_cache.get(&root).cloned() {
+            self.project_tree = cached.project_tree;
+            self.build_tools = cached.build_tools;
+            self.status_bar.git_branch = cached.git_branch;
+            self.refresh_worktree_in_background(cx);
+        } else {
+            self.load_project(cx);
+        }
         self.clear_notice(cx);
         if let Some(window) = window {
             self.focus_active_editor(window, cx);
