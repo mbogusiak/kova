@@ -19,6 +19,7 @@ pub mod herdr;
 pub mod hover_doc;
 pub mod io;
 pub mod ipc;
+pub mod mcp;
 pub mod menus;
 pub mod parameter_info;
 pub mod project_lifecycle;
@@ -1214,6 +1215,46 @@ fn handle_ipc_request(
                     is_running: state.is_running,
                     blocked_count: state.blocked_count,
                 },
+            }
+        }
+        ipc::IpcRequest::Diagnostics { file } => {
+            let items = shell
+                .ipc_diagnostics(file.as_deref())
+                .into_iter()
+                .map(|d| ipc::IpcDiagnostic {
+                    file: d.file,
+                    line: d.line,
+                    col: d.col,
+                    severity: d.severity.to_owned(),
+                    message: d.message,
+                })
+                .collect();
+            ipc::IpcResponse::Diagnostics { items }
+        }
+        ipc::IpcRequest::RunLogs { tail, only_errors } => ipc::IpcResponse::RunLogs {
+            lines: shell.ipc_run_logs(tail, only_errors),
+        },
+        ipc::IpcRequest::RunConfig { name } => match shell.ipc_run_config(name.as_deref(), cx) {
+            Ok(message) => ipc::IpcResponse::Ok { message },
+            Err(message) => ipc::IpcResponse::Error { message },
+        },
+        ipc::IpcRequest::Worktrees => {
+            let items = shell
+                .ipc_worktrees()
+                .into_iter()
+                .map(|w| ipc::IpcWorktree {
+                    branch: w.branch,
+                    is_main_base: w.is_main_base,
+                    changed_count: w.changed_count,
+                    is_active: w.is_active,
+                })
+                .collect();
+            ipc::IpcResponse::Worktrees { items }
+        }
+        ipc::IpcRequest::SwitchWorktree { branch } => {
+            match shell.ipc_switch_worktree(&branch, cx) {
+                Ok(message) => ipc::IpcResponse::Ok { message },
+                Err(message) => ipc::IpcResponse::Error { message },
             }
         }
     }

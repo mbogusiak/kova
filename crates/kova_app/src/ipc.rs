@@ -54,6 +54,58 @@ pub enum IpcRequest {
     },
     /// Query live workspace status (active project, worktree, tabs, modules, running/blocked).
     Status,
+    /// Query current LSP/compiler diagnostics from the Problems panel (`KOVA-144`, `KOVA-147`).
+    Diagnostics {
+        /// Optional file path substring filter.
+        file: Option<String>,
+    },
+    /// Fetch recent lines from the Run/Build output panel (`KOVA-144`, `KOVA-147`).
+    RunLogs {
+        /// Maximum number of trailing lines to return.
+        tail: usize,
+        /// When `true`, return only stderr / error lines.
+        only_errors: bool,
+    },
+    /// Execute a named (or default) Run Configuration (`KOVA-144`, `KOVA-147`).
+    RunConfig {
+        /// Optional configuration name or substring; `None` runs the default/last configuration.
+        name: Option<String>,
+    },
+    /// List worktrees in the active project (`KOVA-147`).
+    Worktrees,
+    /// Switch to a worktree matching `branch` (`KOVA-147`).
+    SwitchWorktree {
+        /// Target branch name or substring.
+        branch: String,
+    },
+}
+
+/// Serializable diagnostic entry returned by [`IpcRequest::Diagnostics`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcDiagnostic {
+    /// File path or name.
+    pub file: String,
+    /// 1-based line number.
+    pub line: usize,
+    /// 1-based column number.
+    pub col: usize,
+    /// Severity string (`"error"`, `"warning"`, `"info"`).
+    pub severity: String,
+    /// Diagnostic message.
+    pub message: String,
+}
+
+/// Serializable worktree entry returned by [`IpcRequest::Worktrees`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcWorktree {
+    /// Checked-out branch name.
+    pub branch: String,
+    /// Whether this is the primary `main BASE` checkout.
+    pub is_main_base: bool,
+    /// Number of modified files.
+    pub changed_count: usize,
+    /// Whether this worktree is currently active.
+    pub is_active: bool,
 }
 
 /// Snapshot of live workspace state returned by [`IpcRequest::Status`].
@@ -103,6 +155,21 @@ pub enum IpcResponse {
     Status {
         /// Live workspace status snapshot.
         snapshot: WorkspaceStatusSnapshot,
+    },
+    /// Reply to [`IpcRequest::Diagnostics`].
+    Diagnostics {
+        /// Matching diagnostics from the active workspace.
+        items: Vec<IpcDiagnostic>,
+    },
+    /// Reply to [`IpcRequest::RunLogs`].
+    RunLogs {
+        /// Trailing log lines from the Run/Build panel.
+        lines: Vec<String>,
+    },
+    /// Reply to [`IpcRequest::Worktrees`].
+    Worktrees {
+        /// Worktrees attached to the active project.
+        items: Vec<IpcWorktree>,
     },
     /// Request failed with an actionable error message.
     Error {

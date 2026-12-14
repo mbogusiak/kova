@@ -73,6 +73,37 @@ pub enum CliCommand {
         /// Emit machine-readable JSON instead of human-readable text.
         json: bool,
     },
+    /// Run the Model Context Protocol (`stdio`) server bridging agents to Kova (`KOVA-144`).
+    Mcp,
+    /// Query current LSP/compiler diagnostics (`KOVA-147`).
+    Diag {
+        /// Emit machine-readable JSON instead of human-readable lines.
+        json: bool,
+        /// Optional file path substring filter.
+        file: Option<String>,
+    },
+    /// Execute a named (or default) Run Configuration (`KOVA-147`).
+    Run {
+        /// Optional configuration name or substring.
+        name: Option<String>,
+    },
+    /// Print trailing lines from the Run/Build output panel (`KOVA-147`).
+    Logs {
+        /// Number of trailing lines to print (default 100).
+        tail: usize,
+        /// Show only error / stderr lines.
+        only_errors: bool,
+    },
+    /// List worktrees in the active project (`KOVA-147`).
+    WtList {
+        /// Emit machine-readable JSON.
+        json: bool,
+    },
+    /// Switch to a worktree matching `branch` (`KOVA-147`).
+    WtSwitch {
+        /// Target branch name or substring.
+        branch: String,
+    },
     /// Print usage and exit with code `0`.
     PrintHelp,
     /// Print the package version and exit with code `0`.
@@ -115,6 +146,10 @@ where
 /// # Errors
 ///
 /// See [`parse_args`].
+#[allow(
+    clippy::too_many_lines,
+    reason = "parses all top-level CLI subcommands and legacy file-opening flags in one pass"
+)]
 pub fn parse_args_with<I, S, F>(args: I, exists: F) -> Result<CliCommand, CliParseError>
 where
     I: IntoIterator<Item = S>,
@@ -176,6 +211,127 @@ where
                     }
                 }
                 return Ok(CliCommand::Status { json });
+            }
+            "mcp" => {
+                iter.next();
+                if let Some(raw) = iter.next() {
+                    let arg = raw.into_string().map_err(|os| {
+                        CliParseError::NonUtf8Argument(os.to_string_lossy().into_owned())
+                    })?;
+                    if arg == "-h" || arg == "--help" {
+                        return Ok(CliCommand::PrintHelp);
+                    }
+                    return Err(CliParseError::UnknownOption(arg));
+                }
+                return Ok(CliCommand::Mcp);
+            }
+            "diag" => {
+                iter.next();
+                let mut json = false;
+                let mut file = None;
+                for raw in iter {
+                    let arg = raw.into_string().map_err(|os| {
+                        CliParseError::NonUtf8Argument(os.to_string_lossy().into_owned())
+                    })?;
+                    match arg.as_str() {
+                        "--json" => json = true,
+                        "-h" | "--help" => return Ok(CliCommand::PrintHelp),
+                        other if other.starts_with('-') => {
+                            return Err(CliParseError::UnknownOption(other.to_owned()));
+                        }
+                        other => {
+                            if file.is_some() {
+                                return Err(CliParseError::UnexpectedArgument(other.to_owned()));
+                            }
+                            file = Some(other.to_owned());
+                        }
+                    }
+                }
+                return Ok(CliCommand::Diag { json, file });
+            }
+            "run" => {
+                iter.next();
+                let mut parts = Vec::new();
+                for raw in iter {
+                    let arg = raw.into_string().map_err(|os| {
+                        CliParseError::NonUtf8Argument(os.to_string_lossy().into_owned())
+                    })?;
+                    if parts.is_empty() && (arg == "-h" || arg == "--help") {
+                        return Ok(CliCommand::PrintHelp);
+                    }
+                    parts.push(arg);
+                }
+                let name = (!parts.is_empty()).then(|| parts.join(" "));
+                return Ok(CliCommand::Run { name });
+            }
+            "logs" => {
+                iter.next();
+                let mut tail = 100_usize;
+                let mut only_errors = false;
+                while let Some(raw) = iter.next() {
+                    let arg = raw.into_string().map_err(|os| {
+                        CliParseError::NonUtf8Argument(os.to_string_lossy().into_owned())
+                    })?;
+                    match arg.as_str() {
+                        "--errors" => only_errors = true,
+                        "--tail" => {
+                            let val = iter
+                                .next()
+                                .ok_or(CliParseError::MissingValue("--tail"))?
+                                .into_string()
+                                .map_err(|os| {
+                                    CliParseError::NonUtf8Argument(
+                                        os.to_string_lossy().into_owned(),
+                                    )
+                                })?;
+                            tail = val
+                                .parse::<usize>()
+                                .map_err(|_| CliParseError::UnknownOption(val))?;
+                        }
+                        "-h" | "--help" => return Ok(CliCommand::PrintHelp),
+                        other => return Err(CliParseError::UnknownOption(other.to_owned())),
+                    }
+                }
+                return Ok(CliCommand::Logs { tail, only_errors });
+            }
+            "wt" => {
+                iter.next();
+                let Some(sub_raw) = iter.next() else {
+                    return Ok(CliCommand::WtList { json: false });
+                };
+                let sub = sub_raw.into_string().map_err(|os| {
+                    CliParseError::NonUtf8Argument(os.to_string_lossy().into_owned())
+                })?;
+                match sub.as_str() {
+                    "list" | "ls" => {
+                        let mut json = false;
+                        for raw in iter {
+                            let arg = raw.into_string().map_err(|os| {
+                                CliParseError::NonUtf8Argument(os.to_string_lossy().into_owned())
+                            })?;
+                            match arg.as_str() {
+                                "--json" => json = true,
+                                "-h" | "--help" => return Ok(CliCommand::PrintHelp),
+                                other => {
+                                    return Err(CliParseError::UnknownOption(other.to_owned()));
+                                }
+                            }
+                        }
+                        return Ok(CliCommand::WtList { json });
+                    }
+                    "switch" | "sw" => {
+                        let branch = iter
+                            .next()
+                            .ok_or(CliParseError::MissingValue("wt switch <BRANCH>"))?
+                            .into_string()
+                            .map_err(|os| {
+                                CliParseError::NonUtf8Argument(os.to_string_lossy().into_owned())
+                            })?;
+                        return Ok(CliCommand::WtSwitch { branch });
+                    }
+                    "-h" | "--help" => return Ok(CliCommand::PrintHelp),
+                    other => return Err(CliParseError::UnknownOption(other.to_owned())),
+                }
             }
             _ => {}
         }
@@ -272,6 +428,11 @@ pub fn help_text() -> String {
                 kova diff [FILE]\n\
                 kova notify <MESSAGE>\n\
                 kova status [--json]\n\
+                kova diag [--json] [FILE]\n\
+                kova run [CONFIG_NAME]\n\
+                kova logs [--tail N] [--errors]\n\
+                kova wt list [--json] | switch <BRANCH>\n\
+                kova mcp\n\
          \n\
          Arguments:\n\
          \x20 [FILE[:LINE[:COLUMN]]]   File to open; LINE and COLUMN are 1-based\n\
@@ -446,6 +607,37 @@ mod tests {
         assert_eq!(
             parse(&["status", "--json"]),
             Ok(CliCommand::Status { json: true })
+        );
+        assert_eq!(parse(&["mcp"]), Ok(CliCommand::Mcp));
+        assert_eq!(
+            parse(&["diag", "--json", "Main.java"]),
+            Ok(CliCommand::Diag {
+                json: true,
+                file: Some("Main.java".into()),
+            })
+        );
+        assert_eq!(
+            parse(&["run", "backend", "bootRun"]),
+            Ok(CliCommand::Run {
+                name: Some("backend bootRun".into()),
+            })
+        );
+        assert_eq!(
+            parse(&["logs", "--tail", "50", "--errors"]),
+            Ok(CliCommand::Logs {
+                tail: 50,
+                only_errors: true,
+            })
+        );
+        assert_eq!(
+            parse(&["wt", "list", "--json"]),
+            Ok(CliCommand::WtList { json: true })
+        );
+        assert_eq!(
+            parse(&["wt", "switch", "feat/demo"]),
+            Ok(CliCommand::WtSwitch {
+                branch: "feat/demo".into(),
+            })
         );
     }
 

@@ -42,6 +42,29 @@ fn main() -> ExitCode {
         Ok(CliCommand::Status { json }) => {
             run_ipc_command(&kova_app::ipc::IpcRequest::Status, json)
         }
+        Ok(CliCommand::Mcp) => match kova_app::mcp::run_stdio_server() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                let _ = write_line(&mut std::io::stderr().lock(), &format!("kova mcp: {err}"));
+                ExitCode::FAILURE
+            }
+        },
+        Ok(CliCommand::Diag { json, file }) => {
+            run_ipc_command(&kova_app::ipc::IpcRequest::Diagnostics { file }, json)
+        }
+        Ok(CliCommand::Run { name }) => {
+            run_ipc_command(&kova_app::ipc::IpcRequest::RunConfig { name }, false)
+        }
+        Ok(CliCommand::Logs { tail, only_errors }) => run_ipc_command(
+            &kova_app::ipc::IpcRequest::RunLogs { tail, only_errors },
+            false,
+        ),
+        Ok(CliCommand::WtList { json }) => {
+            run_ipc_command(&kova_app::ipc::IpcRequest::Worktrees, json)
+        }
+        Ok(CliCommand::WtSwitch { branch }) => {
+            run_ipc_command(&kova_app::ipc::IpcRequest::SwitchWorktree { branch }, false)
+        }
         Ok(CliCommand::Open {
             target,
             config_dir_override,
@@ -109,6 +132,46 @@ fn run_ipc_command(request: &kova_app::ipc::IpcRequest, json: bool) -> ExitCode 
                 serde_json::to_string_pretty(&snapshot).unwrap_or_else(|_| "{}".to_owned())
             } else {
                 kova_app::ipc::format_status_human(&snapshot)
+            };
+            write_line(&mut std::io::stdout().lock(), &text)
+        }
+        Ok(kova_app::ipc::IpcResponse::Diagnostics { items }) => {
+            let text = if json {
+                serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_owned())
+            } else if items.is_empty() {
+                "No diagnostics.".to_owned()
+            } else {
+                items
+                    .iter()
+                    .map(|d| {
+                        format!(
+                            "{}:{}:{} [{}] {}",
+                            d.file, d.line, d.col, d.severity, d.message
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            write_line(&mut std::io::stdout().lock(), &text)
+        }
+        Ok(kova_app::ipc::IpcResponse::RunLogs { lines }) => {
+            write_line(&mut std::io::stdout().lock(), &lines.join("\n"))
+        }
+        Ok(kova_app::ipc::IpcResponse::Worktrees { items }) => {
+            let text = if json {
+                serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_owned())
+            } else if items.is_empty() {
+                "No worktrees loaded.".to_owned()
+            } else {
+                items
+                    .iter()
+                    .map(|w| {
+                        let marker = if w.is_active { "*" } else { " " };
+                        let base = if w.is_main_base { " [BASE]" } else { "" };
+                        format!("{marker} {}{base} ({} changed)", w.branch, w.changed_count)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
             };
             write_line(&mut std::io::stdout().lock(), &text)
         }

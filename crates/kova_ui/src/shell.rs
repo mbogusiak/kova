@@ -671,6 +671,34 @@ pub(super) struct LastTestRun {
 /// Root GPUI view rendering the *Kova Islands* `IntelliJ` New UI workspace.
 /// Cached per-project UI state restored immediately when switching projects in the left
 /// `Project Rail` (`KOVA-137`), followed by a silent background refresh.
+/// One diagnostic entry exposed over local IPC (`KOVA-144`, `KOVA-147`).
+#[derive(Debug, Clone)]
+pub struct IpcDiagnosticItem {
+    /// File path or name.
+    pub file: String,
+    /// 1-based line number.
+    pub line: usize,
+    /// 1-based column number.
+    pub col: usize,
+    /// Severity string (`"error"`, `"warning"`, `"info"`).
+    pub severity: &'static str,
+    /// Diagnostic message.
+    pub message: String,
+}
+
+/// One worktree entry exposed over local IPC (`KOVA-147`).
+#[derive(Debug, Clone)]
+pub struct IpcWorktreeItem {
+    /// Checked-out branch label.
+    pub branch: String,
+    /// Whether this is the primary `main BASE` worktree.
+    pub is_main_base: bool,
+    /// Number of modified files in this worktree.
+    pub changed_count: usize,
+    /// Whether this worktree is currently active.
+    pub is_active: bool,
+}
+
 /// Live workspace snapshot exposed to the local IPC server (`KOVA-142`, `KOVA-143`).
 #[derive(Debug, Clone)]
 pub struct IpcWorkspaceState {
@@ -10502,6 +10530,153 @@ impl WorkspaceShell {
         }
         self.set_notice(StatusKind::Info, format!("Agent: {message}"), cx);
         cx.notify();
+    }
+
+    /// Returns current diagnostics from the bottom Problems panel, optionally filtered by file (`KOVA-144`, `KOVA-147`).
+    #[must_use]
+    pub fn ipc_diagnostics(&self, file_filter: Option<&str>) -> Vec<IpcDiagnosticItem> {
+        self.bottom_panel
+            .problems()
+            .iter()
+            .filter(|entry| file_filter.is_none_or(|f| entry.file.contains(f)))
+            .map(|entry| IpcDiagnosticItem {
+                file: entry.file.clone(),
+                line: entry.line,
+                col: entry.col,
+                severity: match entry.severity {
+                    ProblemSeverity::Error => "error",
+                    ProblemSeverity::Warning => "warning",
+                },
+                message: entry.message.clone(),
+            })
+            .collect()
+    }
+
+    /// Returns the last `tail` lines from the Run/Build output panel (`KOVA-144`, `KOVA-147`).
+    #[must_use]
+    pub fn ipc_run_logs(&self, tail: usize, only_errors: bool) -> Vec<String> {
+        let limit = tail.clamp(1, 2000);
+        let build_logs = self.bottom_panel.build_logs();
+        let mut lines: Vec<String> = if build_logs.is_empty() {
+            self.bottom_panel
+                .run_logs
+                .iter()
+                .filter(|text| {
+                    !only_errors
+                        || text.to_ascii_lowercase().contains("error")
+                        || text.to_ascii_lowercase().contains("exception")
+                })
+                .cloned()
+                .collect()
+        } else {
+            build_logs
+                .iter()
+                .filter(|line| {
+                    !only_errors
+                        || matches!(line.kind, BuildLogKind::Stderr)
+                        || line.text.to_ascii_lowercase().contains("error")
+                        || line.text.to_ascii_lowercase().contains("exception")
+                })
+                .map(|line| line.text.clone())
+                .collect()
+        };
+        if lines.len() > limit {
+            lines = lines.split_off(lines.len() - limit);
+        }
+        lines
+    }
+
+    /// Runs a named (or default) Run Configuration from IPC (`KOVA-144`, `KOVA-147`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is specified and no matching run configuration exists.
+    pub fn ipc_run_config(
+        &mut self,
+        name: Option<&str>,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<String, String> {
+        if let Some(query) = name.map(str::trim).filter(|q| !q.is_empty()) {
+            let lower = query.to_ascii_lowercase();
+            let idx = self
+                .run_configs
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(query))
+                .or_else(|| {
+                    self.run_configs
+                        .iter()
+                        .position(|c| c.name.to_ascii_lowercase().contains(&lower))
+                })
+                .ok_or_else(|| {
+                    let available: Vec<&str> =
+                        self.run_configs.iter().map(|c| c.name.as_str()).collect();
+                    format!(
+                        "No run configuration matching '{query}'. Available: {}",
+                        if available.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            available.join(", ")
+                        }
+                    )
+                })?;
+            let config_name = self.run_configs[idx].name.clone();
+            self.run_configuration(idx, cx);
+            self.sync_tab_bar_run_widget();
+            Ok(format!("Started run configuration '{config_name}'"))
+        } else {
+            self.run_last_action(cx);
+            self.sync_tab_bar_run_widget();
+            Ok("Started default run configuration".to_owned())
+        }
+    }
+
+    /// Lists worktrees currently loaded for the active project (`KOVA-147`).
+    #[must_use]
+    pub fn ipc_worktrees(&self) -> Vec<IpcWorktreeItem> {
+        let active_id = self.active_worktree_id();
+        self.worktree_bar
+            .items()
+            .iter()
+            .map(|item| IpcWorktreeItem {
+                branch: item.branch.clone(),
+                is_main_base: item.is_main_base,
+                changed_count: item.changed_count,
+                is_active: active_id.as_ref() == Some(&item.worktree_id),
+            })
+            .collect()
+    }
+
+    /// Switches the active project to the worktree matching `branch` (`KOVA-147`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no worktree matches `branch`.
+    pub fn ipc_switch_worktree(
+        &mut self,
+        branch: &str,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<String, String> {
+        let query = branch.trim();
+        let target = self
+            .worktree_bar
+            .items()
+            .iter()
+            .find(|item| item.branch.eq_ignore_ascii_case(query))
+            .or_else(|| {
+                let lower = query.to_ascii_lowercase();
+                self.worktree_bar
+                    .items()
+                    .iter()
+                    .find(|item| item.branch.to_ascii_lowercase().contains(&lower))
+            })
+            .cloned()
+            .ok_or_else(|| format!("No worktree matching '{query}' in the active project"))?;
+        self.emit_worktree_command(WorktreeHostCommand::SelectWorktree {
+            project_id: target.project_id,
+            worktree_id: target.worktree_id,
+        });
+        cx.notify();
+        Ok(format!("Switched to worktree '{}'", target.branch))
     }
 
     fn close_project_from_rail(
