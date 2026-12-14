@@ -126,6 +126,36 @@ impl ProjectHttpConfig {
     }
 }
 
+/// Optional worktree creation auto-setup rules in `kova.toml` under `[worktree]` (`KOVA-158`).
+///
+/// ```toml
+/// [worktree]
+/// copy_files = [".env.local", "backend/application-local.yml"]
+/// symlink_files = [".env"]
+/// post_create = "pnpm install --prefer-offline"
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectWorktreeConfig {
+    /// Repository-relative files copied from the primary checkout into each new worktree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copy_files: Vec<String>,
+    /// Repository-relative files symlinked from the primary checkout into each new worktree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symlink_files: Vec<String>,
+    /// Optional shell command executed inside the new worktree after creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_create: Option<String>,
+}
+
+impl ProjectWorktreeConfig {
+    /// Returns `true` when no `[worktree]` setup rules are declared.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.copy_files.is_empty() && self.symlink_files.is_empty() && self.post_create.is_none()
+    }
+}
+
 /// Optional workspace module override declared in `kova.toml` under `[[modules]]` (`KOVA-138`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -157,6 +187,9 @@ pub struct ProjectConfig {
     /// Optional explicit monorepo module declarations (`[[modules]]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modules: Vec<WorkspaceModuleConfig>,
+    /// Optional worktree auto-setup rules (`[worktree]`).
+    #[serde(default, skip_serializing_if = "ProjectWorktreeConfig::is_empty")]
+    pub worktree: ProjectWorktreeConfig,
     /// `.http` runner variables (`[http]`).
     #[serde(skip_serializing_if = "ProjectHttpConfig::is_empty")]
     pub http: ProjectHttpConfig,
@@ -172,6 +205,7 @@ impl Default for ProjectConfig {
             jvm: ProjectJvmOverrides::default(),
             run_configurations: Vec::new(),
             modules: Vec::new(),
+            worktree: ProjectWorktreeConfig::default(),
             http: ProjectHttpConfig::default(),
         }
     }

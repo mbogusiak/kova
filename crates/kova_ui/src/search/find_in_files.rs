@@ -208,6 +208,8 @@ pub struct FindInFilesState {
     open: bool,
     query: TextInputState,
     case_sensitive: bool,
+    /// Optional monorepo module subtree scope filter (`KOVA-156`).
+    module_scope: Option<PathBuf>,
     hits: Vec<FindInFilesHit>,
     selected: usize,
     generation: u64,
@@ -237,6 +239,24 @@ impl FindInFilesState {
     #[must_use]
     pub const fn case_sensitive(&self) -> bool {
         self.case_sensitive
+    }
+
+    /// Active monorepo module scope filter, if any (`KOVA-156`).
+    #[must_use]
+    pub fn module_scope(&self) -> Option<&Path> {
+        self.module_scope.as_deref()
+    }
+
+    /// Updates the monorepo module scope filter and bumps the search generation (`KOVA-156`).
+    pub fn set_module_scope(&mut self, scope: Option<PathBuf>) -> u64 {
+        self.module_scope = scope.filter(|p| !p.as_os_str().is_empty());
+        self.generation = self.generation.wrapping_add(1);
+        self.status = if self.query.text().is_empty() {
+            SearchStatus::Idle
+        } else {
+            SearchStatus::Searching
+        };
+        self.generation
     }
 
     /// Current matched hits.

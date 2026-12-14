@@ -6760,15 +6760,31 @@ impl WorkspaceShell {
             return;
         }
         let case_sensitive = self.find_in_files.state().case_sensitive();
+        let module_scope = self
+            .find_in_files
+            .state()
+            .module_scope()
+            .or_else(|| self.project_tree.scope_prefix())
+            .map(Path::to_path_buf);
         let open_buffers: Vec<(PathBuf, String)> = self
             .documents
             .iter()
+            .filter(|(path, _)| {
+                module_scope
+                    .as_deref()
+                    .is_none_or(|scope| path.starts_with(scope))
+            })
             .map(|(path, buf)| (path.clone(), buf.snapshot().text()))
             .collect();
         let project_root = self.project.root_owned();
         let workspace_files: Vec<PathBuf> = self
             .project_tree
             .file_paths()
+            .filter(|path| {
+                module_scope
+                    .as_deref()
+                    .is_none_or(|scope| path.starts_with(scope))
+            })
             .map(Path::to_path_buf)
             .collect();
 

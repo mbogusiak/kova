@@ -31,8 +31,8 @@ pub use process_boundary::{
 };
 pub use project::{
     EffectiveConfig, ProjectBuildTool, ProjectConfig, ProjectConfigDocument,
-    ProjectEditorOverrides, ProjectHttpConfig, ProjectJvmOverrides, RunConfigKind,
-    RunConfiguration, WorkspaceModuleConfig,
+    ProjectEditorOverrides, ProjectHttpConfig, ProjectJvmOverrides, ProjectWorktreeConfig,
+    RunConfigKind, RunConfiguration, WorkspaceModuleConfig,
 };
 pub use secret_policy::{
     contains_url_credentials, is_secret_key_name, is_secret_reference,

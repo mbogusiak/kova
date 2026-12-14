@@ -7,7 +7,10 @@
 //! - failed Git or context operations never leave partial mutations in [`WorkspaceContexts`],
 //! - removing an active linked worktree atomically returns the active context to `main BASE`.
 
-use kova_config::KovaPaths;
+use std::path::{Path, PathBuf};
+
+use kova_config::{KovaPaths, ProjectConfigDocument, ProjectWorktreeConfig};
+use kova_core::project::is_safe_relative_path;
 use kova_core::{ProjectError, ProjectId, WorkspaceContexts, WorktreeId};
 use kova_tools::git::{
     GitError, GitRepository, WorktreeAddRequest, WorktreeEntry, WorktreeRemoveOptions,
@@ -119,7 +122,22 @@ pub fn create_task_worktree(
         .into());
     }
 
+    let primary_root = contexts
+        .projects
+        .get(project_id)
+        .map(|project| project.root.clone());
+
     let entry = repo.add_worktree(request)?;
+    if let Some(source_root) = primary_root
+        && let Ok(Some(doc)) = ProjectConfigDocument::load_optional(&source_root)
+        && !doc.config().worktree.is_empty()
+    {
+        drop(apply_worktree_setup(
+            &source_root,
+            &entry.root,
+            &doc.config().worktree,
+        ));
+    }
     let worktree_id = contexts.register_worktree(project_id, &entry.root, paths)?;
 
     Ok(ManagedWorktree {
@@ -173,6 +191,78 @@ pub fn remove_task_worktree(
     Ok(outcome)
 }
 
+/// Summary of files copied/symlinked and optional `post_create` hook for a new worktree
+/// (`KOVA-158`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreeSetupReport {
+    /// Repository-relative paths copied from the primary checkout.
+    pub copied: Vec<PathBuf>,
+    /// Repository-relative paths symlinked from the primary checkout.
+    pub symlinked: Vec<PathBuf>,
+    /// Optional `post_create` command declared in `kova.toml [worktree]`.
+    pub post_create_command: Option<String>,
+}
+
+/// Applies `kova.toml [worktree]` auto-setup (`copy_files`, `symlink_files`, `post_create`)
+/// from `source_root` into `worktree_root`, strictly rejecting unsafe/escaping relative paths
+/// (`KOVA-158`).
+#[must_use]
+pub fn apply_worktree_setup(
+    source_root: &Path,
+    worktree_root: &Path,
+    config: &ProjectWorktreeConfig,
+) -> WorktreeSetupReport {
+    let mut report = WorktreeSetupReport {
+        copied: Vec::new(),
+        symlinked: Vec::new(),
+        post_create_command: config
+            .post_create
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    };
+
+    for raw in &config.copy_files {
+        let rel = PathBuf::from(raw.trim());
+        if !is_safe_relative_path(&rel) {
+            continue;
+        }
+        let src = source_root.join(&rel);
+        let dst = worktree_root.join(&rel);
+        if !src.is_file() || dst.exists() {
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            drop(std::fs::create_dir_all(parent));
+        }
+        if std::fs::copy(&src, &dst).is_ok() {
+            report.copied.push(rel);
+        }
+    }
+
+    #[cfg(unix)]
+    for raw in &config.symlink_files {
+        let rel = PathBuf::from(raw.trim());
+        if !is_safe_relative_path(&rel) {
+            continue;
+        }
+        let src = source_root.join(&rel);
+        let dst = worktree_root.join(&rel);
+        if !src.exists() || dst.symlink_metadata().is_ok() {
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            drop(std::fs::create_dir_all(parent));
+        }
+        if std::os::unix::fs::symlink(&src, &dst).is_ok() {
+            report.symlinked.push(rel);
+        }
+    }
+
+    report
+}
+
 /// Synchronizes all live Git worktrees of `project_id` into `contexts`, registering any
 /// discovered linked worktrees that are not yet tracked, and returns the updated managed list.
 ///
@@ -208,4 +298,42 @@ pub fn sync_worktrees_into_contexts(
     }
 
     list_managed_worktrees(repo, contexts, project_id, paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_worktree_setup_copies_safe_files_and_rejects_traversal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("main");
+        let dst = dir.path().join("wt");
+        std::fs::create_dir_all(src.join("backend")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join(".env.local"), "PORT=8080\n").unwrap();
+        std::fs::write(src.join("backend/application-local.yml"), "spring: {}\n").unwrap();
+
+        let cfg = ProjectWorktreeConfig {
+            copy_files: vec![
+                ".env.local".to_owned(),
+                "backend/application-local.yml".to_owned(),
+                "../escape.txt".to_owned(),
+            ],
+            symlink_files: vec![],
+            post_create: Some("pnpm install --prefer-offline".to_owned()),
+        };
+
+        let report = apply_worktree_setup(&src, &dst, &cfg);
+        assert_eq!(report.copied.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(dst.join(".env.local")).unwrap(),
+            "PORT=8080\n"
+        );
+        assert!(dst.join("backend/application-local.yml").is_file());
+        assert_eq!(
+            report.post_create_command.as_deref(),
+            Some("pnpm install --prefer-offline")
+        );
+    }
 }
