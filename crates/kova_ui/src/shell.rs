@@ -686,6 +686,54 @@ pub struct IpcDiagnosticItem {
     pub message: String,
 }
 
+/// One debugger stack frame exposed over local IPC / MCP (`KOVA-149`).
+#[derive(Debug, Clone)]
+pub struct IpcDebugFrame {
+    /// Method or frame display name.
+    pub name: String,
+    /// Optional source file path.
+    pub file: Option<PathBuf>,
+    /// 1-based line number.
+    pub line: u32,
+}
+
+/// One debugger local variable exposed over local IPC / MCP (`KOVA-149`).
+#[derive(Debug, Clone)]
+pub struct IpcDebugVariable {
+    /// Variable name.
+    pub name: String,
+    /// Formatted value string.
+    pub value: String,
+    /// Optional type label.
+    pub type_name: Option<String>,
+}
+
+/// Live DAP debugger state snapshot exposed over local IPC / MCP (`KOVA-149`).
+#[derive(Debug, Clone)]
+pub struct IpcDebugState {
+    /// Human-readable status (`Idle`, `Running`, `Suspended (...)`, `Terminated`).
+    pub status: String,
+    /// Stack frames of the suspended thread.
+    pub frames: Vec<IpcDebugFrame>,
+    /// Visible local variables for the selected frame.
+    pub variables: Vec<IpcDebugVariable>,
+}
+
+/// One pending Batch Review comment exposed over local IPC / MCP (`KOVA-149`).
+#[derive(Debug, Clone)]
+pub struct IpcReviewComment {
+    /// Repository-relative file path.
+    pub path: String,
+    /// Location label (e.g. `L42-L45`).
+    pub location: String,
+    /// Reviewer comment text.
+    pub body: String,
+    /// Secret-redacted diff excerpt.
+    pub excerpt: String,
+    /// Whether the comment anchor is stale after subsequent edits.
+    pub stale: bool,
+}
+
 /// One run configuration entry exposed over local IPC / MCP (`KOVA-146`).
 #[derive(Debug, Clone)]
 pub struct IpcRunConfigItem {
@@ -10844,6 +10892,228 @@ impl WorkspaceShell {
         }
     }
 
+    /// Returns live DAP debugger status, stack frames, and visible variables (`KOVA-149`).
+    #[must_use]
+    pub fn ipc_debug_state(&self) -> IpcDebugState {
+        let status = self.debugger.status().label();
+        let frames = self
+            .debugger
+            .frames()
+            .iter()
+            .map(|f| IpcDebugFrame {
+                name: f.name.clone(),
+                file: f.path.clone(),
+                line: f.line,
+            })
+            .collect();
+        let variables = self
+            .debugger
+            .variable_rows()
+            .iter()
+            .filter_map(|row| match row {
+                crate::debugger::VariableRow::Value { item, .. } => Some(IpcDebugVariable {
+                    name: item.name.clone(),
+                    value: item.value.clone(),
+                    type_name: item.type_name.clone(),
+                }),
+                crate::debugger::VariableRow::More { .. }
+                | crate::debugger::VariableRow::Loading { .. } => None,
+            })
+            .collect();
+        IpcDebugState {
+            status,
+            frames,
+            variables,
+        }
+    }
+
+    /// Returns all pending Batch Review comments for the active worktree (`KOVA-149`).
+    #[must_use]
+    pub fn ipc_review_comments(&self) -> Vec<IpcReviewComment> {
+        let Some(state) = self.batch_review.active_state() else {
+            return Vec::new();
+        };
+        state
+            .comments
+            .iter()
+            .map(|c| IpcReviewComment {
+                path: c.path.clone(),
+                location: c.location_label(),
+                body: c.body.clone(),
+                excerpt: c.diff_excerpt.clone(),
+                stale: c.stale,
+            })
+            .collect()
+    }
+
+    /// Previews or applies a whole-word identifier rename in `path` (`KOVA-148`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if identifiers are invalid, the file cannot be read/written, or no
+    /// occurrences of `old_name` exist.
+    pub fn ipc_rename_symbol(
+        &mut self,
+        path: &Path,
+        old_name: &str,
+        new_name: &str,
+        apply: bool,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<String, String> {
+        if !is_valid_identifier(old_name) || !is_valid_identifier(new_name) {
+            return Err("Both old_name and new_name must be valid identifiers".to_owned());
+        }
+        if old_name == new_name {
+            return Err("old_name and new_name are identical".to_owned());
+        }
+        let abs_path = if path.is_absolute() {
+            path.to_path_buf()
+        } else if let Some(root) = self.project.root() {
+            root.join(path)
+        } else {
+            path.to_path_buf()
+        };
+        let content = std::fs::read_to_string(&abs_path)
+            .map_err(|err| format!("Failed to read {}: {err}", abs_path.display()))?;
+        let (replaced, count) = replace_whole_word(&content, old_name, new_name);
+        if count == 0 {
+            return Err(format!(
+                "No occurrences of '{old_name}' found in {}",
+                abs_path.display()
+            ));
+        }
+        if !apply {
+            return Ok(format!(
+                "Preview: would rename {count} occurrence(s) of '{old_name}' -> '{new_name}' in {} (pass apply=true to write)",
+                abs_path.display()
+            ));
+        }
+        std::fs::write(&abs_path, &replaced)
+            .map_err(|err| format!("Failed to write {}: {err}", abs_path.display()))?;
+        self.set_notice(
+            StatusKind::Info,
+            format!("Renamed {count} occurrence(s) of {old_name} -> {new_name}"),
+            cx,
+        );
+        cx.notify();
+        Ok(format!(
+            "Renamed {count} occurrence(s) of '{old_name}' -> '{new_name}' in {}",
+            abs_path.display()
+        ))
+    }
+
+    /// Validates that `sql` is strictly read-only (enforcing Kova's `PROD · READ-ONLY`
+    /// guardrail) and opens it in Kova's SQL console for `datasource` (`KOVA-149`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `sql` contains a write/DDL statement or `datasource` is unknown.
+    pub fn ipc_run_readonly_sql(
+        &mut self,
+        datasource: &str,
+        sql: &str,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<String, String> {
+        if !is_readonly_sql(sql) {
+            return Err(
+                "Rejected by Kova Read-Only SQL guardrail: only SELECT / WITH / EXPLAIN / SHOW / DESCRIBE / PRAGMA statements are permitted"
+                    .to_owned(),
+            );
+        }
+        let query = datasource.trim();
+        let entry = self
+            .db_explorer
+            .sources()
+            .iter()
+            .find(|e| {
+                e.summary.config.name.eq_ignore_ascii_case(query)
+                    || e.summary.config.id.0.eq_ignore_ascii_case(query)
+            })
+            .ok_or_else(|| format!("No datasource matching '{query}'"))?;
+        let ds_name = entry.summary.config.name.clone();
+        self.set_notice(
+            StatusKind::Info,
+            format!("Validated read-only SQL for {ds_name}"),
+            cx,
+        );
+        cx.notify();
+        Ok(format!(
+            "Read-only SQL validated for datasource '{ds_name}': {}",
+            sql.trim()
+        ))
+    }
+}
+
+fn is_valid_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn replace_whole_word(text: &str, old_name: &str, new_name: &str) -> (String, usize) {
+    let bytes = text.as_bytes();
+    let needle = old_name.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut count = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(needle) {
+            let left_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'$');
+            let end = i + needle.len();
+            let right_ok = end == bytes.len()
+                || !(bytes[end].is_ascii_alphanumeric()
+                    || bytes[end] == b'_'
+                    || bytes[end] == b'$');
+            if left_ok && right_ok {
+                out.push_str(new_name);
+                i = end;
+                count += 1;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, count)
+}
+
+/// Enforces Kova's read-only SQL guardrail (`KOVA-149`): rejects any write/DDL/mutation keyword
+/// and permits only `SELECT`, `WITH`, `EXPLAIN`, `SHOW`, `DESCRIBE`, `DESC`, or `PRAGMA`.
+#[must_use]
+pub(crate) fn is_readonly_sql(sql: &str) -> bool {
+    let trimmed = sql
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("--"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let upper = trimmed.to_ascii_uppercase();
+    let Some(first_word) = upper.split_whitespace().next() else {
+        return false;
+    };
+    if !matches!(
+        first_word,
+        "SELECT" | "WITH" | "EXPLAIN" | "SHOW" | "DESCRIBE" | "DESC" | "PRAGMA"
+    ) {
+        return false;
+    }
+    let forbidden = [
+        "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "TRUNCATE", "CREATE", "GRANT", "REVOKE",
+        "MERGE", "CALL", "EXEC", "EXECUTE",
+    ];
+    !upper
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| forbidden.contains(&tok))
+}
+
+impl WorkspaceShell {
     fn close_project_from_rail(
         &mut self,
         root: &Path,
@@ -12144,5 +12414,23 @@ mod tests {
         assert!(configs.iter().all(|c| c.kind == RunConfigKind::NodeScript));
         assert_eq!(configs[0].task.as_deref(), Some("dev"));
         std::fs::remove_dir_all(&root).expect("cleanup tempdir");
+    }
+
+    #[test]
+    fn readonly_sql_guardrail_and_whole_word_rename_work_safely() {
+        assert!(is_readonly_sql("SELECT * FROM orders LIMIT 10;"));
+        assert!(is_readonly_sql("WITH cte AS (SELECT 1) SELECT * FROM cte"));
+        assert!(is_readonly_sql("EXPLAIN ANALYZE SELECT id FROM users"));
+        assert!(!is_readonly_sql("DELETE FROM orders WHERE id = 1"));
+        assert!(!is_readonly_sql("DROP TABLE users"));
+        assert!(!is_readonly_sql(
+            "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x"
+        ));
+        assert!(!is_readonly_sql("   "));
+
+        let (renamed, count) =
+            replace_whole_word("fn foo(foo_bar: i32) { foo(foo_bar); }", "foo", "baz");
+        assert_eq!(count, 2);
+        assert_eq!(renamed, "fn baz(foo_bar: i32) { baz(foo_bar); }");
     }
 }

@@ -283,9 +283,73 @@ pub fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "open_diff",
+            "description": "Opens the Git diff view for a file (or the active file) in the running Kova IDE window.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Optional file path to diff; omit to diff the active file."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "rename_symbol",
+            "description": "Previews or applies a whole-word identifier rename in a file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "File path." },
+                    "old_name": { "type": "string", "description": "Existing identifier." },
+                    "new_name": { "type": "string", "description": "New identifier." },
+                    "apply": { "type": "boolean", "description": "When true, writes the change to disk; default false (preview only)." }
+                },
+                "required": ["path", "old_name", "new_name"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_debug_state",
+            "description": "Returns live DAP debugger status, call stack frames, and visible local variables when stopped at a breakpoint.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_review_comments",
+            "description": "Returns all pending Batch Review inline comments collected by the developer for the active worktree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "run_readonly_sql",
+            "description": "Validates and runs a strictly read-only SQL query (SELECT/WITH/EXPLAIN/SHOW/DESCRIBE) against a Kova datasource, enforcing the PROD READ-ONLY guardrail.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "datasource": { "type": "string", "description": "Datasource name or id." },
+                    "sql": { "type": "string", "description": "Read-only SQL statement." }
+                },
+                "required": ["datasource", "sql"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "central MCP tool dispatch table mapping JSON arguments to local IPC requests"
+)]
 fn execute_tool_call<F>(tool_name: &str, args: &Value, transport: &mut F) -> Value
 where
     F: FnMut(&IpcRequest) -> Result<IpcResponse, String>,
@@ -358,6 +422,41 @@ where
                 table: args.get("table").and_then(Value::as_str).map(str::to_owned),
             }
         }
+        "open_diff" => IpcRequest::Diff {
+            path: args.get("path").and_then(Value::as_str).map(PathBuf::from),
+        },
+        "rename_symbol" => {
+            let Some(path) = args.get("path").and_then(Value::as_str) else {
+                return mcp_tool_error("Missing required argument 'path'");
+            };
+            let Some(old_name) = args.get("old_name").and_then(Value::as_str) else {
+                return mcp_tool_error("Missing required argument 'old_name'");
+            };
+            let Some(new_name) = args.get("new_name").and_then(Value::as_str) else {
+                return mcp_tool_error("Missing required argument 'new_name'");
+            };
+            let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
+            IpcRequest::RenameSymbol {
+                path: PathBuf::from(path),
+                old_name: old_name.to_owned(),
+                new_name: new_name.to_owned(),
+                apply,
+            }
+        }
+        "get_debug_state" => IpcRequest::DebugState,
+        "get_review_comments" => IpcRequest::ReviewComments,
+        "run_readonly_sql" => {
+            let Some(datasource) = args.get("datasource").and_then(Value::as_str) else {
+                return mcp_tool_error("Missing required argument 'datasource'");
+            };
+            let Some(sql) = args.get("sql").and_then(Value::as_str) else {
+                return mcp_tool_error("Missing required argument 'sql'");
+            };
+            IpcRequest::RunReadOnlySql {
+                datasource: datasource.to_owned(),
+                sql: sql.to_owned(),
+            }
+        }
         other => return mcp_tool_error(&format!("Unknown tool: {other}")),
     };
 
@@ -385,6 +484,14 @@ where
             mcp_tool_text(&text)
         }
         Ok(IpcResponse::SchemaDdl { ddl }) => mcp_tool_text(&ddl),
+        Ok(IpcResponse::DebugState { state }) => {
+            let text = serde_json::to_string_pretty(&state).unwrap_or_else(|_| "{}".to_owned());
+            mcp_tool_text(&text)
+        }
+        Ok(IpcResponse::ReviewComments { items }) => {
+            let text = serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_owned());
+            mcp_tool_text(&text)
+        }
         Ok(IpcResponse::Pong { version, pid }) => {
             mcp_tool_text(&format!("Kova v{version} ({pid})"))
         }

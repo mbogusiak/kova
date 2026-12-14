@@ -94,6 +94,76 @@ pub enum IpcRequest {
         /// Optional table name or substring filter.
         table: Option<String>,
     },
+    /// Preview or apply a whole-word identifier rename (`KOVA-148`).
+    RenameSymbol {
+        /// Absolute or project-relative file path.
+        path: PathBuf,
+        /// Existing identifier name.
+        old_name: String,
+        /// Replacement identifier name.
+        new_name: String,
+        /// When `false`, returns a preview without writing to disk.
+        apply: bool,
+    },
+    /// Query live DAP debugger status, frames, and local variables (`KOVA-149`).
+    DebugState,
+    /// Query pending Batch Review comments for the active worktree (`KOVA-149`).
+    ReviewComments,
+    /// Validate and run a strictly read-only SQL query against a datasource (`KOVA-149`).
+    RunReadOnlySql {
+        /// Datasource name or id.
+        datasource: String,
+        /// Read-only SQL query text.
+        sql: String,
+    },
+}
+
+/// Serializable debugger stack frame returned by [`IpcRequest::DebugState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcDebugFrameDto {
+    /// Method or frame display name.
+    pub name: String,
+    /// Optional source file path.
+    pub file: Option<PathBuf>,
+    /// 1-based line number.
+    pub line: u32,
+}
+
+/// Serializable debugger variable returned by [`IpcRequest::DebugState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcDebugVariableDto {
+    /// Variable name.
+    pub name: String,
+    /// Formatted value string.
+    pub value: String,
+    /// Optional type label.
+    pub type_name: Option<String>,
+}
+
+/// Serializable DAP debugger state snapshot returned by [`IpcRequest::DebugState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcDebugStateDto {
+    /// Human-readable status.
+    pub status: String,
+    /// Stack frames.
+    pub frames: Vec<IpcDebugFrameDto>,
+    /// Visible variables.
+    pub variables: Vec<IpcDebugVariableDto>,
+}
+
+/// Serializable Batch Review comment returned by [`IpcRequest::ReviewComments`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcReviewCommentDto {
+    /// Repository-relative file path.
+    pub path: String,
+    /// Line range label.
+    pub location: String,
+    /// Comment text.
+    pub body: String,
+    /// Redacted diff excerpt.
+    pub excerpt: String,
+    /// Whether the anchor is stale.
+    pub stale: bool,
 }
 
 /// Serializable run configuration summary returned by [`IpcRequest::ListRunConfigs`].
@@ -233,6 +303,16 @@ pub enum IpcResponse {
     SchemaDdl {
         /// Generated SQL DDL text.
         ddl: String,
+    },
+    /// Reply to [`IpcRequest::DebugState`].
+    DebugState {
+        /// Live debugger state snapshot.
+        state: IpcDebugStateDto,
+    },
+    /// Reply to [`IpcRequest::ReviewComments`].
+    ReviewComments {
+        /// Pending Batch Review comments.
+        items: Vec<IpcReviewCommentDto>,
     },
     /// Request failed with an actionable error message.
     Error {

@@ -1300,6 +1300,61 @@ fn handle_ipc_request(
                 Err(message) => ipc::IpcResponse::Error { message },
             }
         }
+        ipc::IpcRequest::RenameSymbol {
+            path,
+            old_name,
+            new_name,
+            apply,
+        } => match shell.ipc_rename_symbol(&path, &old_name, &new_name, apply, cx) {
+            Ok(message) => ipc::IpcResponse::Ok { message },
+            Err(message) => ipc::IpcResponse::Error { message },
+        },
+        ipc::IpcRequest::DebugState => {
+            let state = shell.ipc_debug_state();
+            ipc::IpcResponse::DebugState {
+                state: ipc::IpcDebugStateDto {
+                    status: state.status,
+                    frames: state
+                        .frames
+                        .into_iter()
+                        .map(|f| ipc::IpcDebugFrameDto {
+                            name: f.name,
+                            file: f.file,
+                            line: f.line,
+                        })
+                        .collect(),
+                    variables: state
+                        .variables
+                        .into_iter()
+                        .map(|v| ipc::IpcDebugVariableDto {
+                            name: v.name,
+                            value: v.value,
+                            type_name: v.type_name,
+                        })
+                        .collect(),
+                },
+            }
+        }
+        ipc::IpcRequest::ReviewComments => {
+            let items = shell
+                .ipc_review_comments()
+                .into_iter()
+                .map(|c| ipc::IpcReviewCommentDto {
+                    path: c.path,
+                    location: c.location,
+                    body: c.body,
+                    excerpt: c.excerpt,
+                    stale: c.stale,
+                })
+                .collect();
+            ipc::IpcResponse::ReviewComments { items }
+        }
+        ipc::IpcRequest::RunReadOnlySql { datasource, sql } => {
+            match shell.ipc_run_readonly_sql(&datasource, &sql, cx) {
+                Ok(message) => ipc::IpcResponse::Ok { message },
+                Err(message) => ipc::IpcResponse::Error { message },
+            }
+        }
     }
 }
 
