@@ -702,7 +702,7 @@ impl WorkspaceShell {
                 .flex_1()
                 .w_full()
                 .min_h(px(0.0))
-                .overflow_y_scroll()
+                .overflow_scroll()
                 .py(px(4.0))
                 .children(rows.into_iter().enumerate().map(|(index, entry)| {
                     self.render_build_tool_row(index, entry, p, cx)

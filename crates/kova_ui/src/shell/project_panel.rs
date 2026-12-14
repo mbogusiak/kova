@@ -8,9 +8,10 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    Bounds, ClickEvent, Context, Div, FontWeight, Hsla, InteractiveElement as _, MouseButton,
-    MouseDownEvent, ParentElement as _, Pixels, ScrollStrategy, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, px, uniform_list,
+    Bounds, ClickEvent, Context, Div, FontWeight, Hsla, InteractiveElement as _,
+    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, ParentElement as _, Pixels,
+    ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window,
+    canvas, div, px, uniform_list,
 };
 use kova_core::project::is_safe_relative_path;
 
@@ -672,6 +673,7 @@ impl WorkspaceShell {
                     self.project_tree.visible_len(),
                     cx.processor(Self::render_project_tree_rows),
                 )
+                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                 .track_scroll(self.project_scroll.clone())
                 .flex_1()
                 .w_full()
@@ -856,15 +858,15 @@ impl WorkspaceShell {
                 let mut inner = div()
                     .relative()
                     .flex_1()
+                    .min_w_full()
                     .h_full()
                     .pl(px(indent))
-                    .pr(px(8.0))
+                    .pr(px(12.0))
                     .rounded(px(6.0))
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .text_size(px(12.0))
-                    .overflow_hidden();
+                    .text_size(px(12.0));
 
                 inner = if row == selected {
                     inner.bg(if dock_focused { p.active } else { inactive_sel })
@@ -913,7 +915,7 @@ impl WorkspaceShell {
                 div()
                     .id(("tree-row", row))
                     .h(px(PROJECT_ROW_HEIGHT_PX))
-                    .w_full()
+                    .min_w_full()
                     .px(px(6.0))
                     .flex()
                     .items_center()
@@ -1259,9 +1261,7 @@ fn render_tree_node_label(node: &ProjectNode, text_color: Hsla, p: Palette) -> D
             )
     } else {
         div()
-            .flex_1()
-            .min_w(px(0.0))
-            .overflow_hidden()
+            .flex_none()
             .whitespace_nowrap()
             .text_color(text_color)
             .child(node.name.clone())
