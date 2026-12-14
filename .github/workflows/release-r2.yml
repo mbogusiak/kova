@@ -49,6 +49,8 @@ jobs:
           key: release-macos-arm64
 
       - name: Build release binary
+        env:
+          KOVA_APP_VERSION: ${{ env.VERSION }}
         run: cargo build --release --locked -p kova_app --target aarch64-apple-darwin
 
       - name: Package Kova.app, zip and dmg
@@ -106,6 +108,8 @@ jobs:
           key: release-linux-x86_64
 
       - name: Build release binary
+        env:
+          KOVA_APP_VERSION: ${{ env.VERSION }}
         run: cargo build --release --locked -p kova_app --target x86_64-unknown-linux-gnu
 
       - name: Package tarball

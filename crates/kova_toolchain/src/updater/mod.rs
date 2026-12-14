@@ -159,7 +159,9 @@ impl UpdaterConfig {
     pub fn with_cache_dir(updates_cache_dir: PathBuf) -> Result<Self, UpdateError> {
         Ok(Self {
             manifest_url: DEFAULT_UPDATE_MANIFEST_URL.to_owned(),
-            current_version: SemVer::parse(env!("CARGO_PKG_VERSION"))?,
+            current_version: SemVer::parse(
+                option_env!("KOVA_APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+            )?,
             target: UpdateTarget::current(),
             updates_cache_dir,
             max_unpacked_bytes: DEFAULT_MAX_UPDATE_UNPACKED_BYTES,
