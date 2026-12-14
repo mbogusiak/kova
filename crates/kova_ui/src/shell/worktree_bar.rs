@@ -14,9 +14,9 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    ClickEvent, Context, Div, FontWeight, InteractiveElement as _, Keystroke, MouseButton,
-    MouseDownEvent, ParentElement as _, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px,
+    ClickEvent, Context, Div, FontWeight, InteractiveElement as _, IntoElement as _, Keystroke,
+    MouseButton, MouseDownEvent, ParentElement as _, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Window, div, px,
 };
 use kova_config::{
     ChildProcessEnvironment, KovaPaths, contains_url_credentials, is_secret_key_name,
@@ -312,6 +312,7 @@ pub struct WorktreeTopBarModel {
     active_worktree_id: Option<WorktreeId>,
     items: Vec<WorktreeBarItem>,
     open_item_menu: Option<WorktreeId>,
+    overflow_menu_open: bool,
     last_finish_banner: Option<(bool, String)>,
 }
 
@@ -324,8 +325,25 @@ impl WorktreeTopBarModel {
             active_worktree_id: None,
             items: Vec::new(),
             open_item_menu: None,
+            overflow_menu_open: false,
             last_finish_banner: None,
         }
+    }
+
+    /// Whether the `▾ N` all-worktrees overflow popover is currently open.
+    #[must_use]
+    pub const fn is_overflow_menu_open(&self) -> bool {
+        self.overflow_menu_open
+    }
+
+    /// Toggles the `▾ N` all-worktrees overflow popover.
+    pub const fn toggle_overflow_menu(&mut self) {
+        self.overflow_menu_open = !self.overflow_menu_open;
+    }
+
+    /// Closes the `▾ N` all-worktrees overflow popover.
+    pub const fn close_overflow_menu(&mut self) {
+        self.overflow_menu_open = false;
     }
 
     /// Returns the currently bound project identity, if any.
@@ -1030,6 +1048,10 @@ impl WorkspaceShell {
         p: Palette,
         cx: &Context<'_, Self>,
     ) -> Div {
+        let root = match self.render_worktree_overflow_overlay(p, cx) {
+            Some(overlay) => root.child(overlay),
+            None => root,
+        };
         let root = match self.render_worktree_item_menu_overlay(p, cx) {
             Some(overlay) => root.child(overlay),
             None => root,
@@ -1298,94 +1320,128 @@ impl WorkspaceShell {
             );
 
         // Center-Left: recessed worktree tray (`#16171a`, border `#2d3036`, radius 8px, padding 3px)
-        let mut items_row = div()
+        // Pinned `main BASE` on the left, horizontally scrollable linked worktrees in the middle,
+        // and pinned `▾ N` overflow dropdown + compact `+` button on the right.
+        let items = self.worktree_bar.items();
+        let total_worktrees = items.len();
+
+        let pinned_base = if items.is_empty() {
+            div()
+                .flex_none()
+                .h(px(26.0))
+                .px(px(8.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(hsla_from_rgba(theme.worktree().main))
+                .bg(p.active)
+                .flex()
+                .flex_row()
+                .flex_nowrap()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.text_secondary)
+                        .child("⌂"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child("main"),
+                )
+                .child(
+                    div()
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(recessed_bg)
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_muted)
+                        .child("BASE"),
+                )
+                .into_any_element()
+        } else {
+            self.render_worktree_pill(0, &items[0], p, cx)
+                .into_any_element()
+        };
+
+        let mut linked_scroll = div()
             .id("worktree-bar-items")
+            .flex_1()
             .min_w(px(0.0))
-            .flex_shrink()
+            .overflow_x_scroll()
             .flex()
             .flex_row()
             .flex_nowrap()
             .items_center()
-            .gap(px(4.0))
-            .overflow_hidden();
+            .gap(px(2.0));
 
-        if self.worktree_bar.items().is_empty() {
-            items_row = items_row.child(
-                div()
-                    .flex_none()
-                    .h(px(26.0))
-                    .px(px(8.0))
-                    .rounded(px(5.0))
-                    .border_1()
-                    .border_color(hsla_from_rgba(theme.worktree().main))
-                    .bg(p.active)
-                    .flex()
-                    .flex_row()
-                    .flex_nowrap()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(p.text_secondary)
-                            .child("⌂"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("main"),
-                    )
-                    .child(
-                        div()
-                            .px(px(4.0))
-                            .py(px(1.0))
-                            .rounded(px(3.0))
-                            .bg(recessed_bg)
-                            .text_size(px(9.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_muted)
-                            .child("BASE"),
-                    ),
-            );
-        } else {
-            let items = self.worktree_bar.items();
-            for (idx, item) in items.iter().enumerate() {
-                if idx == 1 && items[0].is_main_base {
-                    items_row = items_row.child(
-                        div()
-                            .flex_none()
-                            .w(px(1.0))
-                            .h(px(16.0))
-                            .mx(px(2.0))
-                            .bg(p.border_subtle),
-                    );
-                }
-                items_row = items_row.child(self.render_worktree_pill(idx, item, p, cx));
-            }
+        for (idx, item) in items.iter().enumerate().skip(1) {
+            linked_scroll = linked_scroll.child(self.render_worktree_pill(idx, item, p, cx));
         }
+
+        let overflow_open = self.worktree_bar.is_overflow_menu_open();
+        let overflow_btn = (total_worktrees > 1).then(|| {
+            div()
+                .id("worktree-overflow-btn")
+                .flex_none()
+                .h(px(26.0))
+                .px(px(7.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(if overflow_open {
+                    p.border_focus
+                } else {
+                    p.border_subtle
+                })
+                .bg(if overflow_open { p.active } else { panel_bg })
+                .hover(move |style| style.bg(p.hover))
+                .flex()
+                .items_center()
+                .gap(px(3.0))
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if overflow_open {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.worktree_bar.close_item_menu();
+                    this.finish_menu.close();
+                    this.worktree_bar.toggle_overflow_menu();
+                    cx.notify();
+                }))
+                .child(format!("▾ {total_worktrees}"))
+        });
 
         let new_task_btn = div()
             .id("worktree-new-task-btn")
             .flex_none()
+            .w(px(26.0))
             .h(px(26.0))
-            .px(px(8.0))
             .rounded(px(5.0))
             .border_1()
             .border_color(p.border_subtle)
             .bg(panel_bg)
             .hover(move |style| style.bg(p.hover))
             .flex()
-            .flex_row()
-            .flex_nowrap()
             .items_center()
-            .gap(px(4.0))
+            .justify_center()
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.worktree_bar.close_overflow_menu();
                 this.open_new_task_modal(cx);
                 if this.new_task_modal.is_some() {
                     window.focus(&this.focus_handle);
@@ -1393,21 +1449,15 @@ impl WorkspaceShell {
             }))
             .child(
                 div()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla_from_rgba(status.ready_running_connected_add))
-                    .child("+ Worktree"),
-            )
-            .child(
-                div()
-                    .text_size(px(9.5))
-                    .text_color(p.text_muted)
-                    .child("⌘N"),
+                    .child("+"),
             );
 
-        let worktree_tray = div()
+        let mut worktree_tray = div()
+            .flex_1()
             .min_w(px(0.0))
-            .flex_shrink()
             .p(px(3.0))
             .rounded(px(8.0))
             .border_1()
@@ -1418,8 +1468,30 @@ impl WorkspaceShell {
             .flex_nowrap()
             .items_center()
             .gap(px(4.0))
-            .child(items_row)
-            .child(new_task_btn);
+            .child(pinned_base);
+
+        if total_worktrees > 1 {
+            worktree_tray = worktree_tray
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(1.0))
+                        .h(px(14.0))
+                        .mx(px(1.0))
+                        .bg(p.border_subtle),
+                )
+                .child(linked_scroll)
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(1.0))
+                        .h(px(14.0))
+                        .mx(px(1.0))
+                        .bg(p.border_subtle),
+                );
+        }
+
+        worktree_tray = worktree_tray.children(overflow_btn).child(new_task_btn);
 
         div()
             .w_full()
@@ -1438,7 +1510,6 @@ impl WorkspaceShell {
             .overflow_hidden()
             .child(project_context)
             .child(worktree_tray)
-            .child(div().flex_1().h_full().min_w(px(12.0)))
             .child(self.render_worktree_right_controls(p, cx))
     }
 
@@ -1456,7 +1527,6 @@ impl WorkspaceShell {
         let theme = cx.global::<KovaTheme>();
         let is_active = self.worktree_bar.active_worktree_id() == Some(&item.worktree_id);
         let accent_color = hsla_from_rgba(item.accent.color(theme.worktree()));
-        let status_color = hsla_from_rgba(item.status.color(theme.status(), theme.text().muted));
         let attention_amber = hsla_from_rgba(theme.status().blocked_staging);
         let terminal_attention = item
             .root_path
@@ -1466,22 +1536,18 @@ impl WorkspaceShell {
         let project_id = item.project_id.clone();
         let worktree_id = item.worktree_id.clone();
         let menu_wt_id = item.worktree_id.clone();
+        let right_click_wt_id = item.worktree_id.clone();
+        let is_main_base = item.is_main_base;
 
+        // Flat, low-noise pills: inactive items have no box border (only subtle hover);
+        // active item gets elevated fill + cool worktree accent border.
         let mut pill = div()
             .id(("worktree-pill", idx))
             .flex_shrink_0()
             .h(px(26.0))
             .px(px(8.0))
             .rounded(px(5.0))
-            .border_1()
-            .border_color(if is_active {
-                accent_color
-            } else if terminal_attention > 0 {
-                attention_amber
-            } else {
-                p.border_subtle
-            })
-            .bg(if is_active { p.active } else { p.island })
+            .bg(if is_active { p.active } else { recessed_bg })
             .hover(move |style| style.bg(p.hover))
             .flex()
             .flex_row()
@@ -1494,25 +1560,50 @@ impl WorkspaceShell {
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.worktree_bar.close_item_menu();
+                    this.worktree_bar.close_overflow_menu();
                     this.emit_worktree_command(WorktreeHostCommand::SelectWorktree {
                         project_id: project_id.clone(),
                         worktree_id: worktree_id.clone(),
                     });
                     cx.notify();
                 }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, _, cx| {
+                    if is_main_base {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    this.finish_menu.close();
+                    this.worktree_bar.close_overflow_menu();
+                    this.worktree_bar
+                        .toggle_item_menu(right_click_wt_id.clone());
+                    cx.notify();
+                }),
             );
+
+        if is_active {
+            pill = pill.border_1().border_color(accent_color);
+        } else if terminal_attention > 0 {
+            pill = pill.border_1().border_color(attention_amber);
+        }
 
         if item.is_main_base {
             pill = pill
                 .child(
                     div()
                         .text_size(px(11.0))
-                        .text_color(p.text_secondary)
+                        .text_color(if is_active {
+                            p.text_primary
+                        } else {
+                            p.text_muted
+                        })
                         .child("⌂"),
                 )
                 .child(
                     div()
-                        .max_w(px(175.0))
+                        .max_w(px(110.0))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
@@ -1522,7 +1613,11 @@ impl WorkspaceShell {
                         } else {
                             FontWeight::NORMAL
                         })
-                        .text_color(p.text_primary)
+                        .text_color(if is_active {
+                            p.text_primary
+                        } else {
+                            p.text_secondary
+                        })
                         .child(item.branch.clone()),
                 )
                 .child(
@@ -1530,29 +1625,24 @@ impl WorkspaceShell {
                         .px(px(4.0))
                         .py(px(1.0))
                         .rounded(px(3.0))
-                        .bg(recessed_bg)
-                        .text_size(px(9.0))
+                        .bg(p.island)
+                        .text_size(px(8.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_muted)
                         .child("BASE"),
                 );
         } else {
             pill = pill
+                .child(div().w(px(6.0)).h(px(6.0)).flex_none().rounded(px(3.0)).bg(
+                    if terminal_attention > 0 {
+                        attention_amber
+                    } else {
+                        accent_color
+                    },
+                ))
                 .child(
                     div()
-                        .text_size(px(10.0))
-                        .text_color(status_color)
-                        .child(item.status.glyph()),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(p.text_secondary)
-                        .child(item.agent_glyph),
-                )
-                .child(
-                    div()
-                        .max_w(px(175.0))
+                        .max_w(px(130.0))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
@@ -1562,7 +1652,11 @@ impl WorkspaceShell {
                         } else {
                             FontWeight::NORMAL
                         })
-                        .text_color(p.text_primary)
+                        .text_color(if is_active {
+                            p.text_primary
+                        } else {
+                            p.text_secondary
+                        })
                         .child(item.branch.clone()),
                 );
         }
@@ -1571,11 +1665,11 @@ impl WorkspaceShell {
             pill = pill.child(
                 div()
                     .id(("worktree-pill-attention", idx))
-                    .px(px(5.0))
+                    .px(px(4.5))
                     .py(px(1.0))
                     .rounded(px(4.0))
                     .bg(attention_amber)
-                    .text_size(px(10.0))
+                    .text_size(px(9.5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(hsla_from_rgba(theme.text().inverse))
                     .child(format!("▲ {terminal_attention}")),
@@ -1585,21 +1679,21 @@ impl WorkspaceShell {
         if item.changed_count > 0 {
             pill = pill.child(
                 div()
-                    .px(px(5.0))
+                    .px(px(4.5))
                     .py(px(1.0))
                     .rounded(px(4.0))
-                    .bg(recessed_bg)
-                    .text_size(px(10.0))
+                    .bg(p.island)
+                    .text_size(px(9.5))
                     .text_color(hsla_from_rgba(theme.status().working_modified_active_tool))
                     .child(item.changed_count.to_string()),
             );
         }
 
-        if !item.is_main_base {
+        if !item.is_main_base && is_active {
             pill = pill.child(
                 div()
                     .id(("worktree-pill-menu", idx))
-                    .px(px(4.0))
+                    .px(px(3.0))
                     .py(px(1.0))
                     .rounded(px(4.0))
                     .text_size(px(11.0))
@@ -1610,6 +1704,7 @@ impl WorkspaceShell {
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.finish_menu.close();
+                            this.worktree_bar.close_overflow_menu();
                             this.worktree_bar.toggle_item_menu(menu_wt_id.clone());
                             cx.notify();
                         }),
@@ -1823,6 +1918,246 @@ impl WorkspaceShell {
         }
 
         controls
+    }
+
+    /// Renders the `▾ N` all-worktrees overflow popover when open.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "declarative GPUI popover listing all project worktrees with status badges"
+    )]
+    pub(crate) fn render_worktree_overflow_overlay(
+        &self,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> Option<Stateful<Div>> {
+        if !self.worktree_bar.is_overflow_menu_open() {
+            return None;
+        }
+        let items = self.worktree_bar.items();
+        let active_id = self.worktree_bar.active_worktree_id();
+        let theme = cx.global::<KovaTheme>();
+        let attention_amber = hsla_from_rgba(theme.status().blocked_staging);
+
+        let header = div()
+            .h(px(30.0))
+            .px(px(12.0))
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_muted)
+                    .child(format!("WORKTREES ({})", items.len())),
+            )
+            .child(
+                div()
+                    .id("worktree-overflow-new-btn")
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla_from_rgba(theme.status().ready_running_connected_add))
+                    .hover(move |s| s.bg(p.hover))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.worktree_bar.close_overflow_menu();
+                        this.open_new_task_modal(cx);
+                        if this.new_task_modal.is_some() {
+                            window.focus(&this.focus_handle);
+                        }
+                    }))
+                    .child("+ New"),
+            );
+
+        let mut list = div()
+            .id("worktree-overflow-list")
+            .max_h(px(380.0))
+            .overflow_y_scroll()
+            .py(px(4.0))
+            .flex()
+            .flex_col();
+
+        for (idx, item) in items.iter().enumerate() {
+            let is_active = active_id == Some(&item.worktree_id);
+            let accent_color = hsla_from_rgba(item.accent.color(theme.worktree()));
+            let terminal_attention = item
+                .root_path
+                .as_deref()
+                .map_or(0, |root| self.worktree_attention_count(root, cx));
+            let project_id = item.project_id.clone();
+            let worktree_id = item.worktree_id.clone();
+            let menu_wt_id = item.worktree_id.clone();
+
+            let mut row = div()
+                .id(("worktree-overflow-row", idx))
+                .min_h(px(28.0))
+                .px(px(10.0))
+                .py(px(4.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .cursor_pointer()
+                .bg(if is_active {
+                    p.active
+                } else {
+                    hsla_from_rgba(theme.surfaces().elevated)
+                })
+                .hover(move |s| s.bg(p.hover))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.worktree_bar.close_overflow_menu();
+                    this.emit_worktree_command(WorktreeHostCommand::SelectWorktree {
+                        project_id: project_id.clone(),
+                        worktree_id: worktree_id.clone(),
+                    });
+                    cx.notify();
+                }));
+
+            let left = div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .child(if item.is_main_base {
+                    div()
+                        .w(px(10.0))
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .text_color(p.text_secondary)
+                        .child("⌂")
+                } else {
+                    div().w(px(7.0)).h(px(7.0)).flex_none().rounded(px(3.5)).bg(
+                        if terminal_attention > 0 {
+                            attention_amber
+                        } else {
+                            accent_color
+                        },
+                    )
+                })
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.0))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_active {
+                            p.text_primary
+                        } else {
+                            p.text_secondary
+                        })
+                        .child(item.branch.clone()),
+                );
+
+            let mut right = div().flex().flex_none().items_center().gap(px(5.0));
+            if item.is_main_base {
+                right = right.child(
+                    div()
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(p.island)
+                        .text_size(px(8.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_muted)
+                        .child("BASE"),
+                );
+            }
+            if terminal_attention > 0 {
+                right = right.child(
+                    div()
+                        .px(px(4.5))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(attention_amber)
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(hsla_from_rgba(theme.text().inverse))
+                        .child(format!("▲ {terminal_attention}")),
+                );
+            }
+            if item.changed_count > 0 {
+                right = right.child(
+                    div()
+                        .px(px(4.5))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(p.island)
+                        .text_size(px(9.5))
+                        .text_color(hsla_from_rgba(theme.status().working_modified_active_tool))
+                        .child(item.changed_count.to_string()),
+                );
+            }
+            if !item.is_main_base {
+                right = right.child(
+                    div()
+                        .id(("worktree-overflow-item-menu", idx))
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .text_size(px(11.0))
+                        .text_color(p.text_muted)
+                        .hover(move |s| s.bg(p.island).text_color(p.text_primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.worktree_bar.close_overflow_menu();
+                                this.worktree_bar.toggle_item_menu(menu_wt_id.clone());
+                                cx.notify();
+                            }),
+                        )
+                        .child("⋯"),
+                );
+            }
+            row = row.child(left).child(right);
+            list = list.child(row);
+        }
+
+        let card = div()
+            .id("worktree-overflow-card")
+            .absolute()
+            .top(px(WORKTREE_BAR_HEIGHT_PX + 4.0))
+            .right(px(210.0))
+            .w(px(340.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(hsla_from_rgba(theme.borders().strong))
+            .bg(hsla_from_rgba(theme.surfaces().elevated))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(header)
+            .child(list);
+
+        Some(
+            div()
+                .id("worktree-overflow-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.worktree_bar.close_overflow_menu();
+                        cx.notify();
+                    }),
+                )
+                .child(card),
+        )
     }
 
     /// Renders the per-worktree item context menu overlay when open.
