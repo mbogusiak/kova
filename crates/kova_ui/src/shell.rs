@@ -671,6 +671,14 @@ pub(super) struct LastTestRun {
 /// Root GPUI view rendering the *Kova Islands* `IntelliJ` New UI workspace.
 /// Cached per-project UI state restored immediately when switching projects in the left
 /// `Project Rail` (`KOVA-137`), followed by a silent background refresh.
+/// Context menu opened by right-clicking a project tile in the left `Project Rail`.
+#[derive(Clone)]
+struct ProjectRailContextMenu {
+    root: PathBuf,
+    is_active: bool,
+    position: gpui::Point<Pixels>,
+}
+
 #[derive(Clone)]
 struct ProjectSwitchCache {
     project_tree: ProjectTreeModel,
@@ -793,6 +801,12 @@ pub struct WorkspaceShell {
     project_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Measured screen bounds of the active editor tab bar's Run Configuration button.
     run_config_btn_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Measured screen bounds of the open Run Configuration dropdown menu.
+    run_config_menu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Right-click context menu for project tiles in the left `Project Rail`.
+    project_rail_context_menu: Option<ProjectRailContextMenu>,
+    /// Measured screen bounds of the open Project Rail context menu.
+    project_rail_menu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Settings overlay state, created lazily on the first `Cmd+,` (`KOVA-029`).
     settings_view: Option<SettingsView>,
     /// Whether the Settings overlay is visible.
@@ -1131,6 +1145,9 @@ impl WorkspaceShell {
             batch_review_host_sink: None,
             project_pill_bounds: Rc::new(Cell::new(None)),
             run_config_btn_bounds: Rc::new(Cell::new(None)),
+            run_config_menu_bounds: Rc::new(Cell::new(None)),
+            project_rail_context_menu: None,
+            project_rail_menu_bounds: Rc::new(Cell::new(None)),
             settings_view: None,
             settings_open: false,
             settings_source: None,
@@ -7911,6 +7928,7 @@ impl WorkspaceShell {
                 let is_hovered = self.project_rail.hovered_project == Some(idx);
                 let tooltip_entry = entry.clone();
                 let target_path = entry.root.clone();
+                let ctx_root = entry.root.clone();
                 let is_active = entry.is_active;
                 let blocked_count = self
                     .blocked_queue
@@ -7956,7 +7974,20 @@ impl WorkspaceShell {
                         if !is_active {
                             this.switch_project_from_rail(target_path.clone(), window, cx);
                         }
-                    }));
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.project_rail_menu_bounds.set(None);
+                            this.project_rail_context_menu = Some(ProjectRailContextMenu {
+                                root: ctx_root.clone(),
+                                is_active,
+                                position: event.position,
+                            });
+                            cx.notify();
+                        }),
+                    );
                 if is_active {
                     btn = btn.child(
                         div()
@@ -10253,7 +10284,200 @@ impl WorkspaceShell {
         self.handle_parameter_info_outside_click(event, cx);
         self.handle_project_overlay_outside_click(event, window, cx);
         self.handle_worktree_bar_outside_click(event, cx);
-        self.close_tab_bar_run_dropdown();
+        if self.project_rail_context_menu.is_some() {
+            let inside = self
+                .project_rail_menu_bounds
+                .get()
+                .is_some_and(|b| b.contains(&event.position));
+            if !inside {
+                self.project_rail_context_menu = None;
+                self.project_rail_menu_bounds.set(None);
+                cx.notify();
+            }
+        }
+        if self.tab_bar_run_widget.is_dropdown_open() {
+            let inside = self
+                .run_config_menu_bounds
+                .get()
+                .is_some_and(|b| b.contains(&event.position))
+                || self
+                    .run_config_btn_bounds
+                    .get()
+                    .is_some_and(|b| b.contains(&event.position));
+            if !inside {
+                self.close_tab_bar_run_dropdown();
+                cx.notify();
+            }
+        }
+    }
+
+    fn close_project_from_rail(
+        &mut self,
+        root: &Path,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.project_rail_context_menu = None;
+        self.project_rail_menu_bounds.set(None);
+        let closed_name = self
+            .project_rail
+            .entries
+            .iter()
+            .find(|e| e.root == root)
+            .map_or_else(
+                || {
+                    root.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("project")
+                        .to_owned()
+                },
+                |e| e.name.clone(),
+            );
+        let was_active =
+            self.canonical_project_root() == Some(root) || self.project.root() == Some(root);
+
+        self.recent_projects.retain(|entry| entry.root != root);
+        self.project_switch_cache.remove(root);
+        self.project_rail.entries.retain(|entry| entry.root != root);
+        self.emit_project_host(ProjectHostCommand::RemoveRecent(root.to_path_buf()));
+
+        if was_active {
+            if let Some(next_root) = self.project_rail.entries.first().map(|e| e.root.clone()) {
+                self.switch_project_from_rail(next_root, window, cx);
+            } else {
+                self.active_project_root = None;
+                self.project = ActiveProject::unloaded("Kova");
+                self.reset_project_state(cx);
+                self.project_tree = ProjectTreeModel::default();
+                self.build_tools = BuildToolsState::default();
+                self.status_bar.git_branch.clear();
+                self.sync_project_rail();
+            }
+        } else {
+            self.sync_project_rail();
+        }
+        self.set_notice(
+            StatusKind::Info,
+            format!("Closed project {closed_name}"),
+            cx,
+        );
+        cx.notify();
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "renders Open Project, Copy Path, and Close Project items in one floating popover"
+    )]
+    fn render_project_rail_context_menu_overlay(
+        &self,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> Option<Stateful<Div>> {
+        let menu_state = self.project_rail_context_menu.as_ref()?;
+        let root = menu_state.root.clone();
+        let copy_root = root.clone();
+        let close_root = root.clone();
+        let is_active = menu_state.is_active;
+        let menu_bounds = Rc::clone(&self.project_rail_menu_bounds);
+        let left = (f32::from(menu_state.position.x) + 4.0).max(52.0);
+        let top = f32::from(menu_state.position.y).max(40.0);
+
+        let mut menu = div()
+            .id("project-rail-context-menu")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(176.0))
+            .py(px(4.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(p.border_island)
+            .bg(p.island)
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                gpui::canvas(
+                    move |bounds, _window, _cx| {
+                        menu_bounds.set(Some(bounds));
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+
+        if !is_active {
+            menu = menu.child(
+                div()
+                    .id("project-rail-ctx-open")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(p.text_primary)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.project_rail_context_menu = None;
+                            this.project_rail_menu_bounds.set(None);
+                            this.switch_project_from_rail(root.clone(), window, cx);
+                        }),
+                    )
+                    .child("Open Project"),
+            );
+        }
+
+        menu = menu
+            .child(
+                div()
+                    .id("project-rail-ctx-copy-path")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(p.text_primary)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.project_rail_context_menu = None;
+                            this.project_rail_menu_bounds.set(None);
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                copy_root.display().to_string(),
+                            ));
+                            this.set_notice(StatusKind::Info, "Copied project path".to_owned(), cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child("Copy Path"),
+            )
+            .child(div().h(px(1.0)).my(px(3.0)).bg(p.border_subtle))
+            .child(
+                div()
+                    .id("project-rail-ctx-close")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(p.error)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.close_project_from_rail(&close_root, window, cx);
+                        }),
+                    )
+                    .child("Close Project"),
+            );
+
+        Some(menu)
     }
     fn attach_overlays(
         &self,
@@ -10296,6 +10520,10 @@ impl WorkspaceShell {
         };
         let root = self.attach_worktree_overlays(root, p, cx);
         let root = match self.render_tab_bar_run_dropdown_overlay(p, cx) {
+            Some(overlay) => root.child(overlay),
+            None => root,
+        };
+        let root = match self.render_project_rail_context_menu_overlay(p, cx) {
             Some(overlay) => root.child(overlay),
             None => root,
         };

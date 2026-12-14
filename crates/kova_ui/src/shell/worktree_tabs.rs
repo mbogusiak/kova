@@ -790,6 +790,7 @@ impl WorkspaceShell {
             || (px(280.0), px(72.0)),
             |b| (b.left(), b.bottom() + px(4.0)),
         );
+        let menu_bounds = Rc::clone(&self.run_config_menu_bounds);
         let mut menu = div()
             .id("tabbar-run-config-menu")
             .absolute()
@@ -806,7 +807,17 @@ impl WorkspaceShell {
             .shadow_md()
             .flex()
             .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                gpui::canvas(
+                    move |bounds, _window, _cx| {
+                        menu_bounds.set(Some(bounds));
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
 
         if configs.is_empty() {
             menu = menu.child(
@@ -858,6 +869,7 @@ impl WorkspaceShell {
     /// Closes the pinned Run/Debug configuration dropdown if open.
     pub(super) fn close_tab_bar_run_dropdown(&mut self) {
         self.tab_bar_run_widget.close_dropdown();
+        self.run_config_menu_bounds.set(None);
     }
 
     /// Helper used by `open_query_console` to ensure SQL tabs carry `EditorTabKind::SqlConsole`.

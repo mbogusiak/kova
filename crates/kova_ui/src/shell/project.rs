@@ -972,7 +972,7 @@ impl WorkspaceShell {
     }
 
     /// Drops every piece of state that belongs to the previous project.
-    fn reset_project_state(&mut self, cx: &mut Context<'_, Self>) {
+    pub(super) fn reset_project_state(&mut self, cx: &mut Context<'_, Self>) {
         self.session_ready = false;
         self.session_workspace_hash = None;
         self.pending_expanded_dirs = None;
