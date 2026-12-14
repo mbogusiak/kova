@@ -169,6 +169,8 @@ pub struct ProjectRailEntry {
     pub status: ProjectHealthStatus,
     /// Whether this project is currently active in the workspace.
     pub is_active: bool,
+    /// Distinct stack labels discovered across monorepo modules (e.g. `["JVM", "React", "Flutter"]`) (`KOVA-141`).
+    pub module_stacks: Vec<String>,
 }
 
 impl ProjectRailEntry {
@@ -219,9 +221,14 @@ impl ProjectRailEntry {
         } else {
             format!("Awake ({})", self.status.label())
         };
+        let stack = if self.module_stacks.len() >= 2 {
+            self.module_stacks.join(" · ")
+        } else {
+            self.stack_label().to_owned()
+        };
         ProjectRailTooltipSummary {
             title: self.name.clone(),
-            stack: self.stack_label().to_owned(),
+            stack,
             worktree,
             ram,
             hibernation,
@@ -301,6 +308,15 @@ impl ProjectRailModel {
         true
     }
 
+    /// Updates discovered monorepo stack labels for the project at `root` (`KOVA-141`).
+    pub fn set_project_module_stacks(&mut self, root: &Path, stacks: Vec<String>) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|entry| entry.root == root) else {
+            return false;
+        };
+        entry.module_stacks = stacks;
+        true
+    }
+
     /// Synchronizes rail entries from the active workspace root, active branch/worktree,
     /// recent projects list, and whether any run/build process is currently active.
     pub fn sync_projects(
@@ -370,6 +386,12 @@ impl ProjectRailModel {
             } else {
                 BuildSystemKind::Unknown
             };
+            let existing_module_stacks = self
+                .entries
+                .iter()
+                .find(|entry| entry.root == root)
+                .map(|entry| entry.module_stacks.clone())
+                .unwrap_or_default();
             entries.push(ProjectRailEntry {
                 id: format!("rail-project-{}", root.display()),
                 name,
@@ -393,6 +415,7 @@ impl ProjectRailModel {
                     ProjectHealthStatus::Hibernated
                 },
                 is_active,
+                module_stacks: existing_module_stacks,
             });
         }
 

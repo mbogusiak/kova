@@ -66,7 +66,7 @@ impl TypeScriptLanguageService {
             let mut sessions = self.sessions.lock().await;
             let keys: Vec<SessionKey> = sessions
                 .keys()
-                .filter(|(root, _)| root == project_root)
+                .filter(|(root, _)| root == project_root || root.starts_with(project_root))
                 .cloned()
                 .collect();
             keys.into_iter()
@@ -94,7 +94,7 @@ impl TypeScriptLanguageService {
         let sessions = self.sessions.lock().await;
         sessions
             .iter()
-            .filter(|((root, _), _)| root == project_root)
+            .filter(|((root, _), _)| root == project_root || root.starts_with(project_root))
             .map(|((_, kind), session)| (*kind, session.client.child_pid()))
             .collect()
     }
@@ -119,16 +119,20 @@ impl TypeScriptLanguageService {
             .unwrap_or_else(|| absolute_source.clone());
         let kind = LanguageServerKind::for_path(&absolute_source)
             .ok_or_else(|| "No language server is registered for this file type.".to_owned())?;
-        let session = match self.session(&project_root, kind).await {
+        let scoped_root = scoped_lsp_root(&project_root, &absolute_source, kind);
+        let session = match self.session(&scoped_root, kind).await {
             Ok(session) => session,
             Err(error) => {
-                self.notify_unavailable(&project_root, kind, &error).await;
+                self.notify_unavailable(&scoped_root, kind, &error).await;
                 return Err(error);
             }
         };
         let mut documents: Vec<_> = open_buffers
             .iter()
-            .filter(|(candidate, _)| kind.supports_path(&absolute_path(root, candidate)))
+            .filter(|(candidate, _)| {
+                let abs = absolute_path(root, candidate);
+                kind.supports_path(&abs) && abs.starts_with(&scoped_root)
+            })
             .cloned()
             .collect();
         documents.retain(|(candidate, _)| candidate != path && candidate != &absolute_source);
@@ -562,9 +566,57 @@ const fn is_js_ident_byte(byte: Option<u8>) -> bool {
     )
 }
 
+fn scoped_lsp_root(project_root: &Path, file_path: &Path, kind: LanguageServerKind) -> PathBuf {
+    let markers: &[&str] = match kind {
+        LanguageServerKind::TypeScript => &["tsconfig.json", "jsconfig.json", "package.json"],
+        LanguageServerKind::Dart => &["pubspec.yaml"],
+    };
+    kova_core::resolve_module_root_for_markers(project_root, file_path, markers)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_lsp_root_resolves_monorepo_module_roots() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root =
+            std::env::temp_dir().join(format!("kova_lsp_scope_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(root.join("storefront/src")).unwrap();
+        std::fs::write(root.join("storefront/tsconfig.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.join("mobile/lib")).unwrap();
+        std::fs::write(root.join("mobile/pubspec.yaml"), "name: mobile\n").unwrap();
+
+        assert_eq!(
+            scoped_lsp_root(
+                &root,
+                &root.join("storefront/src/App.tsx"),
+                LanguageServerKind::TypeScript,
+            ),
+            root.join("storefront")
+        );
+        assert_eq!(
+            scoped_lsp_root(
+                &root,
+                &root.join("mobile/lib/main.dart"),
+                LanguageServerKind::Dart,
+            ),
+            root.join("mobile")
+        );
+        assert_eq!(
+            scoped_lsp_root(
+                &root,
+                &root.join("scripts/check.ts"),
+                LanguageServerKind::TypeScript,
+            ),
+            root
+        );
+
+        drop(std::fs::remove_dir_all(&root));
+    }
 
     #[test]
     fn identifier_lookup_handles_cursor_on_or_after_javascript_name() {

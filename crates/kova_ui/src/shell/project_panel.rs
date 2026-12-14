@@ -662,6 +662,10 @@ impl WorkspaceShell {
             }))
             .child(self.render_project_header(p, cx));
 
+        if self.workspace_modules.len() >= 2 {
+            dock = dock.child(self.render_module_layer_pills(p, cx));
+        }
+
         if self.new_item_modal.is_open() {
             dock = dock.child(self.render_new_item_modal_card(p, cx.global::<KovaTheme>(), cx));
         }
@@ -744,6 +748,101 @@ impl WorkspaceShell {
             .border_color(p.border_subtle)
             .child(left)
             .child(self.render_project_toolbar(p, cx))
+    }
+
+    /// Renders quick layer filter pills (`All | backend | storefront | mobile`) for full-stack
+    /// monorepo workspaces (`KOVA-141`).
+    fn render_module_layer_pills(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
+        let active_scope = self.project_tree.scope_prefix();
+        let all_active = active_scope.is_none();
+
+        let pill_style = |active: bool| {
+            let mut fill = if active { p.active } else { p.hover };
+            fill.a = if active { 1.0 } else { 0.45 };
+            let border = if active {
+                p.border_focus
+            } else {
+                p.border_subtle
+            };
+            let text_color = if active {
+                p.text_primary
+            } else {
+                p.text_secondary
+            };
+            (fill, border, text_color)
+        };
+
+        let (all_fill, all_border, all_text) = pill_style(all_active);
+        let mut strip = div()
+            .flex()
+            .flex_wrap()
+            .flex_none()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(8.0))
+            .py(px(5.0))
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .child(
+                div()
+                    .id("module-layer-pill-all")
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(all_border)
+                    .bg(all_fill)
+                    .text_size(px(10.5))
+                    .font_weight(if all_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(all_text)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.project_tree.set_scope_prefix(None);
+                        cx.notify();
+                    }))
+                    .child("All"),
+            );
+
+        for (idx, module) in self.workspace_modules.iter().enumerate() {
+            let is_active = active_scope == Some(module.relative_path.as_path());
+            let (bg, border, fg) = pill_style(is_active);
+            let rel_path = module.relative_path.clone();
+            let label = module.name.clone();
+            strip = strip.child(
+                div()
+                    .id(("module-layer-pill", idx))
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(border)
+                    .bg(bg)
+                    .text_size(px(10.5))
+                    .font_weight(if is_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(fg)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        let next = if this.project_tree.scope_prefix() == Some(rel_path.as_path()) {
+                            None
+                        } else {
+                            Some(rel_path.clone())
+                        };
+                        this.project_tree.set_scope_prefix(next);
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+
+        strip
     }
 
     fn render_project_toolbar(&self, p: Palette, cx: &Context<'_, Self>) -> Div {

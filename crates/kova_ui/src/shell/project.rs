@@ -917,6 +917,7 @@ impl WorkspaceShell {
                     project_tree: self.project_tree.clone(),
                     build_tools: self.build_tools.clone(),
                     git_branch: self.status_bar.git_branch.clone(),
+                    workspace_modules: self.workspace_modules.clone(),
                 },
             );
         }
@@ -933,6 +934,7 @@ impl WorkspaceShell {
             self.project_tree = cached.project_tree;
             self.build_tools = cached.build_tools;
             self.status_bar.git_branch = cached.git_branch;
+            self.workspace_modules = cached.workspace_modules;
             self.refresh_worktree_in_background(cx);
         } else {
             self.load_project(cx);
@@ -974,6 +976,7 @@ impl WorkspaceShell {
         self.session_ready = false;
         self.session_workspace_hash = None;
         self.pending_expanded_dirs = None;
+        self.workspace_modules.clear();
         let root_pane = self.split_tree.first_pane();
         self.split_tree = SplitTree::new(root_pane);
         let mut panes = HashMap::new();

@@ -8,6 +8,7 @@
 pub mod active;
 pub mod build_tool;
 pub mod editor_context;
+pub mod modules;
 pub mod recent;
 pub mod scanner;
 pub mod session;
@@ -28,6 +29,11 @@ pub use build_tool::{
 };
 pub use editor_context::{
     CursorScrollState, EditorDocumentKey, EditorDocumentMode, EditorTabKind, WorktreeContextKey,
+};
+pub use modules::{
+    ModuleRole, WorkspaceModule, discover_workspace_modules, distinct_module_stacks,
+    module_for_path, resolve_jvm_module_root, resolve_module_root_for_markers,
+    stack_label_for_build_system,
 };
 pub use recent::{MAX_RECENT_PROJECTS_IN_MENU, RecentProject, RecentProjectsStore};
 pub use scanner::{

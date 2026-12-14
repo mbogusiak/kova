@@ -26,6 +26,7 @@ impl RunConfigKind {
             Self::MavenGoal => "maven_goal",
             Self::Junit => "junit",
             Self::NodeScript => "node_script",
+            Self::FlutterRun => "flutter_run",
         }
     }
 
@@ -39,6 +40,7 @@ impl RunConfigKind {
             Self::MavenGoal => "Maven",
             Self::Junit => "JUnit",
             Self::NodeScript => "Node",
+            Self::FlutterRun => "Flutter",
         }
     }
 }
@@ -75,6 +77,61 @@ impl RunConfiguration {
         }
     }
 
+    /// Creates a Gradle task run configuration (for example `bootRun` or `run`).
+    #[must_use]
+    pub fn gradle_task(name: impl Into<String>, task: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind: RunConfigKind::GradleTask,
+            main_class: None,
+            args: Vec::new(),
+            vm_options: Vec::new(),
+            env: BTreeMap::new(),
+            working_dir: None,
+            task: Some(task.into()),
+        }
+    }
+
+    /// Creates a Maven goal run configuration (for example `spring-boot:run`).
+    #[must_use]
+    pub fn maven_goal(name: impl Into<String>, goal: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind: RunConfigKind::MavenGoal,
+            main_class: None,
+            args: Vec::new(),
+            vm_options: Vec::new(),
+            env: BTreeMap::new(),
+            working_dir: None,
+            task: Some(goal.into()),
+        }
+    }
+
+    /// Creates a Flutter run configuration (`flutter run`).
+    #[must_use]
+    pub fn flutter_run(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind: RunConfigKind::FlutterRun,
+            main_class: None,
+            args: Vec::new(),
+            vm_options: Vec::new(),
+            env: BTreeMap::new(),
+            working_dir: None,
+            task: Some("run".to_owned()),
+        }
+    }
+
+    /// Attaches a workspace-relative working directory (for example `"backend"` or `"storefront"`).
+    #[must_use]
+    pub fn with_working_dir(mut self, working_dir: impl Into<String>) -> Self {
+        let wd = working_dir.into();
+        if !wd.trim().is_empty() {
+            self.working_dir = Some(wd);
+        }
+        self
+    }
+
     /// One-line summary for list rows, e.g. `JUnit · com.acme.FooTest#bar`.
     #[must_use]
     pub fn summary(&self) -> String {
@@ -106,6 +163,12 @@ impl ProjectConfigDocument {
     #[must_use]
     pub fn run_configurations(&self) -> &[RunConfiguration] {
         &self.config.run_configurations
+    }
+
+    /// Returns explicit monorepo module overrides declared in `kova.toml` (`[[modules]]`).
+    #[must_use]
+    pub fn modules(&self) -> &[crate::project::WorkspaceModuleConfig] {
+        &self.config.modules
     }
 
     /// Returns the run configuration named `name`, if any.

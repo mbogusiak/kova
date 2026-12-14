@@ -615,6 +615,8 @@ pub struct ProjectTreeModel {
     /// Indices into `nodes` of the currently visible rows.
     visible: Vec<usize>,
     filter_query: String,
+    /// Optional module subtree prefix filter for full-stack / monorepo layer pills (`KOVA-141`).
+    scope_prefix: Option<PathBuf>,
     selected_index: usize,
     show_git_ignored: bool,
 }
@@ -626,6 +628,7 @@ impl Default for ProjectTreeModel {
             lower_names: Vec::new(),
             visible: Vec::new(),
             filter_query: String::new(),
+            scope_prefix: None,
             selected_index: 0,
             show_git_ignored: true,
         }
@@ -654,6 +657,7 @@ impl ProjectTreeModel {
             lower_names,
             visible: Vec::new(),
             filter_query: String::new(),
+            scope_prefix: None,
             selected_index: 0,
             show_git_ignored: true,
         };
@@ -848,6 +852,36 @@ impl ProjectTreeModel {
         }
     }
 
+    /// Current module subtree scope prefix, if any (`KOVA-141`).
+    #[must_use]
+    pub fn scope_prefix(&self) -> Option<&Path> {
+        self.scope_prefix.as_deref()
+    }
+
+    /// Restricts visible rows to a single monorepo module subtree (or clears when `None`) (`KOVA-141`).
+    pub fn set_scope_prefix(&mut self, prefix: Option<PathBuf>) {
+        self.scope_prefix = prefix.filter(|p| !p.as_os_str().is_empty());
+        if let Some(ref scope) = self.scope_prefix {
+            for node in &mut self.nodes {
+                if matches!(node.kind, ProjectNodeKind::Directory { .. })
+                    && (scope == &node.path || scope.starts_with(&node.path))
+                {
+                    node.kind = ProjectNodeKind::Directory { expanded: true };
+                }
+            }
+        }
+        self.rebuild_visible();
+    }
+
+    fn matches_scope(&self, node: &ProjectNode) -> bool {
+        match &self.scope_prefix {
+            None => true,
+            Some(prefix) => {
+                !node.is_root && (node.path == *prefix || node.path.starts_with(prefix))
+            }
+        }
+    }
+
     fn rebuild_visible(&mut self) {
         self.visible.clear();
         let query = self.filter_query.trim().to_lowercase();
@@ -866,19 +900,31 @@ impl ProjectTreeModel {
                     }
                     continue;
                 }
+                if !self.matches_scope(node) {
+                    continue;
+                }
                 self.visible.push(idx);
                 if let ProjectNodeKind::Directory { expanded: false } = node.kind {
                     collapsed_depth = Some(node.depth);
                 }
             }
         } else {
+            let scope_prefix = self.scope_prefix.as_deref();
             self.visible.extend(
                 self.lower_names
                     .iter()
                     .enumerate()
                     .filter(|(idx, name)| {
                         let node = &self.nodes[*idx];
+                        let in_scope = match scope_prefix {
+                            None => true,
+                            Some(prefix) => {
+                                !node.is_root
+                                    && (node.path == prefix || node.path.starts_with(prefix))
+                            }
+                        };
                         !node.is_root
+                            && in_scope
                             && (self.show_git_ignored || !node.is_git_ignored)
                             && name.contains(query.as_str())
                     })

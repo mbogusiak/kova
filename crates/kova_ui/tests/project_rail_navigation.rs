@@ -48,6 +48,7 @@ fn project_rail_dimensions_tiles_badges_tooltips_and_bottom_modes() {
         hibernated: false,
         status: ProjectHealthStatus::Running,
         is_active: true,
+        module_stacks: Vec::new(),
     };
 
     assert_eq!(entry.monogram(), "OR");

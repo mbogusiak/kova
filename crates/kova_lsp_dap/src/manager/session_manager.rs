@@ -1085,9 +1085,15 @@ async fn launch_session(
     entry: &Arc<ProjectEntry>,
 ) -> Result<Launched, LspDapError> {
     let provider = entry.lock().buffer_provider.clone();
+    let configured_modules = kova_config::ProjectConfigDocument::load_optional(&entry.project_root)
+        .ok()
+        .flatten()
+        .map(|doc| doc.modules().to_vec())
+        .unwrap_or_default();
+    let launch_root = kova_core::resolve_jvm_module_root(&entry.project_root, &configured_modules);
     let launched = entry
         .launcher
-        .launch(&entry.project_root, &entry.effective_config)
+        .launch(&launch_root, &entry.effective_config)
         .await?;
     let client = Arc::new(launched.client);
     let events = client.subscribe_events();

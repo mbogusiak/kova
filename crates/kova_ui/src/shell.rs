@@ -676,6 +676,7 @@ struct ProjectSwitchCache {
     project_tree: ProjectTreeModel,
     build_tools: BuildToolsState,
     git_branch: String,
+    workspace_modules: Vec<kova_core::WorkspaceModule>,
 }
 
 /// Root GPUI view implementing the `IntelliJ` New UI Islands shell.
@@ -709,6 +710,8 @@ pub struct WorkspaceShell {
     pending_expanded_dirs: Option<BTreeSet<PathBuf>>,
     pub(crate) dock_layout: DockLayoutState,
     project_tree: ProjectTreeModel,
+    /// Discovered monorepo / full-stack modules in the active worktree (`KOVA-138`, `KOVA-141`).
+    workspace_modules: Vec<kova_core::WorkspaceModule>,
     /// Pinned *Changed files* section rendered above the scrollable physical worktree tree (`KOVA-098`).
     pinned_changed_files: PinnedChangedFilesModel,
     project_scroll: UniformListScrollHandle,
@@ -1133,6 +1136,7 @@ impl WorkspaceShell {
             show_status_bar: true,
             settings_error: None,
             terminal: None,
+            workspace_modules: Vec::new(),
             project_switch_cache: HashMap::new(),
             worktree_terminals: HashMap::new(),
             worktree_terminal_owners: HashMap::new(),
@@ -1474,6 +1478,10 @@ impl WorkspaceShell {
         self.load_project_with_mode(true, cx);
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "coordinates background project scan, module discovery, and UI hydration"
+    )]
     fn load_project_with_mode(&mut self, silent: bool, cx: &mut Context<'_, Self>) {
         let Some(root) = self.project.root_owned() else {
             return;
@@ -1509,6 +1517,13 @@ impl WorkspaceShell {
                 .as_ref()
                 .and_then(|r| r.status().ok())
                 .unwrap_or_default();
+            let configured_modules = ProjectConfigDocument::load_optional(&root)
+                .ok()
+                .flatten()
+                .map(|doc| doc.modules().to_vec())
+                .unwrap_or_default();
+            let workspace_modules =
+                kova_core::discover_workspace_modules(&root, &configured_modules);
             let run_configs = load_run_configurations(&root);
             let mut build_tools_state = BuildToolsState::default();
             build_tools_state.reload(Some(root.clone()));
@@ -1520,17 +1535,27 @@ impl WorkspaceShell {
                 changed_files,
                 run_configs,
                 build_tools_state,
+                workspace_modules,
             )
         });
         self.project_task = Some(cx.spawn(async move |this, cx| {
-            let (root, tree, repo, branch, changed_files, run_configs, build_tools_state) =
-                scan.await;
+            let (
+                root,
+                tree,
+                repo,
+                branch,
+                changed_files,
+                run_configs,
+                build_tools_state,
+                workspace_modules,
+            ) = scan.await;
             this.update(cx, |this, cx| {
                 let outcome = tree.as_ref().map(|_| ()).map_err(ToString::to_string);
                 if !this.project.finish_load(generation, outcome) {
                     // The user switched project while this scan ran: drop the stale result.
                     return;
                 }
+                let prev_scope = this.project_tree.scope_prefix().map(Path::to_path_buf);
                 match tree {
                     Ok(mut tree) => {
                         tree.set_show_git_ignored(this.project_tree.show_git_ignored());
@@ -1539,6 +1564,11 @@ impl WorkspaceShell {
                         } else if silent && this.project_tree.node_count() > 0 {
                             let expanded = this.project_tree.expanded_dir_paths();
                             tree.apply_expanded_dirs(&expanded);
+                        }
+                        if let Some(scope) = prev_scope
+                            && workspace_modules.iter().any(|m| m.relative_path == scope)
+                        {
+                            tree.set_scope_prefix(Some(scope));
                         }
                         this.test_runner
                             .set_project_files(tree.file_paths().map(Path::to_path_buf).collect());
@@ -1552,6 +1582,18 @@ impl WorkspaceShell {
                 if !silent || this.build_tools.root() != Some(root.as_path()) {
                     this.build_tools = build_tools_state;
                 }
+                let stack_labels: Vec<String> =
+                    kova_core::distinct_module_stacks(&workspace_modules)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                this.project_rail
+                    .set_project_module_stacks(&root, stack_labels.clone());
+                if let Some(canonical_root) = this.active_project_root.clone() {
+                    this.project_rail
+                        .set_project_module_stacks(&canonical_root, stack_labels);
+                }
+                this.workspace_modules = workspace_modules;
                 this.apply_run_configurations(run_configs);
                 this.set_git_repo(repo, branch, cx);
                 let _applied = this.pinned_changed_files.apply_status(
@@ -2636,6 +2678,17 @@ impl WorkspaceShell {
         let Some(root) = self.project.root_owned() else {
             return;
         };
+        self.run_node_script_as_project_run_in_dir(root, None, script, env, cx);
+    }
+
+    pub(super) fn run_node_script_as_project_run_in_dir(
+        &mut self,
+        root: PathBuf,
+        label_override: Option<String>,
+        script: &str,
+        env: BTreeMap<String, String>,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.dock_layout.bottom_open = Some(DockToolId::Run);
         if self.active_project_run_id.is_some() {
             self.run_panel_shows_project = true;
@@ -2650,7 +2703,7 @@ impl WorkspaceShell {
         let pending_saves = self.save_dirty_project_files(cx);
         let pm = kova_core::NodePackageManager::detect(&root)
             .unwrap_or(kova_core::NodePackageManager::Npm);
-        let label = format!("{} {script}", pm.command_name());
+        let label = label_override.unwrap_or_else(|| format!("{} {script}", pm.command_name()));
 
         self.next_build_run_id += 1;
         let run_id = self.next_build_run_id;
@@ -2685,11 +2738,24 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    /// Runs a `kova.toml` or auto-discovered `package.json` run configuration.
+    /// Runs a `kova.toml` or auto-discovered module / `package.json` run configuration.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "dispatches JUnit, NodeScript, Gradle, Maven, SpringBoot, and Flutter run kinds"
+    )]
     fn run_configuration(&mut self, index: usize, cx: &mut Context<'_, Self>) {
         let Some(config) = self.run_configs.get(index).cloned() else {
             return;
         };
+        let effective_root = self.project.root_owned().map(|root| {
+            config
+                .working_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|wd| !wd.is_empty())
+                .map_or_else(|| root.clone(), |wd| root.join(wd))
+        });
+
         if config.kind == RunConfigKind::Junit {
             let targets: Vec<String> = config
                 .main_class
@@ -2703,7 +2769,7 @@ impl WorkspaceShell {
                 self.active_worktree_id(),
                 config.name.clone(),
                 targets,
-                self.project.root_owned(),
+                effective_root,
                 None,
             );
             request.vm_options.clone_from(&config.vm_options);
@@ -2718,53 +2784,89 @@ impl WorkspaceShell {
                 .trim()
                 .to_owned();
             self.last_run = Some(LastRunTarget::RunConfig(index));
-            if kova_core::is_dev_server_script(&script) {
-                self.run_node_script_as_project_run(&script, config.env, cx);
-                return;
-            }
-            let Some(root) = self.project.root_owned() else {
+            let Some(root) = effective_root else {
                 return;
             };
+            if kova_core::is_dev_server_script(&script) {
+                self.run_node_script_as_project_run_in_dir(
+                    root,
+                    Some(config.name.clone()),
+                    &script,
+                    config.env,
+                    cx,
+                );
+                return;
+            }
             let command = kova_core::build_tool_command(
                 &root,
                 kova_core::BuildToolKind::Node,
                 &script,
                 &kova_core::BuildCommandOptions::default(),
             );
-            self.next_build_run_id = self.next_build_run_id.saturating_add(1);
-            let run_id = self.next_build_run_id;
-            let label = config.name.clone();
-            self.active_build_run_id = Some(run_id);
-            self.bottom_panel.clear_build_problems();
-            self.bottom_panel.start_build(label.clone());
-            self.dock_layout.bottom_open = Some(DockToolId::Run);
-            self.run_panel_shows_project = false;
-            let pending_saves = self.save_dirty_project_files(cx);
-            let request = BuildRunRequest {
-                worktree_id: self.active_worktree_id(),
-                run_id,
-                label,
-                project_root: Some(root),
-                env: config.env,
-                command: Some(command),
-                pending_saves,
+            self.launch_build_command_run(root, config.name, command, config.env, cx);
+        } else if matches!(
+            config.kind,
+            RunConfigKind::GradleTask
+                | RunConfigKind::MavenGoal
+                | RunConfigKind::SpringBoot
+                | RunConfigKind::FlutterRun
+        ) {
+            self.last_run = Some(LastRunTarget::RunConfig(index));
+            let Some(root) = effective_root else {
+                return;
             };
-            if let Some(sink) = &self.build_sink {
-                sink(request);
-            } else {
-                self.bottom_panel.append_build_log(
-                    "No build runner attached",
-                    BuildLogKind::Stderr,
-                    None,
-                );
-                self.bottom_panel.finish_build(false, 0);
-                self.active_build_run_id = None;
-            }
+            let command = match config.kind {
+                RunConfigKind::GradleTask => {
+                    let task = config.task.as_deref().unwrap_or("run");
+                    kova_core::build_tool_command(
+                        &root,
+                        kova_core::BuildToolKind::Gradle,
+                        task,
+                        &kova_core::BuildCommandOptions::default(),
+                    )
+                }
+                RunConfigKind::MavenGoal => {
+                    let goal = config.task.as_deref().unwrap_or("spring-boot:run");
+                    kova_core::build_tool_command(
+                        &root,
+                        kova_core::BuildToolKind::Maven,
+                        goal,
+                        &kova_core::BuildCommandOptions::default(),
+                    )
+                }
+                RunConfigKind::SpringBoot => {
+                    let tool = kova_core::detect_build_tool(&root)
+                        .unwrap_or(kova_core::BuildToolKind::Gradle);
+                    let default_task = if tool == kova_core::BuildToolKind::Maven {
+                        "spring-boot:run"
+                    } else {
+                        "bootRun"
+                    };
+                    let task = config.task.as_deref().unwrap_or(default_task);
+                    kova_core::build_tool_command(
+                        &root,
+                        tool,
+                        task,
+                        &kova_core::BuildCommandOptions::default(),
+                    )
+                }
+                RunConfigKind::FlutterRun => {
+                    let mut args = vec!["run".to_owned()];
+                    args.extend(config.args.iter().cloned());
+                    kova_core::BuildToolCommand {
+                        program: PathBuf::from("flutter"),
+                        args,
+                        working_directory: root.clone(),
+                    }
+                }
+                _ => unreachable!(),
+            };
+            self.launch_build_command_run(root, config.name, command, config.env, cx);
         } else {
             self.last_run = Some(LastRunTarget::RunConfig(index));
             self.bottom_panel.append_build_log(
                 format!(
-                    "[kova.toml] {} ({}) — only `junit` and `node_script` run configurations execute in this build",
+                    "[kova.toml] {} ({}) — unsupported run configuration kind in this build",
                     config.name,
                     config.summary()
                 ),
@@ -2773,6 +2875,44 @@ impl WorkspaceShell {
             );
         }
         cx.notify();
+    }
+
+    fn launch_build_command_run(
+        &mut self,
+        root: PathBuf,
+        label: String,
+        command: kova_core::BuildToolCommand,
+        env: BTreeMap<String, String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.next_build_run_id = self.next_build_run_id.saturating_add(1);
+        let run_id = self.next_build_run_id;
+        self.active_build_run_id = Some(run_id);
+        self.bottom_panel.clear_build_problems();
+        self.bottom_panel.start_build(label.clone());
+        self.dock_layout.bottom_open = Some(DockToolId::Run);
+        self.run_panel_shows_project = false;
+        let pending_saves = self.save_dirty_project_files(cx);
+        let request = BuildRunRequest {
+            worktree_id: self.active_worktree_id(),
+            run_id,
+            label,
+            project_root: Some(root),
+            env,
+            command: Some(command),
+            pending_saves,
+        };
+        if let Some(sink) = &self.build_sink {
+            sink(request);
+        } else {
+            self.bottom_panel.append_build_log(
+                "No build runner attached",
+                BuildLogKind::Stderr,
+                None,
+            );
+            self.bottom_panel.finish_build(false, 0);
+            self.active_build_run_id = None;
+        }
     }
 
     fn run_context_action(&mut self, cx: &mut Context<'_, Self>) {
@@ -10452,14 +10592,77 @@ fn file_search_icon(file_name: &str) -> &'static str {
 }
 
 /// Loads the shared run configurations of `root/kova.toml` merged with auto-discovered
-/// `package.json` scripts (empty when neither is present).
+/// Loads run configurations from `kova.toml`, auto-discovered monorepo modules (`KOVA-140`),
+/// and root `package.json` scripts (empty when none are present).
 fn load_run_configurations(root: &Path) -> Result<Vec<RunConfiguration>, String> {
-    let mut configs = ProjectConfigDocument::load_optional(root)
-        .map(|doc| {
-            doc.map(|d| d.run_configurations().to_vec())
-                .unwrap_or_default()
-        })
-        .map_err(|err| format!("kova.toml: {err}"))?;
+    let doc =
+        ProjectConfigDocument::load_optional(root).map_err(|err| format!("kova.toml: {err}"))?;
+    let mut configs = doc
+        .as_ref()
+        .map(|d| d.run_configurations().to_vec())
+        .unwrap_or_default();
+    let configured_modules = doc
+        .as_ref()
+        .map(|d| d.modules().to_vec())
+        .unwrap_or_default();
+
+    let modules = kova_core::discover_workspace_modules(root, &configured_modules);
+    if modules.len() >= 2 {
+        for module in &modules {
+            let rel = module.relative_path.to_string_lossy().into_owned();
+            match module.build_system {
+                BuildSystemKind::Gradle | BuildSystemKind::Mixed => {
+                    let gradle_text = std::fs::read_to_string(module.root.join("build.gradle.kts"))
+                        .or_else(|_| std::fs::read_to_string(module.root.join("build.gradle")))
+                        .unwrap_or_default();
+                    let task = if gradle_text.contains("org.springframework.boot") {
+                        "bootRun"
+                    } else {
+                        "run"
+                    };
+                    let name = format!("{} · {task}", module.name);
+                    if !configs.iter().any(|existing| existing.name == name) {
+                        configs
+                            .push(RunConfiguration::gradle_task(name, task).with_working_dir(&rel));
+                    }
+                }
+                BuildSystemKind::Maven => {
+                    let name = format!("{} · spring-boot:run", module.name);
+                    if !configs.iter().any(|existing| existing.name == name) {
+                        configs.push(
+                            RunConfiguration::maven_goal(name, "spring-boot:run")
+                                .with_working_dir(&rel),
+                        );
+                    }
+                }
+                BuildSystemKind::React | BuildSystemKind::Node => {
+                    let scripts = kova_core::parse_package_json_scripts(&module.root);
+                    if !scripts.is_empty() {
+                        let pm = kova_core::NodePackageManager::detect(&module.root)
+                            .unwrap_or(kova_core::NodePackageManager::Npm);
+                        let pm_name = pm.command_name();
+                        for script in scripts.into_iter().take(4) {
+                            let name = format!("{} · {pm_name} {}", module.name, script.name);
+                            if !configs.iter().any(|existing| existing.name == name) {
+                                configs.push(
+                                    RunConfiguration::node_script(name, script.name)
+                                        .with_working_dir(&rel),
+                                );
+                            }
+                        }
+                    }
+                }
+                BuildSystemKind::Flutter => {
+                    let name = format!("{} · flutter run", module.name);
+                    if !configs.iter().any(|existing| existing.name == name) {
+                        configs.push(RunConfiguration::flutter_run(name).with_working_dir(&rel));
+                    }
+                }
+                BuildSystemKind::Cargo | BuildSystemKind::Dart | BuildSystemKind::Unknown => {}
+            }
+        }
+    }
+
     let scripts = kova_core::parse_package_json_scripts(root);
     if !scripts.is_empty() {
         let pm = kova_core::NodePackageManager::detect(root)

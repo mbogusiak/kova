@@ -47,6 +47,8 @@ pub enum RunConfigKind {
     Junit,
     /// Node.js / React `package.json` script invocation.
     NodeScript,
+    /// Flutter application run (`flutter run`).
+    FlutterRun,
 }
 
 /// Shared project run configuration entry inside `kova.toml`.
@@ -124,6 +126,18 @@ impl ProjectHttpConfig {
     }
 }
 
+/// Optional workspace module override declared in `kova.toml` under `[[modules]]` (`KOVA-138`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceModuleConfig {
+    /// Display name for the module (for example `"backend"`, `"storefront"`, `"mobile"`).
+    pub name: String,
+    /// Module path relative to the repository root (for example `"backend"` or `"apps/web"`).
+    pub path: String,
+    /// Optional stack hint override (`"gradle"`, `"maven"`, `"react"`, `"node"`, `"flutter"`, `"dart"`, `"cargo"`).
+    pub stack: Option<String>,
+}
+
 /// Optional per-repository configuration loaded from `<project_root>/kova.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -140,6 +154,9 @@ pub struct ProjectConfig {
     pub jvm: ProjectJvmOverrides,
     /// Shared team run configurations (`[[run_configurations]]`).
     pub run_configurations: Vec<RunConfiguration>,
+    /// Optional explicit monorepo module declarations (`[[modules]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modules: Vec<WorkspaceModuleConfig>,
     /// `.http` runner variables (`[http]`).
     #[serde(skip_serializing_if = "ProjectHttpConfig::is_empty")]
     pub http: ProjectHttpConfig,
@@ -154,6 +171,7 @@ impl Default for ProjectConfig {
             editor: ProjectEditorOverrides::default(),
             jvm: ProjectJvmOverrides::default(),
             run_configurations: Vec::new(),
+            modules: Vec::new(),
             http: ProjectHttpConfig::default(),
         }
     }
