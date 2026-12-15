@@ -4829,6 +4829,16 @@ impl WorkspaceShell {
                     cx.stop_propagation();
                     return true;
                 }
+                "right" => {
+                    self.cycle_worktree_from_bar(true, cx);
+                    cx.stop_propagation();
+                    return true;
+                }
+                "left" => {
+                    self.cycle_worktree_from_bar(false, cx);
+                    cx.stop_propagation();
+                    return true;
+                }
                 k if k.eq_ignore_ascii_case("p") => {
                     self.toggle_project_dropdown(window, cx);
                     cx.stop_propagation();
@@ -11251,6 +11261,37 @@ impl WorkspaceShell {
             .into_iter()
             .filter(|m| m.name == trimmed)
             .collect()
+    }
+
+    /// Cycles to the next (`forward == true`) or previous (`forward == false`) worktree in the
+    /// top Worktree Bar (`⌘⌥→` / `⌘⌥←`).
+    pub fn cycle_worktree_from_bar(&mut self, forward: bool, cx: &mut Context<'_, Self>) {
+        let items = self.worktree_bar.items();
+        let count = items.len();
+        if count < 2 {
+            return;
+        }
+        let active_id = self.active_worktree_id();
+        let active_idx = active_id
+            .as_ref()
+            .and_then(|id| items.iter().position(|item| &item.worktree_id == id))
+            .unwrap_or(0);
+        let next_idx = if forward {
+            (active_idx + 1) % count
+        } else {
+            (active_idx + count - 1) % count
+        };
+        if let Some(target) = items.get(next_idx) {
+            let project_id = target.project_id.clone();
+            let worktree_id = target.worktree_id.clone();
+            self.worktree_bar.close_item_menu();
+            self.worktree_bar.close_overflow_menu();
+            self.emit_worktree_command(WorktreeHostCommand::SelectWorktree {
+                project_id,
+                worktree_id,
+            });
+            cx.notify();
+        }
     }
 
     /// Cycles to the next (`forward == true`) or previous (`forward == false`) project in the
