@@ -1,7 +1,7 @@
 //! Terminal tabs in the bottom dock: open (`Cmd+T`), close (`Cmd+W`, `×`, shell `exit`) and
 //! rename (double-click a tab).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use gpui::{
@@ -375,9 +375,136 @@ impl std::fmt::Debug for TerminalDock {
 
 impl EventEmitter<TerminalDockEvent> for TerminalDock {}
 
+/// Maximum number of persisted terminal tabs restored per worktree (`KOVA-159`).
+const MAX_PERSISTED_TERMINAL_TABS: usize = 8;
+
+/// Persisted terminal tab layout for a single worktree (`KOVA-159`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedWorktreeTerminals {
+    /// Tab titles in display order.
+    pub titles: Vec<String>,
+    /// Zero-based index of the active tab.
+    pub active_index: usize,
+}
+
+fn default_terminal_tabs_state_path() -> PathBuf {
+    let home = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
+    home.join(".cache").join("kova").join("terminal_tabs.tsv")
+}
+
+fn worktree_state_key(cwd: &Path) -> String {
+    std::fs::canonicalize(cwd)
+        .unwrap_or_else(|_| cwd.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn sanitize_field(value: &str) -> String {
+    value.replace(['\t', '\r', '\n'], " ").trim().to_owned()
+}
+
+fn parse_persisted_map(text: &str) -> BTreeMap<String, PersistedWorktreeTerminals> {
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        let mut parts = line.split('\t');
+        let Some(key) = parts.next().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(active_idx) = parts.next().and_then(|s| s.parse::<usize>().ok()) else {
+            continue;
+        };
+        let titles: Vec<String> = parts
+            .take(MAX_PERSISTED_TERMINAL_TABS)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !titles.is_empty() {
+            map.insert(
+                key.to_owned(),
+                PersistedWorktreeTerminals {
+                    active_index: active_idx.min(titles.len().saturating_sub(1)),
+                    titles,
+                },
+            );
+        }
+    }
+    map
+}
+
+fn format_persisted_map(map: &BTreeMap<String, PersistedWorktreeTerminals>) -> String {
+    let mut out = String::new();
+    for (key, state) in map {
+        if state.titles.is_empty() {
+            continue;
+        }
+        let clean_key = sanitize_field(key);
+        if clean_key.is_empty() {
+            continue;
+        }
+        out.push_str(&clean_key);
+        out.push('\t');
+        out.push_str(&state.active_index.to_string());
+        for title in state.titles.iter().take(MAX_PERSISTED_TERMINAL_TABS) {
+            let clean = sanitize_field(title);
+            out.push('\t');
+            out.push_str(if clean.is_empty() { "Local" } else { &clean });
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Loads persisted terminal tabs for `worktree_cwd` from `state_path` (`KOVA-159`).
+#[must_use]
+pub fn load_persisted_terminal_tabs_from(
+    state_path: &Path,
+    worktree_cwd: &Path,
+) -> Option<PersistedWorktreeTerminals> {
+    let text = std::fs::read_to_string(state_path).ok()?;
+    let map = parse_persisted_map(&text);
+    let key = worktree_state_key(worktree_cwd);
+    map.get(&key).cloned()
+}
+
+/// Saves persisted terminal tabs for `worktree_cwd` into `state_path` (`KOVA-159`).
+pub fn save_persisted_terminal_tabs_to(
+    state_path: &Path,
+    worktree_cwd: &Path,
+    state: &PersistedWorktreeTerminals,
+) {
+    let mut map = std::fs::read_to_string(state_path)
+        .ok()
+        .map_or_else(BTreeMap::new, |text| parse_persisted_map(&text));
+    let key = worktree_state_key(worktree_cwd);
+    if state.titles.is_empty() {
+        map.remove(&key);
+    } else {
+        map.insert(
+            key,
+            PersistedWorktreeTerminals {
+                titles: state
+                    .titles
+                    .iter()
+                    .take(MAX_PERSISTED_TERMINAL_TABS)
+                    .cloned()
+                    .collect(),
+                active_index: state.active_index.min(state.titles.len().saturating_sub(1)),
+            },
+        );
+    }
+    if let Some(parent) = state_path.parent() {
+        drop(std::fs::create_dir_all(parent));
+    }
+    drop(std::fs::write(state_path, format_persisted_map(&map)));
+}
+
 impl TerminalDock {
-    /// Creates the dock with one session started from `launch`.
+    /// Creates the dock, restoring persisted per-worktree tabs when available (`KOVA-159`), or
+    /// starting one fresh session from `launch`.
     pub fn new(launch: TerminalLaunch, cx: &mut Context<'_, Self>) -> Self {
+        let restored = launch.cwd.as_deref().and_then(|cwd| {
+            load_persisted_terminal_tabs_from(&default_terminal_tabs_state_path(), cwd)
+        });
         let mut dock = Self {
             tabs: TerminalTabs::default(),
             views: HashMap::new(),
@@ -387,8 +514,47 @@ impl TerminalDock {
             context_menu: None,
             is_maximized: false,
         };
-        dock.spawn_tab(cx);
+        if let Some(saved) = restored {
+            let mut spawned_ids = Vec::with_capacity(saved.titles.len());
+            for title in &saved.titles {
+                let id = dock.spawn_tab(cx);
+                if !title.trim().is_empty() {
+                    dock.tabs.rename(id, title);
+                }
+                spawned_ids.push(id);
+            }
+            if let Some(&active_id) = spawned_ids.get(saved.active_index) {
+                dock.tabs.select(active_id);
+            }
+        } else {
+            dock.spawn_tab(cx);
+            dock.persist_tabs();
+        }
         dock
+    }
+
+    fn persist_tabs(&self) {
+        let Some(cwd) = self.launch.cwd.as_deref() else {
+            return;
+        };
+        let ids: Vec<TerminalTabId> = self.tabs.ids().collect();
+        let titles: Vec<String> = ids
+            .iter()
+            .map(|&id| self.tabs.title(id).unwrap_or_else(|| "Local".to_owned()))
+            .collect();
+        let active_index = self
+            .tabs
+            .active()
+            .and_then(|active| ids.iter().position(|&id| id == active))
+            .unwrap_or(0);
+        save_persisted_terminal_tabs_to(
+            &default_terminal_tabs_state_path(),
+            cwd,
+            &PersistedWorktreeTerminals {
+                titles,
+                active_index,
+            },
+        );
     }
 
     /// Returns whether the dock header currently displays the maximized state (`⤡`).
@@ -511,6 +677,7 @@ impl TerminalDock {
         self.renaming = None;
         self.context_menu = None;
         self.spawn_tab(cx);
+        self.persist_tabs();
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -530,6 +697,7 @@ impl TerminalDock {
         }
         if self.tabs.close(id) {
             self.views.remove(&id);
+            self.persist_tabs();
             if self.tabs.is_empty() {
                 cx.emit(TerminalDockEvent::AllClosed);
             }
@@ -545,6 +713,7 @@ impl TerminalDock {
         cx: &mut Context<'_, Self>,
     ) {
         self.tabs.select(id);
+        self.persist_tabs();
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -606,6 +775,7 @@ impl TerminalDock {
             "enter" => {
                 let (id, name) = (*id, buffer.clone());
                 self.tabs.rename(id, &name);
+                self.persist_tabs();
                 self.renaming = None;
                 self.focus_active(window, cx);
             }
@@ -1156,5 +1326,43 @@ mod tests {
         state.minimize();
         assert!(!state.unmaximize_for_editor());
         assert_eq!(state.mode(), TerminalPanelMode::Collapsed);
+    }
+
+    #[test]
+    fn persisted_terminal_tabs_roundtrip_per_worktree() {
+        let dir = std::env::temp_dir().join(format!("kova-term-tabs-test-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let state_file = dir.join("terminal_tabs.tsv");
+        let wt_a = dir.join("wt-a");
+        let wt_b = dir.join("wt-b");
+        std::fs::create_dir_all(&wt_a).expect("wt_a");
+        std::fs::create_dir_all(&wt_b).expect("wt_b");
+
+        save_persisted_terminal_tabs_to(
+            &state_file,
+            &wt_a,
+            &PersistedWorktreeTerminals {
+                titles: vec!["Claude".to_owned(), "Gradle".to_owned()],
+                active_index: 1,
+            },
+        );
+        save_persisted_terminal_tabs_to(
+            &state_file,
+            &wt_b,
+            &PersistedWorktreeTerminals {
+                titles: vec!["Local".to_owned()],
+                active_index: 0,
+            },
+        );
+
+        let loaded_a = load_persisted_terminal_tabs_from(&state_file, &wt_a).expect("wt_a");
+        assert_eq!(loaded_a.titles, vec!["Claude", "Gradle"]);
+        assert_eq!(loaded_a.active_index, 1);
+
+        let loaded_b = load_persisted_terminal_tabs_from(&state_file, &wt_b).expect("wt_b");
+        assert_eq!(loaded_b.titles, vec!["Local"]);
+        assert_eq!(loaded_b.active_index, 0);
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

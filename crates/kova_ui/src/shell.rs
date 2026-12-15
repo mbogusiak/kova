@@ -955,6 +955,10 @@ pub struct WorkspaceShell {
     project_rail_context_menu: Option<ProjectRailContextMenu>,
     /// Measured screen bounds of the open Project Rail context menu.
     project_rail_menu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Whether the Status Bar active ports popover is open (`KOVA-159`).
+    ports_popover_open: bool,
+    /// Measured screen bounds of the open Status Bar ports popover (`KOVA-159`).
+    ports_popover_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Settings overlay state, created lazily on the first `Cmd+,` (`KOVA-029`).
     settings_view: Option<SettingsView>,
     /// Whether the Settings overlay is visible.
@@ -1296,6 +1300,8 @@ impl WorkspaceShell {
             run_config_menu_bounds: Rc::new(Cell::new(None)),
             project_rail_context_menu: None,
             project_rail_menu_bounds: Rc::new(Cell::new(None)),
+            ports_popover_open: false,
+            ports_popover_bounds: Rc::new(Cell::new(None)),
             settings_view: None,
             settings_open: false,
             settings_source: None,
@@ -10150,19 +10156,23 @@ impl WorkspaceShell {
             Some(false) => p.warning,
             None => p.text_muted,
         };
-        let mut port_pill = Self::status_pill(
+        let port_pill = Self::status_pill(
             "statusbar-port",
             status.format_port_label(),
             status.port_state.badge_variant(),
+        )
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                this.ports_popover_open = !this.ports_popover_open;
+                if !this.ports_popover_open {
+                    this.ports_popover_bounds.set(None);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }),
         );
-        if status.port_state.is_listening() && status.port_state.open_url().is_some() {
-            port_pill =
-                port_pill
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.open_listening_service_action(cx);
-                    }));
-        }
         let lsp_pill = Self::status_pill(
             "statusbar-lsp",
             status.format_lsp_label(),
@@ -10496,6 +10506,17 @@ impl WorkspaceShell {
                     .is_some_and(|b| b.contains(&event.position));
             if !inside {
                 self.close_tab_bar_run_dropdown();
+                cx.notify();
+            }
+        }
+        if self.ports_popover_open {
+            let inside = self
+                .ports_popover_bounds
+                .get()
+                .is_some_and(|b| b.contains(&event.position));
+            if !inside {
+                self.ports_popover_open = false;
+                self.ports_popover_bounds.set(None);
                 cx.notify();
             }
         }
@@ -11467,6 +11488,190 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    /// Renders the floating Status Bar active ports popover (`KOVA-159`).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "renders Open in Browser, Copy URL, Restart, and Stop actions in one popover"
+    )]
+    fn render_ports_popover_overlay(
+        &self,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        if !self.ports_popover_open {
+            return None;
+        }
+        let status = self.current_status(cx);
+        let is_listening = status.port_state.is_listening();
+        let url = status
+            .port_state
+            .open_url()
+            .map(str::to_owned)
+            .or_else(|| {
+                self.active_port_badge
+                    .as_ref()
+                    .and_then(|b| b.open_url.clone())
+            })
+            .unwrap_or_else(|| "http://localhost:8080".to_owned());
+        let port_label = status.format_port_label();
+        let status_label = if is_listening { "Listening" } else { "Idle" };
+        let status_color = if is_listening {
+            p.run_icon
+        } else {
+            p.text_muted
+        };
+
+        let bounds_cell = self.ports_popover_bounds.clone();
+        let url_open = url.clone();
+        let url_copy = url.clone();
+
+        let action_btn = |id: &'static str, label: &'static str, danger: bool| {
+            let fg = if danger { p.error } else { p.text_primary };
+            div()
+                .id(id)
+                .w_full()
+                .h(px(26.0))
+                .px(px(10.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .text_size(px(12.0))
+                .text_color(fg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.hover))
+                .child(label)
+        };
+
+        Some(
+            div()
+                .id("statusbar-ports-popover")
+                .absolute()
+                .bottom(px(30.0))
+                .right(px(140.0))
+                .w(px(250.0))
+                .p(px(6.0))
+                .rounded(px(7.0))
+                .bg(p.island)
+                .border_1()
+                .border_color(p.border_island)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    gpui::canvas(
+                        move |bounds, _window, _cx| {
+                            bounds_cell.set(Some(bounds));
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_muted)
+                                .child("WORKTREE PORT"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(status_color)
+                                .child(status_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .pb(px(6.0))
+                        .mb(px(4.0))
+                        .border_b_1()
+                        .border_color(p.border_island)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .font_family("JetBrains Mono")
+                                .child(port_label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(p.text_secondary)
+                                .font_family("JetBrains Mono")
+                                .child(url),
+                        ),
+                )
+                .child(
+                    action_btn("ports-popover-open", "Open in Browser", false).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            this.ports_popover_open = false;
+                            this.ports_popover_bounds.set(None);
+                            cx.open_url(&url_open);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    action_btn("ports-popover-copy", "Copy URL", false).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            this.ports_popover_open = false;
+                            this.ports_popover_bounds.set(None);
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                url_copy.clone(),
+                            ));
+                            this.set_notice(StatusKind::Info, format!("Copied {url_copy}"), cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    action_btn("ports-popover-restart", "Restart", false).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            this.ports_popover_open = false;
+                            this.ports_popover_bounds.set(None);
+                            this.stop_active_run_action(cx);
+                            this.run_last_action(cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    action_btn("ports-popover-stop", "Stop", true).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            this.ports_popover_open = false;
+                            this.ports_popover_bounds.set(None);
+                            this.stop_active_run_action(cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "renders Open Project, Copy Path, and Close Project items in one floating popover"
@@ -11626,10 +11831,9 @@ impl WorkspaceShell {
             Some(overlay) => root.child(overlay),
             None => root,
         };
-        let root = match self.render_project_rail_context_menu_overlay(p, cx) {
-            Some(overlay) => root.child(overlay),
-            None => root,
-        };
+        let root = root
+            .children(self.render_project_rail_context_menu_overlay(p, cx))
+            .children(self.render_ports_popover_overlay(p, cx));
         let root = match self.render_evaluate_overlay(p, cx) {
             Some(overlay) => root.child(overlay),
             None => root,
