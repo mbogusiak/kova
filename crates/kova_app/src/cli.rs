@@ -111,6 +111,21 @@ pub enum CliCommand {
     },
     /// Register `kova mcp` in Claude Code, Gemini CLI, and Codex CLI (`KOVA-150`).
     InstallMcp,
+    /// Install the `kova-ide` agent skill into `~/.agents/skills` and `~/.claude/skills`.
+    InstallSkills,
+    /// Register Kova notification and auto-checkpoint hooks in Claude Code (`~/.claude/settings.json`).
+    InstallHooks,
+    /// Create, list, or restore lightweight local Shadow Checkpoints (`KOVA-157`).
+    Checkpoint {
+        /// Optional label for the checkpoint.
+        label: Option<String>,
+        /// Skip creating a checkpoint if the latest one is newer than this many seconds.
+        debounce_secs: Option<u64>,
+        /// List existing checkpoints instead of creating a new one.
+        list: bool,
+        /// Restore the most recent checkpoint instead of creating a new one.
+        restore: bool,
+    },
     /// Print usage and exit with code `0`.
     PrintHelp,
     /// Print the package version and exit with code `0`.
@@ -370,6 +385,83 @@ where
                     return Err(CliParseError::UnknownOption(arg));
                 }
                 return Ok(CliCommand::InstallMcp);
+            }
+            "install-skills" => {
+                iter.next();
+                if let Some(raw) = iter.next() {
+                    let arg = raw.into_string().map_err(|os| {
+                        CliParseError::NonUtf8Argument(os.to_string_lossy().into_owned())
+                    })?;
+                    if arg == "-h" || arg == "--help" {
+                        return Ok(CliCommand::PrintHelp);
+                    }
+                    return Err(CliParseError::UnknownOption(arg));
+                }
+                return Ok(CliCommand::InstallSkills);
+            }
+            "install-hooks" => {
+                iter.next();
+                if let Some(raw) = iter.next() {
+                    let arg = raw.into_string().map_err(|os| {
+                        CliParseError::NonUtf8Argument(os.to_string_lossy().into_owned())
+                    })?;
+                    if arg == "-h" || arg == "--help" {
+                        return Ok(CliCommand::PrintHelp);
+                    }
+                    return Err(CliParseError::UnknownOption(arg));
+                }
+                return Ok(CliCommand::InstallHooks);
+            }
+            "checkpoint" => {
+                iter.next();
+                let mut label = None;
+                let mut debounce_secs = None;
+                let mut list = false;
+                let mut restore = false;
+                while let Some(raw) = iter.next() {
+                    let arg = raw.into_string().map_err(|os| {
+                        CliParseError::NonUtf8Argument(os.to_string_lossy().into_owned())
+                    })?;
+                    match arg.as_str() {
+                        "--list" => list = true,
+                        "--restore" => restore = true,
+                        "--label" => {
+                            let val = iter
+                                .next()
+                                .ok_or(CliParseError::MissingValue("--label"))?
+                                .into_string()
+                                .map_err(|os| {
+                                    CliParseError::NonUtf8Argument(
+                                        os.to_string_lossy().into_owned(),
+                                    )
+                                })?;
+                            label = Some(val);
+                        }
+                        "--debounce" => {
+                            let val = iter
+                                .next()
+                                .ok_or(CliParseError::MissingValue("--debounce"))?
+                                .into_string()
+                                .map_err(|os| {
+                                    CliParseError::NonUtf8Argument(
+                                        os.to_string_lossy().into_owned(),
+                                    )
+                                })?;
+                            debounce_secs = Some(
+                                val.parse::<u64>()
+                                    .map_err(|_| CliParseError::UnknownOption(val))?,
+                            );
+                        }
+                        "-h" | "--help" => return Ok(CliCommand::PrintHelp),
+                        other => return Err(CliParseError::UnknownOption(other.to_owned())),
+                    }
+                }
+                return Ok(CliCommand::Checkpoint {
+                    label,
+                    debounce_secs,
+                    list,
+                    restore,
+                });
             }
             _ => {}
         }

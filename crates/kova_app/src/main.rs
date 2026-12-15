@@ -95,6 +95,37 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Ok(CliCommand::InstallSkills) => match kova_app::install::install_kova_skills() {
+            Ok(msg) => write_line(&mut std::io::stdout().lock(), &msg),
+            Err(err) => {
+                let _ = write_line(&mut std::io::stderr().lock(), &format!("kova: {err}"));
+                ExitCode::FAILURE
+            }
+        },
+        Ok(CliCommand::InstallHooks) => match kova_app::install::install_agent_hooks() {
+            Ok(msg) => write_line(&mut std::io::stdout().lock(), &msg),
+            Err(err) => {
+                let _ = write_line(&mut std::io::stderr().lock(), &format!("kova: {err}"));
+                ExitCode::FAILURE
+            }
+        },
+        Ok(CliCommand::Checkpoint {
+            label,
+            debounce_secs,
+            list,
+            restore,
+        }) => match kova_app::install::run_checkpoint_cli(
+            label.as_deref(),
+            debounce_secs,
+            list,
+            restore,
+        ) {
+            Ok(msg) => write_line(&mut std::io::stdout().lock(), &msg),
+            Err(err) => {
+                let _ = write_line(&mut std::io::stderr().lock(), &format!("kova: {err}"));
+                ExitCode::FAILURE
+            }
+        },
         Ok(CliCommand::Open {
             target,
             config_dir_override,
