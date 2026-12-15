@@ -4810,6 +4810,33 @@ impl WorkspaceShell {
             cx.stop_propagation();
             return true;
         }
+        if keystroke.modifiers.alt
+            && !keystroke.modifiers.shift
+            && (if cfg!(target_os = "macos") {
+                keystroke.modifiers.platform && !keystroke.modifiers.control
+            } else {
+                keystroke.modifiers.control && !keystroke.modifiers.platform
+            })
+        {
+            match keystroke.key.as_str() {
+                "]" | "down" => {
+                    self.cycle_project_from_rail(true, window, cx);
+                    cx.stop_propagation();
+                    return true;
+                }
+                "[" | "up" => {
+                    self.cycle_project_from_rail(false, window, cx);
+                    cx.stop_propagation();
+                    return true;
+                }
+                k if k.eq_ignore_ascii_case("p") => {
+                    self.toggle_project_dropdown(window, cx);
+                    cx.stop_propagation();
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if keystroke.key == "escape"
             && !keystroke.modifiers.platform
             && !keystroke.modifiers.control
@@ -11219,6 +11246,39 @@ impl WorkspaceShell {
             .into_iter()
             .filter(|m| m.name == trimmed)
             .collect()
+    }
+
+    /// Cycles to the next (`forward == true`) or previous (`forward == false`) project in the
+    /// left Project Rail (`⌘⌥↓` / `⌘⌥↑` and `⌘⌥]` / `⌘⌥[`).
+    pub fn cycle_project_from_rail(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let count = self.project_rail.entries.len();
+        if count < 2 {
+            return;
+        }
+        let active_idx = self
+            .project_rail
+            .entries
+            .iter()
+            .position(|entry| entry.is_active)
+            .unwrap_or(0);
+        let next_idx = if forward {
+            (active_idx + 1) % count
+        } else {
+            (active_idx + count - 1) % count
+        };
+        if let Some(target_path) = self
+            .project_rail
+            .entries
+            .get(next_idx)
+            .map(|entry| entry.root.clone())
+        {
+            self.switch_project_from_rail(target_path, window, cx);
+        }
     }
 
     /// Sends `@path:start-end ` for the active editor's selection (or caret line) straight into
