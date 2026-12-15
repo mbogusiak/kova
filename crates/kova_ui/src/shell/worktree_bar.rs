@@ -387,6 +387,15 @@ impl WorktreeTopBarModel {
         &self.items
     }
 
+    /// Updates the displayed branch name of the active worktree pill after a Git checkout.
+    pub fn set_active_branch(&mut self, branch: &str) {
+        if let Some(active_id) = self.active_worktree_id.as_ref()
+            && let Some(item) = self.items.iter_mut().find(|i| &i.worktree_id == active_id)
+        {
+            branch.clone_into(&mut item.branch);
+        }
+    }
+
     /// Returns the currently active [`WorktreeBarItem`], if any.
     #[must_use]
     pub fn active_item(&self) -> Option<&WorktreeBarItem> {
@@ -1580,14 +1589,18 @@ impl WorkspaceShell {
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
+                cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     this.worktree_bar.close_item_menu();
                     this.worktree_bar.close_overflow_menu();
-                    this.emit_worktree_command(WorktreeHostCommand::SelectWorktree {
-                        project_id: project_id.clone(),
-                        worktree_id: worktree_id.clone(),
-                    });
+                    if is_main_base && is_active {
+                        this.toggle_branches_popup(window, cx);
+                    } else {
+                        this.emit_worktree_command(WorktreeHostCommand::SelectWorktree {
+                            project_id: project_id.clone(),
+                            worktree_id: worktree_id.clone(),
+                        });
+                    }
                     cx.notify();
                 }),
             )
@@ -1655,7 +1668,15 @@ impl WorkspaceShell {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_muted)
                         .child("BASE"),
-                );
+                )
+                .when(is_active, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(p.text_secondary)
+                            .child("▾"),
+                    )
+                });
         } else {
             pill = pill
                 .child(div().w(px(6.0)).h(px(6.0)).flex_none().rounded(px(3.0)).bg(

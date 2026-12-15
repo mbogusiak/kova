@@ -606,6 +606,7 @@ impl WorkspaceShell {
     ) {
         self.close_branches_popup(window, cx);
         self.status_bar.git_branch = Self::format_head_state(head);
+        self.worktree_bar.set_active_branch(head.label());
         self.refresh_open_editors_git(cx);
         if let Some((panel, _)) = &self.commit_panel {
             panel.update(cx, CommitPanel::refresh);

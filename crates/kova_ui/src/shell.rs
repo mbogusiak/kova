@@ -4834,6 +4834,11 @@ impl WorkspaceShell {
                     cx.stop_propagation();
                     return true;
                 }
+                k if k.eq_ignore_ascii_case("b") => {
+                    self.toggle_branches_popup(window, cx);
+                    cx.stop_propagation();
+                    return true;
+                }
                 _ => {}
             }
         }
