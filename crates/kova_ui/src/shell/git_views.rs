@@ -10,7 +10,9 @@ use gpui::{
     InteractiveElement as _, IntoElement as _, ParentElement as _, StatefulInteractiveElement as _,
     Styled as _, Window, div, px,
 };
-use kova_tools::git::ChangeKind;
+use kova_tools::git::{
+    ChangeKind, create_shadow_checkpoint, list_shadow_checkpoints, restore_latest_shadow_checkpoint,
+};
 
 use super::{Palette, PaneState, WorkspaceShell};
 use crate::dock::{DockToolId, FocusedRegion, TabId};
@@ -141,6 +143,10 @@ impl WorkspaceShell {
     /// Pushes the latest worktree-scoped [`crate::git::BatchReviewDiffSnapshot`] into every open
     /// [`DiffViewerView`] in the active workspace.
     pub(super) fn sync_open_diff_view_reviews(&self, cx: &mut Context<'_, Self>) {
+        let checkpoint_count = self
+            .git_repo
+            .as_deref()
+            .map_or(0, |repo| list_shadow_checkpoints(repo.workdir()).len());
         let views: Vec<Entity<DiffViewerView>> = self
             .panes
             .values()
@@ -149,7 +155,111 @@ impl WorkspaceShell {
         for view in views {
             let path = view.read(cx).model().source().path().to_owned();
             let snapshot = self.batch_review.snapshot_for_path(&path);
-            view.update(cx, |v, cx| v.set_batch_review_snapshot(snapshot, cx));
+            view.update(cx, |v, cx| {
+                v.set_batch_review_snapshot(snapshot, cx);
+                v.set_checkpoint_count(checkpoint_count, cx);
+            });
+        }
+    }
+
+    /// Opens the Sequenced Diff Review (`⌘⇧D` / `Ctrl+Shift+D`, `KOVA-157`) on the first (or
+    /// active) changed file in the current worktree so the user can step through files and
+    /// accept/revert hunks sequentially.
+    pub fn open_sequenced_diff_review(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.sync_batch_review_files(cx);
+        let source = self.batch_review.active_state().and_then(|state| {
+            state
+                .current_file()
+                .or_else(|| state.files.first())
+                .map(|file| file.source.clone())
+        });
+        if let Some(source) = source {
+            self.open_diff_view(source, window, cx);
+        } else {
+            self.set_notice(
+                StatusKind::Info,
+                "No uncommitted changes to review in this worktree".to_owned(),
+                cx,
+            );
+        }
+    }
+
+    /// Saves a lightweight local Shadow Checkpoint for the active worktree (`KOVA-157`).
+    pub fn save_shadow_checkpoint(&mut self, label: &str, cx: &mut Context<'_, Self>) {
+        let Some(root) = self
+            .git_repo
+            .as_deref()
+            .map(|repo| repo.workdir().to_path_buf())
+        else {
+            self.set_notice(
+                StatusKind::Warning,
+                "Open a Git worktree before saving a shadow checkpoint".to_owned(),
+                cx,
+            );
+            return;
+        };
+        match create_shadow_checkpoint(&root, label) {
+            Ok(cp) => {
+                let plural = if cp.file_count == 1 { "" } else { "s" };
+                self.set_notice(
+                    StatusKind::Info,
+                    format!(
+                        "Saved shadow checkpoint '{}' ({} file{plural})",
+                        cp.label, cp.file_count
+                    ),
+                    cx,
+                );
+                self.sync_open_diff_view_reviews(cx);
+            }
+            Err(err) => {
+                self.set_notice(
+                    StatusKind::Error,
+                    format!("Failed to save shadow checkpoint: {err}"),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Restores the most recent Shadow Checkpoint for the active worktree (`KOVA-157`).
+    pub fn restore_latest_shadow_checkpoint(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(root) = self
+            .git_repo
+            .as_deref()
+            .map(|repo| repo.workdir().to_path_buf())
+        else {
+            self.set_notice(
+                StatusKind::Warning,
+                "Open a Git worktree before restoring a shadow checkpoint".to_owned(),
+                cx,
+            );
+            return;
+        };
+        match restore_latest_shadow_checkpoint(&root) {
+            Ok((cp, restored)) => {
+                self.after_git_write(window, cx);
+                self.sync_open_diff_view_reviews(cx);
+                let plural = if restored == 1 { "" } else { "s" };
+                self.set_notice(
+                    StatusKind::Info,
+                    format!(
+                        "Restored shadow checkpoint '{}' ({restored} file{plural})",
+                        cp.label
+                    ),
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.set_notice(
+                    StatusKind::Warning,
+                    format!("Could not restore shadow checkpoint: {err}"),
+                    cx,
+                );
+            }
         }
     }
 
@@ -256,10 +366,15 @@ impl WorkspaceShell {
         }
         let title = source.tab_title();
         let initial_snapshot = self.batch_review.snapshot_for_path(source.path());
+        let checkpoint_count = self
+            .git_repo
+            .as_deref()
+            .map_or(0, |repo| list_shadow_checkpoints(repo.workdir()).len());
         let repo = self.git_repo.clone();
         let view = cx.new(|cx| {
             let mut v = DiffViewerView::new(repo, source, cx);
             v.set_batch_review_snapshot(initial_snapshot, cx);
+            v.set_checkpoint_count(checkpoint_count, cx);
             v
         });
         let pane_id = self.active_pane;
@@ -370,7 +485,7 @@ impl WorkspaceShell {
         match event {
             DiffViewerEvent::HunkStaged(path) => {
                 self.after_git_write(window, cx);
-                self.set_notice(StatusKind::Info, format!("Staged hunk of {path}"), cx);
+                self.set_notice(StatusKind::Info, format!("Accepted hunk of {path}"), cx);
             }
             DiffViewerEvent::RevertRequested { path, hunk } => {
                 if self.is_document_dirty(Path::new(path)) {
@@ -381,12 +496,25 @@ impl WorkspaceShell {
                     );
                     return;
                 }
+                if let Some(repo) = self.git_repo.as_deref() {
+                    drop(create_shadow_checkpoint(
+                        repo.workdir(),
+                        &format!("Before revert hunk ({path})"),
+                    ));
+                }
                 let hunk = *hunk;
                 view.update(cx, |view, cx| view.perform_revert(hunk, cx));
             }
             DiffViewerEvent::HunkReverted(path) => {
                 self.after_git_write(window, cx);
+                self.sync_open_diff_view_reviews(cx);
                 self.set_notice(StatusKind::Info, format!("Reverted hunk of {path}"), cx);
+            }
+            DiffViewerEvent::SaveCheckpoint => {
+                self.save_shadow_checkpoint("Manual snapshot", cx);
+            }
+            DiffViewerEvent::RestoreLatestCheckpoint => {
+                self.restore_latest_shadow_checkpoint(window, cx);
             }
             DiffViewerEvent::OpenInEditor { path, line } => {
                 let position = line.map(|line| (line, 1));
@@ -486,7 +614,9 @@ impl WorkspaceShell {
             DiffViewerEvent::HunkStaged(_)
             | DiffViewerEvent::RevertRequested { .. }
             | DiffViewerEvent::HunkReverted(_)
-            | DiffViewerEvent::OpenInEditor { .. } => {}
+            | DiffViewerEvent::OpenInEditor { .. }
+            | DiffViewerEvent::SaveCheckpoint
+            | DiffViewerEvent::RestoreLatestCheckpoint => {}
         }
     }
 

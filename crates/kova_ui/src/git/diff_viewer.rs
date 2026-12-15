@@ -445,6 +445,10 @@ pub enum DiffViewerEvent {
         /// Newly loaded diff.
         diff: FileDiff,
     },
+    /// Save a lightweight local Shadow Checkpoint for the active worktree (`KOVA-157`).
+    SaveCheckpoint,
+    /// Restore the most recent Shadow Checkpoint for the active worktree (`KOVA-157`).
+    RestoreLatestCheckpoint,
 }
 
 /// Theme colours of the diff rows.
@@ -508,6 +512,7 @@ pub struct DiffViewerView {
     old_syntax: SyntaxLines,
     new_syntax: SyntaxLines,
     review: BatchReviewDiffSnapshot,
+    checkpoint_count: usize,
     repo: Option<Arc<GitRepository>>,
     scroll: UniformListScrollHandle,
     focus_handle: FocusHandle,
@@ -544,6 +549,7 @@ impl DiffViewerView {
             old_syntax: SyntaxLines::default(),
             new_syntax: SyntaxLines::default(),
             review: BatchReviewDiffSnapshot::default(),
+            checkpoint_count: 0,
             repo,
             scroll: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
@@ -562,6 +568,14 @@ impl DiffViewerView {
     ) {
         self.review = snapshot;
         cx.notify();
+    }
+
+    /// Updates the count of saved Shadow Checkpoints for the active worktree (`KOVA-157`).
+    pub fn set_checkpoint_count(&mut self, count: usize, cx: &mut Context<'_, Self>) {
+        if self.checkpoint_count != count {
+            self.checkpoint_count = count;
+            cx.notify();
+        }
     }
 
     /// Headless model.
@@ -767,6 +781,54 @@ impl DiffViewerView {
             return;
         }
         let Some(draft) = self.review.draft.clone() else {
+            if !ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt {
+                match ks.key.as_str() {
+                    "a" | "y" if self.model.source().is_writable() => {
+                        self.stage_active_hunk(cx);
+                        cx.stop_propagation();
+                    }
+                    "r" if self.model.source().is_writable() => {
+                        self.request_revert_active_hunk(cx);
+                        cx.stop_propagation();
+                    }
+                    "n" | "]" => {
+                        let at_last = self.model.diff().hunks.is_empty()
+                            || self
+                                .model
+                                .active_hunk()
+                                .is_some_and(|i| i + 1 >= self.model.diff().hunks.len());
+                        if at_last
+                            && self
+                                .review
+                                .stepper
+                                .as_ref()
+                                .is_some_and(|s| s.can_next_file)
+                        {
+                            cx.emit(DiffViewerEvent::StepFile { forward: true });
+                        } else {
+                            self.next_change(cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    "p" | "[" => {
+                        let at_first = self.model.diff().hunks.is_empty()
+                            || self.model.active_hunk() == Some(0);
+                        if at_first
+                            && self
+                                .review
+                                .stepper
+                                .as_ref()
+                                .is_some_and(|s| s.can_prev_file)
+                        {
+                            cx.emit(DiffViewerEvent::StepFile { forward: false });
+                        } else {
+                            self.prev_change(cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }
             return;
         };
         match ks.key.as_str() {
@@ -892,6 +954,35 @@ impl DiffViewerView {
         Some(group)
     }
 
+    fn render_toolbar_checkpoint_controls(
+        &self,
+        cp: &ControlPalette,
+        cx: &Context<'_, Self>,
+    ) -> Div {
+        let snapshot_label = if self.checkpoint_count > 0 {
+            format!("Snapshot ({})", self.checkpoint_count)
+        } else {
+            "Snapshot".to_owned()
+        };
+        let mut group = div().flex().items_center().gap(px(4.0)).child(
+            Button::ghost(snapshot_label, PluginVariant::Muted)
+                .render("diff-save-checkpoint", cp)
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                    cx.emit(DiffViewerEvent::SaveCheckpoint);
+                })),
+        );
+        if self.checkpoint_count > 0 {
+            group = group.child(
+                Button::ghost("Undo", PluginVariant::Muted)
+                    .render("diff-restore-checkpoint", cp)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.emit(DiffViewerEvent::RestoreLatestCheckpoint);
+                    })),
+            );
+        }
+        group
+    }
+
     fn render_toolbar(
         &self,
         colors: DiffColors,
@@ -972,7 +1063,7 @@ impl DiffViewerView {
             };
             bar = bar
                 .child(
-                    Button::ghost("Stage Hunk", variant)
+                    Button::ghost("Accept Hunk", variant)
                         .render("diff-stage-hunk", cp)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.stage_active_hunk(cx);
@@ -986,6 +1077,7 @@ impl DiffViewerView {
                         })),
                 );
         }
+        bar = bar.child(self.render_toolbar_checkpoint_controls(cp, cx));
         bar.child(
             Button::ghost("Open File", PluginVariant::Muted)
                 .render("diff-open-file", cp)

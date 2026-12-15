@@ -13,6 +13,7 @@
 
 pub mod blame;
 pub mod branches;
+pub mod checkpoints;
 pub mod commit;
 pub mod conflict;
 pub mod context_ops;
@@ -24,6 +25,12 @@ pub mod worktree;
 
 pub use blame::{BlameInfo, FileBlame};
 pub use branches::{BranchInfo, BranchKind, BranchList, CheckoutResult, FetchSummary, PullSummary};
+pub use checkpoints::{
+    CheckpointFileEntry, ShadowCheckpoint, create_shadow_checkpoint, create_shadow_checkpoint_in,
+    default_checkpoints_base_dir, list_shadow_checkpoints, list_shadow_checkpoints_in,
+    restore_latest_shadow_checkpoint, restore_latest_shadow_checkpoint_in,
+    restore_shadow_checkpoint, restore_shadow_checkpoint_in,
+};
 pub use commit::{CommitAndPushOutcome, CommitSignature, CommitSummary};
 pub use conflict::{
     ConflictBlock, ConflictChoice, ConflictStages, MergeHunk, MergeModel, MergeResultLine,

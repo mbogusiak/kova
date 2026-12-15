@@ -4791,6 +4791,19 @@ impl WorkspaceShell {
             cx.stop_propagation();
             return true;
         }
+        if keystroke.key.eq_ignore_ascii_case("d")
+            && keystroke.modifiers.shift
+            && !keystroke.modifiers.alt
+            && (if cfg!(target_os = "macos") {
+                keystroke.modifiers.platform && !keystroke.modifiers.control
+            } else {
+                keystroke.modifiers.control && !keystroke.modifiers.platform
+            })
+        {
+            self.open_sequenced_diff_review(window, cx);
+            cx.stop_propagation();
+            return true;
+        }
         if keystroke.key == "escape"
             && !keystroke.modifiers.platform
             && !keystroke.modifiers.control
