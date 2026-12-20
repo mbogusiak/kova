@@ -13,6 +13,7 @@ use gpui::{
 use kova_config::KovaSettings;
 
 use super::terminal_view::{TerminalLaunch, TerminalView, TerminalViewEvent};
+use crate::dock::project_icons::{paint_rounded_rect, stroke_segments, vector_icon};
 use crate::theme::{KovaTheme, hsla_from_rgba};
 
 /// Height of the single-row terminal tab strip and window controls in logical pixels (`KOVA-122`).
@@ -574,9 +575,17 @@ impl TerminalDock {
     }
 
     fn spawn_tab(&mut self, cx: &mut Context<'_, Self>) -> TerminalTabId {
-        let id = self.tabs.add();
         let launch = self.launch.clone();
-        let view = cx.new(|cx| TerminalView::new(&launch, cx));
+        self.spawn_tab_with_launch(&launch, cx)
+    }
+
+    fn spawn_tab_with_launch(
+        &mut self,
+        launch: &TerminalLaunch,
+        cx: &mut Context<'_, Self>,
+    ) -> TerminalTabId {
+        let id = self.tabs.add();
+        let view = cx.new(|cx| TerminalView::new(launch, cx));
         let subscription = cx.subscribe(&view, move |dock, _view, event, cx| match event {
             TerminalViewEvent::Exited => dock.close_tab(id, cx),
             TerminalViewEvent::AttentionChanged(_) => {
@@ -691,16 +700,13 @@ impl TerminalDock {
         self.renaming = None;
         self.context_menu = None;
         self.new_tab_menu_open = false;
-        let id = self.spawn_tab(cx);
+        let mut launch = self.launch.clone();
+        launch.initial_command = startup_command.map(str::to_owned);
+        let id = self.spawn_tab_with_launch(&launch, cx);
         if let Some(name) = title {
             self.tabs.rename(id, name);
         }
         self.persist_tabs();
-        if let Some(cmd) = startup_command
-            && let Some((view, _)) = self.views.get(&id)
-        {
-            let _ = view.read(cx).write_text(cmd);
-        }
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -982,6 +988,10 @@ impl TerminalDock {
             )
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "renders Terminal + Start an agent menu with vector icons for Claude Code, Codex, and Antigravity"
+    )]
     fn render_new_tab_menu(
         text_primary: gpui::Hsla,
         text_muted: gpui::Hsla,
@@ -991,10 +1001,12 @@ impl TerminalDock {
         let theme = cx.global::<KovaTheme>();
         let elevated_bg = hsla_from_rgba(theme.surfaces().elevated);
         let border_strong = hsla_from_rgba(theme.borders().strong);
+        let border_subtle = hsla_from_rgba(theme.borders().subtle);
 
         let item = |id: &'static str,
-                    glyph: &'static str,
+                    icon: gpui::AnyElement,
                     label: &'static str,
+                    shortcut: &'static str,
                     title: Option<&'static str>,
                     cmd: Option<&'static str>| {
             div()
@@ -1003,7 +1015,7 @@ impl TerminalDock {
                 .py(px(6.0))
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(9.0))
                 .text_size(px(12.0))
                 .text_color(text_primary)
                 .cursor_pointer()
@@ -1018,12 +1030,21 @@ impl TerminalDock {
                 .child(
                     div()
                         .w(px(16.0))
+                        .h(px(16.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon),
+                )
+                .child(div().flex_1().child(label))
+                .child(
+                    div()
                         .flex_none()
                         .text_size(px(11.0))
                         .text_color(text_muted)
-                        .child(glyph),
+                        .child(shortcut),
                 )
-                .child(label)
         };
 
         div()
@@ -1031,13 +1052,13 @@ impl TerminalDock {
             .absolute()
             .top(px(TERMINAL_TAB_STRIP_HEIGHT_PX + 2.0))
             .left(px(8.0))
-            .min_w(px(164.0))
-            .py(px(4.0))
-            .rounded(px(6.0))
+            .min_w(px(210.0))
+            .py(px(5.0))
+            .rounded(px(8.0))
             .bg(elevated_bg)
             .border_1()
             .border_color(border_strong)
-            .shadow_md()
+            .shadow_lg()
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -1045,29 +1066,46 @@ impl TerminalDock {
             })
             .child(item(
                 "terminal-new-menu-shell",
-                ">_",
+                render_agent_menu_icon(AgentMenuIcon::Terminal, text_primary),
                 "Terminal",
+                if cfg!(target_os = "macos") {
+                    "⌘T"
+                } else {
+                    "Ctrl+T"
+                },
                 None,
                 None,
             ))
+            .child(div().h(px(1.0)).my(px(4.0)).bg(border_subtle))
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .text_size(px(10.5))
+                    .text_color(text_muted)
+                    .child("Start an agent"),
+            )
             .child(item(
                 "terminal-new-menu-claude",
-                "✦",
-                "Claude",
+                render_agent_menu_icon(AgentMenuIcon::Claude, text_primary),
+                "Claude Code",
+                "1",
                 Some("Claude"),
                 Some("claude\n"),
             ))
             .child(item(
                 "terminal-new-menu-codex",
-                "◈",
+                render_agent_menu_icon(AgentMenuIcon::Codex, text_primary),
                 "Codex",
+                "2",
                 Some("Codex"),
                 Some("codex\n"),
             ))
             .child(item(
                 "terminal-new-menu-antigravity",
-                "◇",
+                render_agent_menu_icon(AgentMenuIcon::Antigravity, text_primary),
                 "Antigravity",
+                "3",
                 Some("Antigravity"),
                 Some("agy\n"),
             ))
@@ -1263,6 +1301,78 @@ impl Render for TerminalDock {
             .children(body)
             .children(context_menu)
             .children(new_tab_menu)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AgentMenuIcon {
+    Terminal,
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+fn render_agent_menu_icon(kind: AgentMenuIcon, fg: gpui::Hsla) -> gpui::AnyElement {
+    let icon_rgba = |r: u8, g: u8, b: u8| hsla_from_rgba(kova_theme::RgbaColor::rgb(r, g, b));
+    match kind {
+        AgentMenuIcon::Terminal => vector_icon(16.0, 16.0, move |ox, oy, window| {
+            stroke_segments(
+                window,
+                1.6,
+                fg,
+                &[
+                    &[(2.2, 4.5), (6.6, 8.0), (2.2, 11.5)],
+                    &[(7.8, 12.0), (13.4, 12.0)],
+                ],
+                ox,
+                oy,
+            );
+        }),
+        AgentMenuIcon::Claude => vector_icon(16.0, 16.0, move |ox, oy, window| {
+            let coral = icon_rgba(0xD9, 0x77, 0x57);
+            let eye = icon_rgba(0x16, 0x17, 0x1A);
+            // Pixel-crab Claude Code body
+            paint_rounded_rect(window, (ox, oy), (2.5, 3.8, 11.0, 6.8), 1.4, coral);
+            // Side arms
+            paint_rounded_rect(window, (ox, oy), (1.0, 6.0, 2.0, 2.6), 0.5, coral);
+            paint_rounded_rect(window, (ox, oy), (13.0, 6.0, 2.0, 2.6), 0.5, coral);
+            // Four legs
+            paint_rounded_rect(window, (ox, oy), (3.2, 10.2, 1.6, 2.8), 0.4, coral);
+            paint_rounded_rect(window, (ox, oy), (5.8, 10.2, 1.6, 2.8), 0.4, coral);
+            paint_rounded_rect(window, (ox, oy), (8.6, 10.2, 1.6, 2.8), 0.4, coral);
+            paint_rounded_rect(window, (ox, oy), (11.2, 10.2, 1.6, 2.8), 0.4, coral);
+            // Eyes
+            paint_rounded_rect(window, (ox, oy), (4.8, 5.8, 1.6, 2.2), 0.4, eye);
+            paint_rounded_rect(window, (ox, oy), (9.6, 5.8, 1.6, 2.2), 0.4, eye);
+        }),
+        AgentMenuIcon::Codex => vector_icon(16.0, 16.0, move |ox, oy, window| {
+            let bg = icon_rgba(0x5B, 0x7C, 0xFA);
+            let white = icon_rgba(0xFF, 0xFF, 0xFF);
+            paint_rounded_rect(window, (ox, oy), (1.2, 1.6, 13.6, 12.8), 3.4, bg);
+            stroke_segments(
+                window,
+                1.5,
+                white,
+                &[
+                    &[(4.5, 5.8), (7.4, 8.0), (4.5, 10.2)],
+                    &[(8.4, 10.6), (11.8, 10.6)],
+                ],
+                ox,
+                oy,
+            );
+        }),
+        AgentMenuIcon::Antigravity => vector_icon(16.0, 16.0, move |ox, oy, window| {
+            let red = icon_rgba(0xEA, 0x43, 0x35);
+            let yellow = icon_rgba(0xFB, 0xBC, 0x05);
+            let green = icon_rgba(0x34, 0xA8, 0x53);
+            let blue = icon_rgba(0x42, 0x85, 0xF4);
+            // Multi-color Antigravity wave arch
+            stroke_segments(window, 2.2, blue, &[&[(2.2, 13.0), (5.2, 7.2)]], ox, oy);
+            stroke_segments(window, 2.2, red, &[&[(5.2, 7.2), (8.0, 3.2)]], ox, oy);
+            stroke_segments(window, 2.2, yellow, &[&[(8.0, 3.2), (10.8, 7.2)]], ox, oy);
+            stroke_segments(window, 2.2, green, &[&[(10.8, 7.2), (13.8, 13.0)]], ox, oy);
+            stroke_segments(window, 1.5, blue, &[&[(4.8, 9.6), (11.2, 9.6)]], ox, oy);
+        }),
     }
 }
 
