@@ -516,6 +516,17 @@ impl WorkspaceShell {
             DiffViewerEvent::RestoreLatestCheckpoint => {
                 self.restore_latest_shadow_checkpoint(window, cx);
             }
+            DiffViewerEvent::CloseRequested => {
+                let target = self.panes.iter().find_map(|(pane_id, pane)| {
+                    pane.diff_views
+                        .iter()
+                        .find(|(_, (v, _))| v.entity_id() == view.entity_id())
+                        .map(|(tab_id, _)| (*pane_id, *tab_id))
+                });
+                if let Some((pane_id, tab_id)) = target {
+                    self.close_tab(pane_id, tab_id, window, cx);
+                }
+            }
             DiffViewerEvent::OpenInEditor { path, line } => {
                 let position = line.map(|line| (line, 1));
                 self.open_path(Path::new(path), position, window, cx);
@@ -616,7 +627,8 @@ impl WorkspaceShell {
             | DiffViewerEvent::HunkReverted(_)
             | DiffViewerEvent::OpenInEditor { .. }
             | DiffViewerEvent::SaveCheckpoint
-            | DiffViewerEvent::RestoreLatestCheckpoint => {}
+            | DiffViewerEvent::RestoreLatestCheckpoint
+            | DiffViewerEvent::CloseRequested => {}
         }
     }
 

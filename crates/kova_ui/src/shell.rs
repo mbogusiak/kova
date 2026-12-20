@@ -1059,6 +1059,10 @@ pub struct WorkspaceShell {
     commit_dock_message_focused: bool,
     /// Whether `Amend` mode is toggled on in the left Git dock.
     commit_dock_amend: bool,
+    /// Whether the `Changes` group in the left Commit dock is collapsed.
+    commit_changes_collapsed: bool,
+    /// Whether the `Unversioned Files` group in the left Commit dock is collapsed.
+    commit_unversioned_collapsed: bool,
     /// Background task reloading unmodified open files after a branch change (`KOVA-060`).
     branch_reload_task: Option<Task<()>>,
     /// *Search Everywhere* (`Shift+Shift`) modal overlay (`KOVA-050`).
@@ -1373,6 +1377,8 @@ impl WorkspaceShell {
             commit_dock_tab: CommitDockTab::default(),
             commit_dock_message_focused: false,
             commit_dock_amend: false,
+            commit_changes_collapsed: false,
+            commit_unversioned_collapsed: false,
             branch_reload_task: None,
             search_everywhere: SearchEverywhereModal::new(cx.focus_handle()),
             search_symbol_index_task: None,

@@ -449,6 +449,8 @@ pub enum DiffViewerEvent {
     SaveCheckpoint,
     /// Restore the most recent Shadow Checkpoint for the active worktree (`KOVA-157`).
     RestoreLatestCheckpoint,
+    /// Close the active Diff Viewer tab (`Escape` or toolbar `×`).
+    CloseRequested,
 }
 
 /// Theme colours of the diff rows.
@@ -802,6 +804,10 @@ impl DiffViewerView {
         let Some(draft) = self.review.draft.clone() else {
             if !ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt {
                 match ks.key.as_str() {
+                    "escape" => {
+                        cx.emit(DiffViewerEvent::CloseRequested);
+                        cx.stop_propagation();
+                    }
                     "a" | "y" if self.model.source().is_writable() => {
                         self.stage_active_hunk(cx);
                         cx.stop_propagation();
@@ -1002,6 +1008,10 @@ impl DiffViewerView {
         group
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "renders diff toolbar with stepper, mode switch, hunk actions, checkpoints, and close button"
+    )]
     fn render_toolbar(
         &self,
         colors: DiffColors,
@@ -1101,6 +1111,28 @@ impl DiffViewerView {
             Button::ghost("Open File", PluginVariant::Muted)
                 .render("diff-open-file", cp)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_in_editor(cx))),
+        )
+        .child(
+            div()
+                .id("diff-close-btn")
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(14.0))
+                .text_color(colors.muted)
+                .hover(move |s| s.bg(cp.hover).text_color(colors.text))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(DiffViewerEvent::CloseRequested);
+                }))
+                .child("×"),
         )
     }
 
@@ -1507,20 +1539,19 @@ fn sbs_cell(
             }
         }
     };
-    base.bg(bg)
-        .child(line_number(Some(cell.line_number), colors))
-        .child(text_with_spans(
-            &cell.text,
-            &cell.intraline,
-            syntax.line(cell.line_number),
-            strong,
-            theme,
-        ))
+    base.bg(bg).px(px(8.0)).child(text_with_spans(
+        &cell.text,
+        &cell.intraline,
+        syntax.line(cell.line_number),
+        strong,
+        theme,
+    ))
 }
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "renders side-by-side left/right cells plus IntelliJ-style center transfer gutter (>> / <<)"
+    clippy::too_many_lines,
+    reason = "renders IntelliJ-style side-by-side diff with central line numbers, >> revert, and [ ] stage checkbox"
 )]
 fn render_sbs_row(
     diff: &FileDiff,
@@ -1537,75 +1568,114 @@ fn render_sbs_row(
         return div();
     };
     let gutter_bg = match r.change {
-        None => colors.toolbar,
+        None => colors.background,
         Some(LineChangeKind::Added) => colors.added_bg,
         Some(LineChangeKind::Deleted) => colors.removed_bg,
         Some(LineChangeKind::Modified) => colors.modified_bg,
     };
-    let mut center_gutter = div()
-        .w(px(38.0))
+
+    let left_num = r
+        .left
+        .as_ref()
+        .map(|c| (c.line_number + 1).to_string())
+        .unwrap_or_default();
+    let right_num = r
+        .right
+        .as_ref()
+        .map(|c| (c.line_number + 1).to_string())
+        .unwrap_or_default();
+
+    let revert_slot = if is_writable && let Some(hunk_idx) = hunk_start_idx {
+        div()
+            .id(("diff-sbs-revert", hunk_idx))
+            .w(px(18.0))
+            .h(px(16.0))
+            .rounded(px(3.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_size(px(11.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(colors.muted)
+            .hover(move |s| s.bg(colors.toolbar).text_color(colors.text))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.request_revert_hunk(hunk_idx, cx);
+            }))
+            .child("»")
+            .into_any_element()
+    } else {
+        div().w(px(18.0)).h_full().flex_none().into_any_element()
+    };
+
+    let stage_slot = if is_writable && let Some(hunk_idx) = hunk_start_idx {
+        div()
+            .id(("diff-sbs-stage", hunk_idx))
+            .w(px(18.0))
+            .h(px(16.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.stage_hunk(hunk_idx, cx);
+            }))
+            .child(
+                div()
+                    .size(px(12.0))
+                    .rounded(px(2.5))
+                    .border_1()
+                    .border_color(colors.muted)
+                    .hover(move |s| s.border_color(colors.focus).bg(colors.toolbar)),
+            )
+            .into_any_element()
+    } else {
+        div().w(px(18.0)).h_full().flex_none().into_any_element()
+    };
+
+    let center_gutter = div()
+        .w(px(92.0))
         .h_full()
         .flex_none()
         .bg(gutter_bg)
         .border_l_1()
         .border_r_1()
         .border_color(colors.border)
+        .px(px(2.0))
         .flex()
         .items_center()
-        .justify_center()
-        .gap(px(2.0));
-
-    if is_writable && let Some(hunk_idx) = hunk_start_idx {
-        let added_fg = hsla_from_rgba(theme.gutter().git_added);
-        let removed_fg = hsla_from_rgba(theme.gutter().git_deleted);
-        center_gutter = center_gutter
-            .child(
-                div()
-                    .id(("diff-sbs-revert", hunk_idx))
-                    .w(px(16.0))
-                    .h(px(16.0))
-                    .rounded(px(3.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(removed_fg)
-                    .hover(move |s| s.bg(colors.toolbar).text_color(colors.text))
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.request_revert_hunk(hunk_idx, cx);
-                    }))
-                    .child("»"),
-            )
-            .child(
-                div()
-                    .id(("diff-sbs-stage", hunk_idx))
-                    .w(px(16.0))
-                    .h(px(16.0))
-                    .rounded(px(3.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(added_fg)
-                    .hover(move |s| s.bg(colors.toolbar).text_color(colors.text))
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.stage_hunk(hunk_idx, cx);
-                    }))
-                    .child("«"),
-            );
-    }
+        .child(revert_slot)
+        .child(
+            div()
+                .w(px(26.0))
+                .flex_none()
+                .pr(px(4.0))
+                .flex()
+                .justify_end()
+                .text_size(px(10.5))
+                .text_color(colors.muted)
+                .child(left_num),
+        )
+        .child(
+            div()
+                .w(px(26.0))
+                .flex_none()
+                .pr(px(4.0))
+                .flex()
+                .justify_end()
+                .text_size(px(10.5))
+                .text_color(colors.muted)
+                .child(right_num),
+        )
+        .child(stage_slot);
 
     div()
         .size_full()
@@ -1749,37 +1819,58 @@ impl Render for DiffViewerView {
             root = root.child(drawer);
         }
         if self.model.mode() == DiffViewMode::SideBySide {
-            let (left_title, right_title) = self
+            let path_label = self.model.source().path().to_owned();
+            let (left_rev, right_rev) = self
                 .model
                 .source()
                 .revisions_label()
                 .split_once(" → ")
                 .map_or_else(
-                    || {
-                        (
-                            "HEAD (Repository)".to_owned(),
-                            "Working Tree (Local)".to_owned(),
-                        )
+                    || ("HEAD".to_owned(), "Current version".to_owned()),
+                    |(l, r)| {
+                        let right = if r == "Working Tree" {
+                            "Current version".to_owned()
+                        } else {
+                            r.to_owned()
+                        };
+                        (l.to_owned(), right)
                     },
-                    |(l, r)| (l.to_owned(), r.to_owned()),
                 );
             root = root.child(
                 div()
                     .flex_none()
-                    .h(px(22.0))
+                    .h(px(24.0))
                     .w_full()
                     .bg(colors.toolbar)
                     .border_b_1()
                     .border_color(colors.border)
                     .flex()
                     .items_center()
-                    .text_size(px(10.5))
+                    .text_size(px(11.0))
                     .text_color(colors.muted)
                     .child(div().w(px(22.0)).flex_none())
-                    .child(div().flex_1().min_w(px(0.0)).px(px(8.0)).child(left_title))
                     .child(
                         div()
-                            .w(px(38.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .px(px(8.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_color(colors.text)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(left_rev),
+                            )
+                            .child(path_label),
+                    )
+                    .child(
+                        div()
+                            .w(px(92.0))
                             .h_full()
                             .flex_none()
                             .border_l_1()
@@ -1789,9 +1880,17 @@ impl Render for DiffViewerView {
                             .items_center()
                             .justify_center()
                             .text_size(px(9.5))
-                            .child("» «"),
+                            .child("»  #  ☐"),
                     )
-                    .child(div().flex_1().min_w(px(0.0)).px(px(8.0)).child(right_title)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .px(px(8.0))
+                            .text_color(colors.text)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(right_rev),
+                    ),
             );
         }
         root.child(

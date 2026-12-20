@@ -715,6 +715,10 @@ impl WorkspaceShell {
     /// Renders the left *Commit* dock (`⌘9` / `Alt+9`) with live `gix` status and a
     /// `Commit… (⌘⇧K)` / `Commit… (Ctrl+Shift+K)` button.
     /// button.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "renders Commit dock header, Changes / Unversioned Files groups, toolbar, and inline commit footer"
+    )]
     pub(super) fn render_commit_dock(
         &self,
         island: Div,
@@ -762,8 +766,50 @@ impl WorkspaceShell {
                     .child("Working tree clean."),
             );
         } else {
-            for (idx, entry) in entries.iter().enumerate() {
-                list = list.child(Self::render_commit_dock_row(idx, entry, &theme, &cp, p, cx));
+            let tracked: Vec<(usize, &kova_tools::git::FileStatus)> = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.display_kind() != ChangeKind::Untracked)
+                .collect();
+            let untracked: Vec<(usize, &kova_tools::git::FileStatus)> = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.display_kind() == ChangeKind::Untracked)
+                .collect();
+
+            if !tracked.is_empty() {
+                list = list.child(self.render_commit_group_header(
+                    "Changes",
+                    &tracked,
+                    self.commit_changes_collapsed,
+                    true,
+                    &cp,
+                    p,
+                    cx,
+                ));
+                if !self.commit_changes_collapsed {
+                    for (idx, entry) in tracked {
+                        list = list
+                            .child(Self::render_commit_dock_row(idx, entry, &theme, &cp, p, cx));
+                    }
+                }
+            }
+            if !untracked.is_empty() {
+                list = list.child(self.render_commit_group_header(
+                    "Unversioned Files",
+                    &untracked,
+                    self.commit_unversioned_collapsed,
+                    false,
+                    &cp,
+                    p,
+                    cx,
+                ));
+                if !self.commit_unversioned_collapsed {
+                    for (idx, entry) in untracked {
+                        list = list
+                            .child(Self::render_commit_dock_row(idx, entry, &theme, &cp, p, cx));
+                    }
+                }
             }
         }
 
@@ -1288,8 +1334,134 @@ impl WorkspaceShell {
     }
 
     #[allow(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "renders checkbox, status code, file path, and inline rollback button"
+        reason = "renders IntelliJ-style collapsible Changes / Unversioned Files group header with tri-state checkbox"
+    )]
+    fn render_commit_group_header(
+        &self,
+        title: &'static str,
+        group_entries: &[(usize, &kova_tools::git::FileStatus)],
+        collapsed: bool,
+        is_tracked_group: bool,
+        cp: &ControlPalette,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> gpui::Stateful<Div> {
+        let _ = self;
+        let count = group_entries.len();
+        let staged_in_group = group_entries
+            .iter()
+            .filter(|(_, e)| CheckState::from_status(e) != CheckState::Unchecked)
+            .count();
+        let all_checked = count > 0 && staged_in_group == count;
+        let some_checked = staged_in_group > 0 && staged_in_group < count;
+        let (box_bg, box_border, glyph) = if all_checked {
+            (cp.primary.background, cp.primary.border, "✓")
+        } else if some_checked {
+            (cp.primary.background, cp.primary.border, "–")
+        } else {
+            (cp.input, cp.border, "")
+        };
+        let indices: Vec<usize> = group_entries.iter().map(|(idx, _)| *idx).collect();
+        let target_stage = !all_checked;
+        let count_label = if count == 1 {
+            "1 file".to_owned()
+        } else {
+            format!("{count} files")
+        };
+        let header_id = if is_tracked_group {
+            "dock-git-group-changes"
+        } else {
+            "dock-git-group-unversioned"
+        };
+        let chk_id = if is_tracked_group {
+            "dock-git-group-chk-changes"
+        } else {
+            "dock-git-group-chk-unversioned"
+        };
+
+        div()
+            .id(header_id)
+            .h(px(24.0))
+            .w_full()
+            .px(px(4.0))
+            .mt(px(2.0))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if is_tracked_group {
+                    this.commit_changes_collapsed = !this.commit_changes_collapsed;
+                } else {
+                    this.commit_unversioned_collapsed = !this.commit_unversioned_collapsed;
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(12.0))
+                    .flex_none()
+                    .text_size(px(10.0))
+                    .text_color(p.text_muted)
+                    .child(if collapsed { "▸" } else { "▾" }),
+            )
+            .child(
+                div()
+                    .id(chk_id)
+                    .size(px(14.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(box_border)
+                    .bg(box_bg)
+                    .text_size(px(9.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(cp.primary.foreground)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        let panel = this.ensure_commit_panel(window, cx);
+                        panel.update(cx, |panel, cx| {
+                            for &row_idx in &indices {
+                                let checked = panel
+                                    .model()
+                                    .check_state(row_idx)
+                                    .is_some_and(|st| st != CheckState::Unchecked);
+                                if checked != target_stage {
+                                    panel.toggle_row(row_idx, cx);
+                                }
+                            }
+                        });
+                    }))
+                    .child(glyph),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .child(count_label),
+            )
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "renders checkbox, status-colored filename, muted parent dir, and inline rollback button"
     )]
     fn render_commit_dock_row(
         idx: usize,
@@ -1301,16 +1473,19 @@ impl WorkspaceShell {
     ) -> gpui::Stateful<Div> {
         let check = CheckState::from_status(entry);
         let kind = entry.display_kind();
-        let kind_color = match kind {
-            ChangeKind::Added | ChangeKind::Untracked => {
-                crate::theme::hsla_from_rgba(theme.gutter().git_added)
-            }
+        let name_color = match kind {
+            ChangeKind::Added => crate::theme::hsla_from_rgba(theme.gutter().git_added),
+            ChangeKind::Untracked => crate::theme::hsla_from_rgba(theme.gutter().git_deleted),
             ChangeKind::Modified | ChangeKind::Renamed => {
                 crate::theme::hsla_from_rgba(theme.gutter().git_modified)
             }
             ChangeKind::Deleted | ChangeKind::Conflicted => {
                 crate::theme::hsla_from_rgba(theme.gutter().git_deleted)
             }
+        };
+        let (file_name, parent_dir) = match entry.path.rsplit_once('/') {
+            Some((dir, file)) => (file.to_owned(), Some(dir.to_owned())),
+            None => (entry.path.clone(), None),
         };
         let rel = entry.path.clone();
         let rollback_rel = entry.path.clone();
@@ -1321,9 +1496,10 @@ impl WorkspaceShell {
         };
         div()
             .id(SharedString::from(format!("dock-git-row-{idx}")))
-            .h(px(24.0))
+            .h(px(23.0))
             .w_full()
-            .px(px(6.0))
+            .pl(px(18.0))
+            .pr(px(4.0))
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -1360,23 +1536,31 @@ impl WorkspaceShell {
             )
             .child(
                 div()
-                    .w(px(10.0))
-                    .flex_none()
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(kind_color)
-                    .child(kind.code().to_string()),
-            )
-            .child(
-                div()
                     .flex_1()
                     .min_w(px(0.0))
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(12.0))
-                    .text_color(p.text_primary)
-                    .child(entry.path.clone()),
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.0))
+                            .text_color(name_color)
+                            .child(file_name),
+                    )
+                    .children(parent_dir.map(|dir| {
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(11.0))
+                            .text_color(p.text_muted)
+                            .child(dir)
+                    })),
             )
             .child(
                 div()
