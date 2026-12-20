@@ -12,14 +12,28 @@ use gpui::{
     IntoElement as _, MouseButton, MouseDownEvent, ParentElement as _, Stateful,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use kova_core::BuildSystemKind;
+use kova_core::{BuildSystemKind, ProjectId, WorktreeId};
 use kova_theme::RgbaColor;
 use kova_tools::git::{GitRepository, WorktreeRole};
 
+use super::finish_menu::FinishActionKind;
 use super::worktree_bar::{WorktreeAccentSlot, WorktreeBarItem, WorktreeHostCommand};
 use super::{Palette, ProjectRailContextMenu, WorkspaceShell, rgb_hex};
 use crate::dock::{ProjectRailEntry, ProjectRailTooltip};
+use crate::document::StatusKind;
 use crate::theme::{KovaTheme, hsla_from_rgba};
+
+/// Floating right-click context menu for a linked worktree row inside the left `PROJECTS` tree.
+#[derive(Debug, Clone)]
+pub(super) struct SidebarWorktreeContextMenu {
+    pub(super) project_root: PathBuf,
+    pub(super) worktree_root: PathBuf,
+    pub(super) branch: String,
+    pub(super) is_active_project: bool,
+    pub(super) project_id: Option<ProjectId>,
+    pub(super) worktree_id: Option<WorktreeId>,
+    pub(super) position: gpui::Point<gpui::Pixels>,
+}
 
 /// Lightweight cached worktree entry for non-active projects expanded in the sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -625,7 +639,16 @@ impl WorkspaceShell {
             .map_or(0, |root| self.worktree_attention_count(root, cx));
         let project_id = item.project_id.clone();
         let worktree_id = item.worktree_id.clone();
-        let right_click_wt_id = item.worktree_id.clone();
+        let ctx_project_id = item.project_id.clone();
+        let ctx_worktree_id = item.worktree_id.clone();
+        let ctx_project_root = self
+            .canonical_project_root()
+            .map_or_else(PathBuf::new, Path::to_path_buf);
+        let ctx_worktree_root = item
+            .root_path
+            .clone()
+            .unwrap_or_else(|| ctx_project_root.clone());
+        let ctx_branch = item.branch.clone();
         let is_main_base = item.is_main_base;
 
         let mut row = div()
@@ -670,11 +693,19 @@ impl WorkspaceShell {
                     }
                     cx.stop_propagation();
                     this.finish_menu.close();
+                    this.worktree_bar.close_item_menu();
                     this.worktree_bar.close_overflow_menu();
-                    this.worktree_bar.toggle_item_menu_at(
-                        right_click_wt_id.clone(),
-                        f32::from(event.position.x),
-                    );
+                    this.project_rail_context_menu = None;
+                    this.sidebar_worktree_menu_bounds.set(None);
+                    this.sidebar_worktree_context_menu = Some(SidebarWorktreeContextMenu {
+                        project_root: ctx_project_root.clone(),
+                        worktree_root: ctx_worktree_root.clone(),
+                        branch: ctx_branch.clone(),
+                        is_active_project: true,
+                        project_id: Some(ctx_project_id.clone()),
+                        worktree_id: Some(ctx_worktree_id.clone()),
+                        position: event.position,
+                    });
                     cx.notify();
                 }),
             );
@@ -781,6 +812,9 @@ impl WorkspaceShell {
         let terminal_attention = self.worktree_attention_count(&wt.root_path, cx);
         let project_root_owned = project_root.to_path_buf();
         let wt_root_owned = wt.root_path.clone();
+        let ctx_project_root = project_root.to_path_buf();
+        let ctx_wt_root = wt.root_path.clone();
+        let ctx_branch = wt.branch.clone();
         let is_main_base = wt.is_main_base;
 
         let mut row = div()
@@ -801,6 +835,30 @@ impl WorkspaceShell {
                     this.pending_worktree_switch = Some(wt_root_owned.clone());
                     this.project_rail.expand_project(&project_root_owned);
                     this.switch_project_from_rail(project_root_owned.clone(), window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    if is_main_base {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    this.finish_menu.close();
+                    this.worktree_bar.close_item_menu();
+                    this.worktree_bar.close_overflow_menu();
+                    this.project_rail_context_menu = None;
+                    this.sidebar_worktree_menu_bounds.set(None);
+                    this.sidebar_worktree_context_menu = Some(SidebarWorktreeContextMenu {
+                        project_root: ctx_project_root.clone(),
+                        worktree_root: ctx_wt_root.clone(),
+                        branch: ctx_branch.clone(),
+                        is_active_project: false,
+                        project_id: None,
+                        worktree_id: None,
+                        position: event.position,
+                    });
+                    cx.notify();
                 }),
             );
 
@@ -851,6 +909,242 @@ impl WorkspaceShell {
             );
         }
         row
+    }
+
+    /// Closes open terminals for a linked worktree and removes/prunes it from Git and disk.
+    pub(super) fn close_and_clean_sidebar_worktree(
+        &mut self,
+        menu: &SidebarWorktreeContextMenu,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.worktree_terminals.remove(&menu.worktree_root);
+        self.worktree_terminal_owners.remove(&menu.worktree_root);
+
+        if menu.is_active_project
+            && let (Some(project_id), Some(worktree_id)) =
+                (menu.project_id.clone(), menu.worktree_id.clone())
+        {
+            self.emit_worktree_command(WorktreeHostCommand::ExecuteFinish {
+                project_id,
+                worktree_id,
+                kind: FinishActionKind::CleanupWorktree,
+                confirm_dirty: true,
+            });
+            self.set_notice(
+                StatusKind::Info,
+                format!("Closing & cleaning worktree '{}'…", menu.branch),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
+        let project_root = menu.project_root.clone();
+        let worktree_root = menu.worktree_root.clone();
+        let branch = menu.branch.clone();
+        self.set_notice(
+            StatusKind::Info,
+            format!("Closing & cleaning worktree '{branch}'…"),
+            cx,
+        );
+        let bg = cx.background_executor().clone();
+        let proj_for_bg = project_root.clone();
+        let wt_for_bg = worktree_root.clone();
+        let task = bg.spawn(async move {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&proj_for_bg)
+                .args(["worktree", "remove", "--force"])
+                .arg(&wt_for_bg)
+                .output();
+            drop(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&proj_for_bg)
+                    .args(["worktree", "prune"])
+                    .output(),
+            );
+            match output {
+                Ok(out) if out.status.success() => Ok(()),
+                Ok(out) => {
+                    let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                    Err(if msg.is_empty() {
+                        "git worktree remove failed".to_owned()
+                    } else {
+                        msg
+                    })
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            drop(this.update(cx, |shell, cx| {
+                match res {
+                    Ok(()) => {
+                        if let Some(list) = shell.sidebar_worktrees_cache.get_mut(&project_root) {
+                            list.retain(|entry| entry.root_path != worktree_root);
+                        }
+                        shell.set_notice(
+                            StatusKind::Info,
+                            format!("Closed & cleaned worktree '{branch}'"),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        shell.set_notice(
+                            StatusKind::Error,
+                            format!("Failed to clean worktree '{branch}': {err}"),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    /// Renders the floating right-click context menu for a linked worktree in the left sidebar.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "renders Switch, Copy Path, Finish, and Close & Clean Worktree items in one popover"
+    )]
+    pub(super) fn render_sidebar_worktree_context_menu_overlay(
+        &self,
+        p: Palette,
+        cx: &Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.sidebar_worktree_context_menu.clone()?;
+        let bounds_cell = self.sidebar_worktree_menu_bounds.clone();
+        let left = f32::from(menu.position.x).max(8.0);
+        let top = f32::from(menu.position.y).max(8.0);
+
+        let switch_menu = menu.clone();
+        let copy_path = menu.worktree_root.display().to_string();
+        let finish_ids = menu
+            .is_active_project
+            .then(|| menu.project_id.clone().zip(menu.worktree_id.clone()))
+            .flatten();
+        let clean_menu = menu.clone();
+
+        let item = |id: &'static str, label: &'static str, danger: bool| {
+            div()
+                .id(id)
+                .w_full()
+                .h(px(26.0))
+                .px(px(10.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .text_size(px(12.0))
+                .text_color(if danger { p.error } else { p.text_primary })
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.hover))
+                .child(label)
+        };
+
+        let mut popup = div()
+            .id("sidebar-worktree-context-menu")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .min_w(px(192.0))
+            .p(px(4.0))
+            .rounded(px(6.0))
+            .bg(p.island)
+            .border_1()
+            .border_color(p.border_island)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                gpui::canvas(
+                    move |bounds, _window, _cx| bounds_cell.set(Some(bounds)),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(
+                item("sidebar-wt-ctx-switch", "Switch to Worktree", false).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        this.sidebar_worktree_context_menu = None;
+                        this.sidebar_worktree_menu_bounds.set(None);
+                        if switch_menu.is_active_project
+                            && let (Some(pid), Some(wid)) = (
+                                switch_menu.project_id.clone(),
+                                switch_menu.worktree_id.clone(),
+                            )
+                        {
+                            this.emit_worktree_command(WorktreeHostCommand::SelectWorktree {
+                                project_id: pid,
+                                worktree_id: wid,
+                            });
+                        } else {
+                            this.pending_worktree_switch = Some(switch_menu.worktree_root.clone());
+                            this.project_rail.expand_project(&switch_menu.project_root);
+                            this.switch_project_from_rail(
+                                switch_menu.project_root.clone(),
+                                window,
+                                cx,
+                            );
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                item("sidebar-wt-ctx-copy", "Copy Path", false).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        this.sidebar_worktree_context_menu = None;
+                        this.sidebar_worktree_menu_bounds.set(None);
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_path.clone()));
+                        this.set_notice(StatusKind::Info, format!("Copied {copy_path}"), cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ),
+            );
+
+        if let Some((pid, wid)) = finish_ids {
+            popup = popup.child(
+                item("sidebar-wt-ctx-finish", "Finish…", false).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        this.sidebar_worktree_context_menu = None;
+                        this.sidebar_worktree_menu_bounds.set(None);
+                        this.emit_worktree_command(WorktreeHostCommand::SelectWorktree {
+                            project_id: pid.clone(),
+                            worktree_id: wid.clone(),
+                        });
+                        this.toggle_finish_menu(cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        popup = popup
+            .child(div().h(px(1.0)).my(px(2.0)).bg(p.border_subtle))
+            .child(
+                item("sidebar-wt-ctx-clean", "Close & Clean Worktree", true).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        this.sidebar_worktree_context_menu = None;
+                        this.sidebar_worktree_menu_bounds.set(None);
+                        this.close_and_clean_sidebar_worktree(&clean_menu, cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            );
+
+        Some(popup.into_any_element())
     }
 }
 

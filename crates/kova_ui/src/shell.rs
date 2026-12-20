@@ -957,6 +957,10 @@ pub struct WorkspaceShell {
     project_rail_context_menu: Option<ProjectRailContextMenu>,
     /// Measured screen bounds of the open Project Rail context menu.
     project_rail_menu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Right-click context menu for linked worktree rows in the left `PROJECTS` sidebar.
+    sidebar_worktree_context_menu: Option<project_sidebar::SidebarWorktreeContextMenu>,
+    /// Measured screen bounds of the open sidebar worktree context menu.
+    sidebar_worktree_menu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Whether the Status Bar active ports popover is open (`KOVA-159`).
     ports_popover_open: bool,
     /// Measured screen bounds of the open Status Bar ports popover (`KOVA-159`).
@@ -1310,6 +1314,8 @@ impl WorkspaceShell {
             run_config_menu_bounds: Rc::new(Cell::new(None)),
             project_rail_context_menu: None,
             project_rail_menu_bounds: Rc::new(Cell::new(None)),
+            sidebar_worktree_context_menu: None,
+            sidebar_worktree_menu_bounds: Rc::new(Cell::new(None)),
             ports_popover_open: false,
             ports_popover_bounds: Rc::new(Cell::new(None)),
             settings_view: None,
@@ -10607,6 +10613,17 @@ impl WorkspaceShell {
                 cx.notify();
             }
         }
+        if self.sidebar_worktree_context_menu.is_some() {
+            let inside = self
+                .sidebar_worktree_menu_bounds
+                .get()
+                .is_some_and(|b| b.contains(&event.position));
+            if !inside {
+                self.sidebar_worktree_context_menu = None;
+                self.sidebar_worktree_menu_bounds.set(None);
+                cx.notify();
+            }
+        }
         if self.tab_bar_run_widget.is_dropdown_open() {
             let inside = self
                 .run_config_menu_bounds
@@ -12009,6 +12026,7 @@ impl WorkspaceShell {
         };
         let root = root
             .children(self.render_project_rail_context_menu_overlay(p, cx))
+            .children(self.render_sidebar_worktree_context_menu_overlay(p, cx))
             .children(self.render_ports_popover_overlay(p, cx));
         let root = match self.render_evaluate_overlay(p, cx) {
             Some(overlay) => root.child(overlay),
