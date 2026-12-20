@@ -938,6 +938,9 @@ pub struct WorkspaceShell {
     /// 3-state display mode (`Collapsed` | `Split` | `Maximized`) for the right terminal panel
     /// (`KOVA-122`).
     terminal_panel_state: TerminalPanelState,
+    /// When `true`, maximizes the center code editor over both the left project tree and the right
+    /// terminal panel (keeping only the far-left `PROJECTS` sidebar visible).
+    editor_maximized: bool,
     /// User-dragged width of the right terminal panel in `Split` mode (`300 px ..= 70% viewport`,
     /// `KOVA-122`).
     right_terminal_width_px: f32,
@@ -1305,6 +1308,7 @@ impl WorkspaceShell {
                 model
             },
             terminal_panel_state: TerminalPanelState::default(),
+            editor_maximized: false,
             right_terminal_width_px: mini_herdr::RIGHT_TERMINAL_DEFAULT_WIDTH_PX,
             mini_herdr_host_sink: None,
             batch_review: crate::git::BatchReviewStore::new(),
@@ -9848,8 +9852,21 @@ impl WorkspaceShell {
             .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(p.border_subtle))
     }
 
+    /// Toggles maximized mode for the center code editor (hiding left project tree & right terminal).
+    pub fn toggle_editor_maximized(&mut self, cx: &mut Context<'_, Self>) {
+        self.editor_maximized = !self.editor_maximized;
+        if self.editor_maximized {
+            self.terminal_panel_state.unmaximize_for_editor();
+        }
+        cx.notify();
+    }
+
     /// Renders Row 1 of the editor header (`34 px`, `#232529`, `UI Spec §3 & §4.4`):
     /// flat open tabs on the left and the pinned compact Run/Debug widget on the right.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "renders editor tab strip, double-click spacer, Run/Debug widget, and maximize button"
+    )]
     fn render_tab_bar(
         &self,
         pane_id: PaneId,
@@ -9866,6 +9883,81 @@ impl WorkspaceShell {
 
         let run_widget =
             (pane_id == self.active_pane).then(|| self.render_tab_bar_run_widget(pane_id, p, cx));
+        let is_maximized = self.editor_maximized;
+        let icon_color = if is_maximized {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        let maximize_icon =
+            crate::dock::project_icons::vector_icon(14.0, 14.0, move |ox, oy, window| {
+                if is_maximized {
+                    crate::dock::project_icons::stroke_segments(
+                        window,
+                        1.5,
+                        icon_color,
+                        &[
+                            &[(1.5, 12.5), (5.5, 8.5)],
+                            &[(2.5, 8.5), (5.5, 8.5), (5.5, 11.5)],
+                            &[(12.5, 1.5), (8.5, 5.5)],
+                            &[(8.5, 2.5), (8.5, 5.5), (11.5, 5.5)],
+                        ],
+                        ox,
+                        oy,
+                    );
+                } else {
+                    crate::dock::project_icons::stroke_segments(
+                        window,
+                        1.5,
+                        icon_color,
+                        &[
+                            &[(8.2, 5.8), (12.2, 1.8)],
+                            &[(8.8, 1.8), (12.2, 1.8), (12.2, 5.2)],
+                            &[(5.8, 8.2), (1.8, 12.2)],
+                            &[(1.8, 8.8), (1.8, 12.2), (5.2, 12.2)],
+                        ],
+                        ox,
+                        oy,
+                    );
+                }
+            });
+        let maximize_btn = div()
+            .id(SharedString::from(format!(
+                "editor-toggle-maximize-{}",
+                pane_id.0
+            )))
+            .w(px(26.0))
+            .h(px(24.0))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.hover))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
+                this.toggle_editor_maximized(cx);
+            }))
+            .child(maximize_icon);
+
+        let spacer = div()
+            .id(SharedString::from(format!(
+                "tab-strip-spacer-{}",
+                pane_id.0
+            )))
+            .flex_1()
+            .min_w(px(16.0))
+            .h_full()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, event: &ClickEvent, _window, cx| {
+                if event.click_count() >= 2 {
+                    cx.stop_propagation();
+                    this.toggle_editor_maximized(cx);
+                }
+            }));
 
         div()
             .h(px(TAB_BAR_HEIGHT_PX))
@@ -9886,7 +9978,8 @@ impl WorkspaceShell {
                     .flex_1()
                     .min_w(px(0.0))
                     .overflow_x_scroll()
-                    .children(tabs),
+                    .children(tabs)
+                    .child(spacer),
             )
             .child(
                 div()
@@ -9895,7 +9988,8 @@ impl WorkspaceShell {
                     .items_center()
                     .gap(px(4.0))
                     .pr(px(8.0))
-                    .children(run_widget),
+                    .children(run_widget)
+                    .child(maximize_btn),
             )
     }
 
@@ -10450,7 +10544,10 @@ impl WorkspaceShell {
                 ));
             }
         }
-        if self.terminal_panel_state.mode() != TerminalPanelMode::Maximized
+        let terminal_maximized = self.terminal_panel_state.mode() == TerminalPanelMode::Maximized;
+        let editor_maximized = self.editor_maximized && !terminal_maximized;
+        if !terminal_maximized
+            && !editor_maximized
             && let Some(left) = self.render_left_dock(p, cx)
         {
             row = row.child(left).child(Self::splitter(
@@ -10461,25 +10558,27 @@ impl WorkspaceShell {
                 cx,
             ));
         }
-        if self.terminal_panel_state.mode() == TerminalPanelMode::Maximized {
+        if terminal_maximized {
             if let Some(right) = self.render_mini_herdr_panel(p, cx) {
                 row = row.child(right);
             }
         } else {
             row = row.child(center);
-            let right_panel = self
-                .render_mini_herdr_panel(p, cx)
-                .or_else(|| self.render_right_dock(p, cx));
-            if let Some(right) = right_panel {
-                row = row
-                    .child(Self::splitter(
-                        "right-splitter",
-                        true,
-                        DragTarget::RightDock,
-                        gap,
-                        cx,
-                    ))
-                    .child(right);
+            if !editor_maximized {
+                let right_panel = self
+                    .render_mini_herdr_panel(p, cx)
+                    .or_else(|| self.render_right_dock(p, cx));
+                if let Some(right) = right_panel {
+                    row = row
+                        .child(Self::splitter(
+                            "right-splitter",
+                            true,
+                            DragTarget::RightDock,
+                            gap,
+                            cx,
+                        ))
+                        .child(right);
+                }
             }
         }
         row
