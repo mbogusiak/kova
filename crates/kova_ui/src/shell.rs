@@ -559,6 +559,8 @@ struct PaneState {
     merge_views: HashMap<TabId, (Entity<MergeResolverView>, Subscription)>,
     /// Maven / Gradle `BuildTools` tabs hosted in this center pane (`KOVA-096`).
     build_tools_tabs: HashSet<TabId>,
+    /// Database table / query result tabs hosted directly in this center pane.
+    db_result_tabs: HashMap<TabId, u64>,
 }
 
 impl PaneState {
@@ -572,6 +574,7 @@ impl PaneState {
             diff_views: HashMap::new(),
             merge_views: HashMap::new(),
             build_tools_tabs: HashSet::new(),
+            db_result_tabs: HashMap::new(),
         }
     }
 
@@ -613,6 +616,7 @@ impl PaneState {
         self.diff_views.remove(&tab);
         self.merge_views.remove(&tab);
         self.build_tools_tabs.remove(&tab);
+        self.db_result_tabs.remove(&tab);
     }
 }
 
@@ -3896,13 +3900,18 @@ impl WorkspaceShell {
         self.close_hover_doc(cx);
         self.close_parameter_info(cx);
         self.close_context_menu(cx);
-        let path = if let Some(state) = self.panes.get_mut(&pane) {
+        let (path, db_query_id) = if let Some(state) = self.panes.get_mut(&pane) {
             state.tabs.select_tab(tab);
-            state.tabs.active_tab().and_then(|t| t.path.clone())
+            (
+                state.tabs.active_tab().and_then(|t| t.path.clone()),
+                state.db_result_tabs.get(&tab).copied(),
+            )
         } else {
-            None
+            (None, None)
         };
-        if let Some(path) = path {
+        if let Some(qid) = db_query_id {
+            self.db_results.select_tab(qid);
+        } else if let Some(path) = path {
             self.record_recent_file(&path);
             if self.always_select_opened_file && self.project_tree.reveal_path(&path) {
                 self.project_scroll
@@ -3927,8 +3936,12 @@ impl WorkspaceShell {
         let Some(state) = self.panes.get_mut(&pane) else {
             return;
         };
+        let closed_db_query = state.db_result_tabs.get(&tab).copied();
         state.remove_tab_state(tab);
         let now_empty = state.tabs.tab_count() == 0;
+        if let Some(qid) = closed_db_query {
+            self.db_results.close_tab(qid);
+        }
 
         if now_empty && self.split_tree.close(pane) {
             self.panes.remove(&pane);
@@ -6227,9 +6240,12 @@ impl WorkspaceShell {
             ..
         } = cmd
         {
-            self.db_results
-                .begin_jump_to_data_loading(source_id.clone(), schema.as_deref(), table);
-            self.show_bottom_tab(BottomTab::DatabaseResults, window, cx);
+            let (query_id, title) = self.db_results.begin_jump_to_data_loading(
+                source_id.clone(),
+                schema.as_deref(),
+                table,
+            );
+            self.open_or_update_db_result_editor_tab(source_id, &title, query_id, window, cx);
         }
         let missing_notice = match &cmd {
             DatabaseCommand::JumpToData { table, limit, .. } => Some(format!(
@@ -7913,8 +7929,10 @@ impl WorkspaceShell {
             && ((self.dock_layout.focused == FocusedRegion::ProjectDock
                 && self.dock_layout.left_open == Some(DockToolId::Database)
                 && self.handle_database_key(keystroke, window, cx))
-                || (self.dock_layout.focused == FocusedRegion::BottomPanel
-                    && self.dock_layout.bottom_open == Some(DockToolId::DatabaseResults)
+                || (((self.dock_layout.focused == FocusedRegion::BottomPanel
+                    && self.dock_layout.bottom_open == Some(DockToolId::DatabaseResults))
+                    || (self.dock_layout.focused == FocusedRegion::EditorPane(self.active_pane)
+                        && self.active_db_result_tab_query_id().is_some()))
                     && self.handle_db_grid_key(keystroke, window, cx)))
         {
             cx.stop_propagation();
@@ -9639,7 +9657,9 @@ impl WorkspaceShell {
                 cx,
             ))
         } else if active_tab.is_some()
-            && !active_tab_id.is_some_and(|tab_id| pane.build_tools_tabs.contains(&tab_id))
+            && !active_tab_id.is_some_and(|tab_id| {
+                pane.build_tools_tabs.contains(&tab_id) || pane.db_result_tabs.contains_key(&tab_id)
+            })
         {
             Some(self.render_editor_breadcrumbs_bar(pane_id, pane, p, cx))
         } else {
@@ -9649,6 +9669,10 @@ impl WorkspaceShell {
         let content: AnyElement =
             if active_tab_id.is_some_and(|tab_id| pane.build_tools_tabs.contains(&tab_id)) {
                 self.render_build_tools_view(p, cx)
+            } else if let Some(query_id) =
+                active_tab_id.and_then(|tab_id| pane.db_result_tabs.get(&tab_id).copied())
+            {
+                self.render_db_result_editor_body(pane_id, query_id, cx)
             } else if let Some(view) = Self::render_git_view(pane) {
                 view
             } else {
@@ -9779,11 +9803,16 @@ impl WorkspaceShell {
                 .text_size(px(10.0))
                 .child("RO")
         });
-        let tab_icon = if tab
-            .path
-            .as_deref()
-            .and_then(|path| path.file_name().and_then(|name| name.to_str()))
-            .is_some_and(|name| file_icon_kind_for(name) == FileIconKind::Sql)
+        let is_db_result_tab = self
+            .panes
+            .get(&pane_id)
+            .is_some_and(|st| st.db_result_tabs.contains_key(&tab_id));
+        let tab_icon = if is_db_result_tab
+            || tab
+                .path
+                .as_deref()
+                .and_then(|path| path.file_name().and_then(|name| name.to_str()))
+                .is_some_and(|name| file_icon_kind_for(name) == FileIconKind::Sql)
         {
             let icon_palette = ProjectIconPalette::from_theme(cx.global::<KovaTheme>());
             render_file_icon(FileIconKind::Sql, &icon_palette, false)

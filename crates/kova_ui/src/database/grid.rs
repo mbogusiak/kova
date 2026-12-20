@@ -2071,13 +2071,14 @@ impl DatabaseResultsModel {
         id
     }
 
-    /// Marks an optimistic loading tab when `JumpToData` is dispatched before host reply.
+    /// Marks an optimistic loading tab when `JumpToData` is dispatched before host reply,
+    /// returning `(query_id, title)` so the shell can host the table in a center editor tab.
     pub fn begin_jump_to_data_loading(
         &mut self,
         source_id: DataSourceId,
         schema: Option<&str>,
         table: &str,
-    ) {
+    ) -> (u64, String) {
         let query_id = self.alloc_local_query_id();
         let title = match schema.filter(|s| !s.is_empty()) {
             Some(s) => format!("{s}.{table}"),
@@ -2088,8 +2089,8 @@ impl DatabaseResultsModel {
             query_id,
             console_id: None,
             worktree_id: None,
-            title,
-            pinned: false,
+            title: title.clone(),
+            pinned: true,
             source_id,
             source_name,
             engine: DbEngine::PostgreSql,
@@ -2102,6 +2103,7 @@ impl DatabaseResultsModel {
                 cancellable: false,
             },
         });
+        (query_id, title)
     }
 
     /// Returns `true` when this results model already tracks `query_id`.
@@ -2271,6 +2273,19 @@ impl DatabaseResultsModel {
             self.active_tab_id = Some(new_id);
             return;
         }
+        // Match an existing standalone table tab (`JumpToData`) for the same `(source_id, title)`
+        // so host `QueryStarted` replaces the synthetic loading slot without clobbering other tables.
+        if tab.console_id.is_none()
+            && let Some(existing) = self.tabs.iter_mut().find(|t| {
+                t.console_id.is_none() && t.source_id == tab.source_id && t.title == tab.title
+            })
+        {
+            let pinned = existing.pinned;
+            *existing = tab;
+            existing.pinned = pinned;
+            self.active_tab_id = Some(new_id);
+            return;
+        }
         // Reuse the active tab if unpinned (otherwise the first unpinned non-synthetic tab).
         if let Some(active_id) = self.active_tab_id
             && let Some(pos) = self
@@ -2289,6 +2304,21 @@ impl DatabaseResultsModel {
         }
         self.tabs.push(tab);
         self.active_tab_id = Some(new_id);
+    }
+
+    /// Looks up a result tab by `query_id`.
+    #[must_use]
+    pub fn tab(&self, query_id: u64) -> Option<&ResultTabState> {
+        self.tabs.iter().find(|t| t.query_id == query_id)
+    }
+
+    /// Returns the [`DataGridState`] for `query_id` if that tab holds row data.
+    #[must_use]
+    pub fn grid_for(&self, query_id: u64) -> Option<&DataGridState> {
+        match &self.tab(query_id)?.outcome {
+            QueryOutcome::Rows(grid) => Some(grid),
+            _ => None,
+        }
     }
 
     /// Returns the currently selected result tab.
@@ -2908,17 +2938,45 @@ pub fn render_database_results_panel(
             .into_any_element();
     };
 
-    let content: AnyElement = match &active_tab.outcome {
+    let content = render_database_result_tab_content(
+        active_tab,
+        export_menu_open,
+        theme,
+        on_action,
+        render_rows_fn,
+    );
+
+    div()
+        .flex_1()
+        .size_full()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .bg(surface_island)
+        .child(tab_strip)
+        .child(div().h(px(1.0)).w_full().flex_none().bg(border_subtle))
+        .child(content)
+        .into_any_element()
+}
+
+/// Renders a single [`ResultTabState`] body (toolbar + virtualized grid / status / error)
+/// without an inner result tab strip, suitable for hosting directly inside a center editor tab.
+#[must_use]
+pub fn render_database_result_tab_content(
+    tab: &ResultTabState,
+    export_menu_open: bool,
+    theme: &KovaTheme,
+    on_action: &DataGridActionHandler,
+    render_rows_fn: RenderVisibleRowsFn<'_>,
+) -> AnyElement {
+    let palette = ControlPalette::from_theme(theme);
+    let surface_editor = hsla_from_rgba(theme.surfaces().editor);
+    let content: AnyElement = match &tab.outcome {
         QueryOutcome::Loading {
             started_at_ms: _,
             cancellable,
-        } => render_loading_view(
-            active_tab.query_id,
-            &active_tab.title,
-            *cancellable,
-            &palette,
-            on_action,
-        ),
+        } => render_loading_view(tab.query_id, &tab.title, *cancellable, &palette, on_action),
         QueryOutcome::StatementOk {
             affected_rows,
             execution_ms,
@@ -2936,8 +2994,8 @@ pub fn render_database_results_panel(
             render_sql_error_view(err_state, theme, &palette, on_action)
         }
         QueryOutcome::Rows(grid) => render_grid_workspace(
-            active_tab.query_id,
-            active_tab.is_explain,
+            tab.query_id,
+            tab.is_explain,
             grid,
             export_menu_open,
             theme,
@@ -2946,7 +3004,6 @@ pub fn render_database_results_panel(
             render_rows_fn,
         ),
     };
-
     div()
         .flex_1()
         .size_full()
@@ -2954,9 +3011,7 @@ pub fn render_database_results_panel(
         .min_w(px(0.0))
         .flex()
         .flex_col()
-        .bg(surface_island)
-        .child(tab_strip)
-        .child(div().h(px(1.0)).w_full().flex_none().bg(border_subtle))
+        .bg(surface_editor)
         .child(content)
         .into_any_element()
 }

@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, ClipboardItem, Context, IntoElement as _, ParentElement as _, ScrollStrategy,
-    Styled as _, Window, div, px, uniform_list,
+    SharedString, Styled as _, Window, div, px, uniform_list,
 };
 
 use super::{DragState, DragTarget, Palette, WorkspaceShell};
@@ -20,13 +20,13 @@ use crate::database::export::{
 };
 use crate::database::grid::{
     DataGridAction, DataGridActionHandler, GRID_COL_DEFAULT_WIDTH_PX,
-    render_database_results_panel, render_grid_row,
+    render_database_result_tab_content, render_database_results_panel, render_grid_row,
 };
 use crate::database::{
-    DatabaseCommand, DatabaseEvent, DatabaseResultsModel, Editability, EnvironmentTag, FilterMode,
-    QueryOutcome,
+    DataSourceId, DatabaseCommand, DatabaseEvent, DatabaseResultsModel, Editability,
+    EnvironmentTag, FilterMode, QueryOutcome,
 };
-use crate::dock::{DockToolId, FocusedRegion, ProblemEntry, ProblemSeverity};
+use crate::dock::{DockToolId, FocusedRegion, PaneId, ProblemEntry, ProblemSeverity};
 use crate::document::StatusKind;
 use crate::theme::KovaTheme;
 
@@ -48,6 +48,58 @@ impl WorkspaceShell {
         }
     }
 
+    /// Returns the `query_id` if the active tab in the active center editor pane is a hosted DB table view.
+    #[must_use]
+    pub(super) fn active_db_result_tab_query_id(&self) -> Option<u64> {
+        let pane = self.panes.get(&self.active_pane)?;
+        let tab_id = pane.tabs.active_tab_id()?;
+        pane.db_result_tabs.get(&tab_id).copied()
+    }
+
+    /// Returns `true` when `query_id` is hosted inside any center editor pane tab.
+    #[must_use]
+    pub(super) fn is_db_query_in_editor_tab(&self, query_id: u64) -> bool {
+        self.panes
+            .values()
+            .any(|pane| pane.db_result_tabs.values().any(|&qid| qid == query_id))
+    }
+
+    /// Opens or focuses a center editor tab displaying a database table / query result set.
+    pub(super) fn open_or_update_db_result_editor_tab(
+        &mut self,
+        source_id: &DataSourceId,
+        title: &str,
+        query_id: u64,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let path = PathBuf::from(format!("<db-table>/{}/{title}", source_id.0));
+        let existing_pane = self.panes.iter().find_map(|(&pane_id, pane)| {
+            pane.tabs.find_by_path(&path).map(|tab| (pane_id, tab.id))
+        });
+
+        let target_pane = if let Some((pane_id, tab_id)) = existing_pane {
+            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                pane.tabs.select_tab(tab_id);
+                pane.db_result_tabs.insert(tab_id, query_id);
+            }
+            pane_id
+        } else {
+            let pane_id = self.active_pane;
+            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                let tab_id = pane
+                    .tabs
+                    .open_or_focus(Some(path.as_path()), title.to_owned(), "SQL");
+                pane.db_result_tabs.insert(tab_id, query_id);
+            }
+            pane_id
+        };
+
+        self.db_results.select_tab(query_id);
+        self.set_active_pane(target_pane, cx);
+        self.focus_active_editor(window, cx);
+    }
+
     /// Applies an asynchronous result/DML [`DatabaseEvent`] from the database host,
     /// routing to the owning worktree snapshot when the event targets an inactive worktree (`KOVA-109`).
     pub(super) fn apply_db_results_event(
@@ -66,10 +118,31 @@ impl WorkspaceShell {
             return;
         }
 
+        let standalone_table_started = match &event {
+            DatabaseEvent::QueryStarted {
+                query_id,
+                console_id: None,
+                tab_title,
+                source_id,
+                ..
+            } => Some((source_id.clone(), tab_title.clone(), *query_id)),
+            _ => None,
+        };
+        let event_query_id = match &event {
+            DatabaseEvent::QueryStarted { query_id, .. }
+            | DatabaseEvent::QuerySucceeded { query_id, .. }
+            | DatabaseEvent::StatementExecuted { query_id, .. }
+            | DatabaseEvent::QueryFailed { query_id, .. }
+            | DatabaseEvent::QueryCancelled { query_id, .. }
+            | DatabaseEvent::DmlBatchFinished { query_id, .. } => Some(*query_id),
+            _ => None,
+        };
         let should_open_panel = matches!(
             event,
-            DatabaseEvent::QueryStarted { .. }
-                | DatabaseEvent::QuerySucceeded { .. }
+            DatabaseEvent::QueryStarted {
+                console_id: Some(_),
+                ..
+            } | DatabaseEvent::QuerySucceeded { .. }
                 | DatabaseEvent::StatementExecuted { .. }
                 | DatabaseEvent::QueryFailed { .. }
         );
@@ -91,7 +164,11 @@ impl WorkspaceShell {
         }
 
         self.db_results.apply_event(event);
-        if should_open_panel {
+        if let Some((source_id, tab_title, query_id)) = standalone_table_started {
+            self.open_or_update_db_result_editor_tab(&source_id, &tab_title, query_id, window, cx);
+        } else if should_open_panel
+            && !event_query_id.is_some_and(|qid| self.is_db_query_in_editor_tab(qid))
+        {
             self.dock_layout.bottom_open = Some(DockToolId::DatabaseResults);
             if self.dock_layout.focused != FocusedRegion::BottomPanel {
                 let _ = window;
@@ -191,9 +268,88 @@ impl WorkspaceShell {
 
     fn db_grid_handler(cx: &Context<'_, Self>) -> DataGridActionHandler {
         let listener = cx.listener(|this, action: &DataGridAction, window, cx| {
+            this.dock_layout.focus(FocusedRegion::BottomPanel);
             this.handle_db_grid_action(action, window, cx);
         });
         Rc::new(move |action, window, cx| listener(&action, window, cx))
+    }
+
+    fn db_editor_grid_handler(
+        pane_id: PaneId,
+        query_id: u64,
+        cx: &Context<'_, Self>,
+    ) -> DataGridActionHandler {
+        let listener = cx.listener(move |this, action: &DataGridAction, window, cx| {
+            this.set_active_pane(pane_id, cx);
+            this.dock_layout.focus(FocusedRegion::EditorPane(pane_id));
+            this.db_results.select_tab(query_id);
+            this.handle_db_grid_action(action, window, cx);
+        });
+        Rc::new(move |action, window, cx| listener(&action, window, cx))
+    }
+
+    /// Renders a standalone DB table / result set directly inside a center editor tab.
+    pub(super) fn render_db_result_editor_body(
+        &self,
+        pane_id: PaneId,
+        query_id: u64,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let theme = cx.global::<KovaTheme>();
+        let Some(tab) = self.db_results.tab(query_id) else {
+            return div()
+                .flex_1()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .child("Loading table data…")
+                .into_any_element();
+        };
+        let handler = Self::db_editor_grid_handler(pane_id, query_id, cx);
+        let scroll = self.db_grid_scroll.clone();
+        let list_id = SharedString::from(format!("editor-db-grid-{}-{}", pane_id.0, query_id));
+        render_database_result_tab_content(
+            tab,
+            self.db_export_menu_open,
+            theme,
+            &handler,
+            &|row_count| {
+                uniform_list(
+                    list_id.clone(),
+                    row_count,
+                    cx.processor(move |this, range: Range<usize>, _window, cx| {
+                        this.render_db_grid_rows_for(pane_id, query_id, range, cx)
+                    }),
+                )
+                .track_scroll(scroll.clone())
+                .flex_1()
+                .w_full()
+                .min_h(px(0.0))
+                .into_any_element()
+            },
+        )
+    }
+
+    fn render_db_grid_rows_for(
+        &mut self,
+        pane_id: PaneId,
+        query_id: u64,
+        range: Range<usize>,
+        cx: &mut Context<'_, Self>,
+    ) -> Vec<AnyElement> {
+        let theme = cx.global::<KovaTheme>().clone();
+        let handler = Self::db_editor_grid_handler(pane_id, query_id, cx);
+        let Some(grid) = self.db_results.grid_for(query_id) else {
+            return Vec::new();
+        };
+        let total = grid.visible_rows.len();
+        let end = range.end.min(total);
+        let start = range.start.min(end);
+        (start..end)
+            .map(|vis_row| render_grid_row(vis_row, grid, &theme, &handler))
+            .collect()
     }
 
     /// Renders the `Database Results` bottom panel body with virtualized `uniform_list`.
@@ -250,7 +406,6 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.dock_layout.focus(FocusedRegion::BottomPanel);
         match *action {
             DataGridAction::SelectTab(qid) => {
                 self.db_export_menu_open = false;
@@ -737,8 +892,17 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        if self.dock_layout.bottom_open != Some(DockToolId::DatabaseResults) {
+        let in_bottom = self.dock_layout.bottom_open == Some(DockToolId::DatabaseResults)
+            && self.dock_layout.focused == FocusedRegion::BottomPanel;
+        let in_editor = self.dock_layout.focused == FocusedRegion::EditorPane(self.active_pane)
+            && self.active_db_result_tab_query_id().is_some();
+        if !in_bottom && !in_editor {
             return false;
+        }
+        if let Some(qid) = self.active_db_result_tab_query_id()
+            && in_editor
+        {
+            self.db_results.select_tab(qid);
         }
         let mods = &keystroke.modifiers;
         let key = keystroke.key.as_str();
