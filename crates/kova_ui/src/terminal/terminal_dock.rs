@@ -360,6 +360,7 @@ pub struct TerminalDock {
     focus_handle: FocusHandle,
     renaming: Option<(TerminalTabId, String)>,
     context_menu: Option<TerminalTabId>,
+    new_tab_menu_open: bool,
     is_maximized: bool,
 }
 
@@ -512,6 +513,7 @@ impl TerminalDock {
             focus_handle: cx.focus_handle(),
             renaming: None,
             context_menu: None,
+            new_tab_menu_open: false,
             is_maximized: false,
         };
         if let Some(saved) = restored {
@@ -674,10 +676,31 @@ impl TerminalDock {
 
     /// Opens a new tab and focuses it (`Cmd+T`).
     pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.new_tab_with_command(None, None, window, cx);
+    }
+
+    /// Opens a new terminal tab with an optional custom title and startup command (e.g. `claude`,
+    /// `codex`, `agy`) and focuses it.
+    pub fn new_tab_with_command(
+        &mut self,
+        title: Option<&str>,
+        startup_command: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.renaming = None;
         self.context_menu = None;
-        self.spawn_tab(cx);
+        self.new_tab_menu_open = false;
+        let id = self.spawn_tab(cx);
+        if let Some(name) = title {
+            self.tabs.rename(id, name);
+        }
         self.persist_tabs();
+        if let Some(cmd) = startup_command
+            && let Some((view, _)) = self.views.get(&id)
+        {
+            let _ = view.read(cx).write_text(cmd);
+        }
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -959,6 +982,97 @@ impl TerminalDock {
             )
     }
 
+    fn render_new_tab_menu(
+        text_primary: gpui::Hsla,
+        text_muted: gpui::Hsla,
+        hover: gpui::Hsla,
+        cx: &Context<'_, Self>,
+    ) -> impl IntoElement {
+        let theme = cx.global::<KovaTheme>();
+        let elevated_bg = hsla_from_rgba(theme.surfaces().elevated);
+        let border_strong = hsla_from_rgba(theme.borders().strong);
+
+        let item = |id: &'static str,
+                    glyph: &'static str,
+                    label: &'static str,
+                    title: Option<&'static str>,
+                    cmd: Option<&'static str>| {
+            div()
+                .id(id)
+                .px(px(10.0))
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(px(12.0))
+                .text_color(text_primary)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |dock, _, window, cx| {
+                        cx.stop_propagation();
+                        dock.new_tab_with_command(title, cmd, window, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(16.0))
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .text_color(text_muted)
+                        .child(glyph),
+                )
+                .child(label)
+        };
+
+        div()
+            .id("terminal-new-tab-menu")
+            .absolute()
+            .top(px(TERMINAL_TAB_STRIP_HEIGHT_PX + 2.0))
+            .left(px(8.0))
+            .min_w(px(164.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(elevated_bg)
+            .border_1()
+            .border_color(border_strong)
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(item(
+                "terminal-new-menu-shell",
+                ">_",
+                "Terminal",
+                None,
+                None,
+            ))
+            .child(item(
+                "terminal-new-menu-claude",
+                "✦",
+                "Claude",
+                Some("Claude"),
+                Some("claude\n"),
+            ))
+            .child(item(
+                "terminal-new-menu-codex",
+                "◈",
+                "Codex",
+                Some("Codex"),
+                Some("codex\n"),
+            ))
+            .child(item(
+                "terminal-new-menu-antigravity",
+                "◇",
+                "Antigravity",
+                Some("Antigravity"),
+                Some("agy\n"),
+            ))
+    }
+
     fn render_tab_context_menu(
         menu_tab_id: TerminalTabId,
         text_primary: gpui::Hsla,
@@ -1028,6 +1142,10 @@ impl TerminalDock {
 }
 
 impl Render for TerminalDock {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "renders terminal tab strip, + menu button, body, and floating menus"
+    )]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let theme = cx.global::<KovaTheme>();
         let text_primary = hsla_from_rgba(theme.text().primary);
@@ -1052,10 +1170,22 @@ impl Render for TerminalDock {
             .flex()
             .items_center()
             .text_size(px(14.0))
-            .text_color(text_muted)
+            .text_color(if self.new_tab_menu_open {
+                text_primary
+            } else {
+                text_muted
+            })
             .cursor_pointer()
             .hover(|s| s.text_color(text_primary).bg(hover))
-            .on_click(cx.listener(|dock, _: &ClickEvent, window, cx| dock.new_tab(window, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|dock, _, _, cx| {
+                    cx.stop_propagation();
+                    dock.context_menu = None;
+                    dock.new_tab_menu_open = !dock.new_tab_menu_open;
+                    cx.notify();
+                }),
+            )
             .child("+");
 
         let spacer = div()
@@ -1088,6 +1218,9 @@ impl Render for TerminalDock {
         let context_menu = self.context_menu.map(|menu_tab_id| {
             Self::render_tab_context_menu(menu_tab_id, text_primary, text_muted, hover, cx)
         });
+        let new_tab_menu = self
+            .new_tab_menu_open
+            .then(|| Self::render_new_tab_menu(text_primary, text_muted, hover, cx));
 
         div()
             .id("terminal-dock")
@@ -1098,7 +1231,9 @@ impl Render for TerminalDock {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|dock, _, _, cx| {
-                    if dock.context_menu.take().is_some() {
+                    let closed_ctx = dock.context_menu.take().is_some();
+                    let closed_new = std::mem::take(&mut dock.new_tab_menu_open);
+                    if closed_ctx || closed_new {
                         cx.notify();
                     }
                 }),
@@ -1127,6 +1262,7 @@ impl Render for TerminalDock {
             )
             .children(body)
             .children(context_menu)
+            .children(new_tab_menu)
     }
 }
 
