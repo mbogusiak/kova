@@ -143,6 +143,12 @@ impl DiffSource {
         matches!(self, Self::LocalChanges { .. })
     }
 
+    /// Whether hunks support directional apply controls (`»` Left→Right / `«` Right→Left).
+    #[must_use]
+    pub const fn can_transfer_hunks(&self) -> bool {
+        matches!(self, Self::LocalChanges { .. } | Self::Staged { .. })
+    }
+
     /// Stable tab key of this diff (`kova-diff://…`), unique per source.
     #[must_use]
     pub fn tab_key(&self) -> String {
@@ -715,9 +721,37 @@ impl DiffViewerView {
         }
     }
 
-    /// Asks the shell to revert a specific hunk (`»` transfer from HEAD to Working Tree).
+    /// Asks the shell to revert a specific hunk (`»` transfer from left to right).
+    ///
+    /// For `LocalChanges` (`Index ↔ Working Tree`) this replaces the right-side working-tree hunk
+    /// with the left-side index version. For `Staged` (`HEAD ↔ Index`) this unstages that hunk
+    /// back to `HEAD`.
     pub fn request_revert_hunk(&mut self, hunk: usize, cx: &mut Context<'_, Self>) {
-        if !self.model.source().is_writable() || hunk >= self.model.hunk_count() {
+        if !self.model.source().can_transfer_hunks() || hunk >= self.model.hunk_count() {
+            return;
+        }
+        if matches!(self.model.source(), DiffSource::Staged { .. }) {
+            let Some(repo) = self.repo.clone() else {
+                return;
+            };
+            let path = self.model.source().path().to_owned();
+            let job_path = path.clone();
+            let job = cx
+                .background_executor()
+                .spawn(async move { repo.unstage_hunk(&job_path, hunk) });
+            self.task = Some(cx.spawn(async move |this, cx| {
+                let result = job.await;
+                let _ignored = this.update(cx, |view, cx| {
+                    match result {
+                        Ok(()) => {
+                            cx.emit(DiffViewerEvent::HunkReverted(path));
+                            view.reload(cx);
+                        }
+                        Err(err) => view.model.set_error(err.to_string()),
+                    }
+                    cx.notify();
+                });
+            }));
             return;
         }
         cx.emit(DiffViewerEvent::RevertRequested {
@@ -1084,27 +1118,31 @@ impl DiffViewerView {
         if let Some(review_controls) = self.render_toolbar_review_controls(cp, cx) {
             bar = bar.child(review_controls);
         }
-        if model.source().is_writable() {
-            let variant = if model.can_modify_active_hunk() {
+        if model.source().can_transfer_hunks() {
+            let has_hunk = model.active_hunk().is_some() && !model.is_loading();
+            let variant = if has_hunk {
                 PluginVariant::Primary
             } else {
                 PluginVariant::Muted
             };
-            bar = bar
-                .child(
-                    Button::ghost("Accept Hunk", variant)
+            bar = bar.child(
+                Button::ghost("» Apply Left", variant)
+                    .render("diff-revert-hunk", cp)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Some(hunk) = this.model.active_hunk() {
+                            this.request_revert_hunk(hunk, cx);
+                        }
+                    })),
+            );
+            if model.source().is_writable() {
+                bar = bar.child(
+                    Button::ghost("« Apply Right", variant)
                         .render("diff-stage-hunk", cp)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.stage_active_hunk(cx);
                         })),
-                )
-                .child(
-                    Button::ghost("Revert Hunk", variant)
-                        .render("diff-revert-hunk", cp)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.request_revert_active_hunk(cx);
-                        })),
                 );
+            }
         }
         bar = bar.child(self.render_toolbar_checkpoint_controls(cp, cx));
         bar.child(
@@ -1415,7 +1453,8 @@ impl DiffViewerView {
                         cx.stop_propagation();
                     }))
                     .child(gutter_label);
-                let is_writable = model.source().is_writable();
+                let can_apply_left = model.source().can_transfer_hunks();
+                let can_apply_right = model.source().is_writable();
                 let hunk_start_idx = hunk.filter(|&h_idx| {
                     model
                         .diff()
@@ -1427,7 +1466,8 @@ impl DiffViewerView {
                     DiffViewMode::SideBySide => render_sbs_row(
                         model.diff(),
                         row,
-                        is_writable,
+                        can_apply_left,
+                        can_apply_right,
                         hunk_start_idx,
                         colors,
                         &self.old_syntax,
@@ -1551,12 +1591,13 @@ fn sbs_cell(
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "renders IntelliJ-style side-by-side diff with central line numbers, >> revert, and [ ] stage checkbox"
+    reason = "renders IntelliJ-style side-by-side diff with central line numbers and >> / << hunk apply buttons"
 )]
 fn render_sbs_row(
     diff: &FileDiff,
     row: usize,
-    is_writable: bool,
+    can_apply_left: bool,
+    can_apply_right: bool,
     hunk_start_idx: Option<usize>,
     colors: DiffColors,
     old_syntax: &SyntaxLines,
@@ -1585,20 +1626,26 @@ fn render_sbs_row(
         .map(|c| (c.line_number + 1).to_string())
         .unwrap_or_default();
 
-    let revert_slot = if is_writable && let Some(hunk_idx) = hunk_start_idx {
+    let apply_left_fg = hsla_from_rgba(theme.gutter().git_modified);
+    let apply_right_fg = hsla_from_rgba(theme.gutter().git_added);
+
+    let revert_slot = if can_apply_left && let Some(hunk_idx) = hunk_start_idx {
         div()
             .id(("diff-sbs-revert", hunk_idx))
-            .w(px(18.0))
+            .w(px(20.0))
             .h(px(16.0))
             .rounded(px(3.0))
+            .bg(colors.toolbar)
+            .border_1()
+            .border_color(colors.border)
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
             .text_size(px(11.0))
             .font_weight(FontWeight::BOLD)
-            .text_color(colors.muted)
-            .hover(move |s| s.bg(colors.toolbar).text_color(colors.text))
+            .text_color(apply_left_fg)
+            .hover(move |s| s.border_color(colors.focus).text_color(colors.text))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -1609,18 +1656,26 @@ fn render_sbs_row(
             .child("»")
             .into_any_element()
     } else {
-        div().w(px(18.0)).h_full().flex_none().into_any_element()
+        div().w(px(20.0)).h_full().flex_none().into_any_element()
     };
 
-    let stage_slot = if is_writable && let Some(hunk_idx) = hunk_start_idx {
+    let stage_slot = if can_apply_right && let Some(hunk_idx) = hunk_start_idx {
         div()
             .id(("diff-sbs-stage", hunk_idx))
-            .w(px(18.0))
+            .w(px(20.0))
             .h(px(16.0))
+            .rounded(px(3.0))
+            .bg(colors.toolbar)
+            .border_1()
+            .border_color(colors.border)
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
+            .text_size(px(11.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(apply_right_fg)
+            .hover(move |s| s.border_color(colors.focus).text_color(colors.text))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -1628,21 +1683,14 @@ fn render_sbs_row(
                 cx.stop_propagation();
                 this.stage_hunk(hunk_idx, cx);
             }))
-            .child(
-                div()
-                    .size(px(12.0))
-                    .rounded(px(2.5))
-                    .border_1()
-                    .border_color(colors.muted)
-                    .hover(move |s| s.border_color(colors.focus).bg(colors.toolbar)),
-            )
+            .child("«")
             .into_any_element()
     } else {
-        div().w(px(18.0)).h_full().flex_none().into_any_element()
+        div().w(px(20.0)).h_full().flex_none().into_any_element()
     };
 
     let center_gutter = div()
-        .w(px(92.0))
+        .w(px(96.0))
         .h_full()
         .flex_none()
         .bg(gutter_bg)
@@ -1824,7 +1872,7 @@ impl Render for DiffViewerView {
                 .model
                 .source()
                 .revisions_label()
-                .split_once(" → ")
+                .split_once(" ↔ ")
                 .map_or_else(
                     || ("HEAD".to_owned(), "Current version".to_owned()),
                     |(l, r)| {
@@ -1870,7 +1918,7 @@ impl Render for DiffViewerView {
                     )
                     .child(
                         div()
-                            .w(px(92.0))
+                            .w(px(96.0))
                             .h_full()
                             .flex_none()
                             .border_l_1()
@@ -1880,7 +1928,7 @@ impl Render for DiffViewerView {
                             .items_center()
                             .justify_center()
                             .text_size(px(9.5))
-                            .child("»  #  ☐"),
+                            .child("»  #  «"),
                     )
                     .child(
                         div()

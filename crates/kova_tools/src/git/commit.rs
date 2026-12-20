@@ -174,6 +174,51 @@ impl GitRepository {
         write_atomic(&absolute, reverted.as_bytes())
     }
 
+    /// Unstages a single diff hunk (`hunk_idx`, 0-based in `HeadVsIndex`) by replacing that hunk
+    /// in the Git index with its `HEAD` (left-side) content.
+    ///
+    /// # Errors
+    /// Fails when `path` is invalid, `hunk_idx` is out of bounds, or the index cannot be written.
+    pub fn unstage_hunk(&self, path: impl AsRef<Path>, hunk_idx: usize) -> GitResult<()> {
+        let relative = self.relative_path(path)?;
+        let head_bytes = self.head_contents(&relative)?.unwrap_or_default();
+        let index_bytes = self.index_contents(&relative)?.unwrap_or_default();
+        let base_text = String::from_utf8_lossy(&head_bytes);
+        let target_text = String::from_utf8_lossy(&index_bytes);
+
+        let diff = build_file_diff(&base_text, &target_text);
+        let hunk = diff.hunks.get(hunk_idx).ok_or(GitError::InvalidHunkIndex {
+            index: hunk_idx,
+            count: diff.hunks.len(),
+        })?;
+        let patched = apply_hunk(&base_text, &target_text, hunk, true);
+
+        let repo = self.local();
+        let mut index = owned_index(&repo)?;
+        let existing_mode = index
+            .entries()
+            .iter()
+            .find(|entry| entry.stage_raw() == 0 && entry.path(&index) == as_bstr(&relative))
+            .map_or(Mode::FILE, |entry| entry.mode);
+        remove_path(&mut index, &relative);
+        let removed_new_file = head_bytes.is_empty() && patched.is_empty() && diff.hunks.len() == 1;
+        if !removed_new_file {
+            let id = repo
+                .write_blob(patched.as_bytes())
+                .map_err(GitError::gix)?
+                .detach();
+            index.dangerously_push_entry(
+                Stat::default(),
+                id,
+                Flags::empty(),
+                existing_mode,
+                as_bstr(&relative),
+            );
+            index.sort_entries();
+        }
+        write_index(&mut index)
+    }
+
     /// Unstages `path` (`git restore --staged <path>`): the index entry is reset to the
     /// `HEAD` version, or removed when the file is not in `HEAD`.
     ///
