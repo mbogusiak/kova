@@ -735,9 +735,11 @@ impl WorkspaceShell {
         };
 
         let mut list = div()
+            .id("commit-dock-files-scroll")
             .flex_1()
+            .min_h(px(0.0))
             .w_full()
-            .overflow_hidden()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .p(px(6.0))
@@ -765,22 +767,20 @@ impl WorkspaceShell {
             }
         }
 
-        let open_label = if cfg!(target_os = "macos") {
-            "Commit… (⌘⇧K)"
-        } else {
-            "Commit… (Ctrl+Shift+K)"
-        };
-
-        let (staged_count, can_commit, ai_generating, msg_preview) = self
+        let (staged_count, can_commit, ai_generating, msg_before, msg_after, commit_error) = self
             .commit_panel
             .as_ref()
             .map(|(panel, _)| {
                 let model = panel.read(cx).model();
+                let (before, after) = model.message().split_at_cursor();
                 (
                     model.staged_count(),
-                    model.can_commit(),
+                    model.can_commit()
+                        || (self.commit_dock_amend && !model.message().text().trim().is_empty()),
                     model.is_ai_generating(),
-                    model.message().text().trim().to_owned(),
+                    before.to_owned(),
+                    after.to_owned(),
+                    model.error().map(str::to_owned),
                 )
             })
             .unwrap_or_default();
@@ -801,9 +801,10 @@ impl WorkspaceShell {
         island
             .child(Self::render_commit_dock_toolbar(staged_count, &cp, p, cx))
             .child(list)
-            .child(Self::render_commit_dock_footer(
-                open_label,
-                msg_preview,
+            .child(self.render_commit_dock_footer(
+                &msg_before,
+                &msg_after,
+                commit_error.as_deref(),
                 ai_generating,
                 commit_variant,
                 &cp,
@@ -857,16 +858,51 @@ impl WorkspaceShell {
             )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "renders IntelliJ-style inline Commit message box, Amend toggle, AI message, and Commit / Commit & Push buttons"
+    )]
     fn render_commit_dock_footer(
-        open_label: &str,
-        msg_preview: String,
+        &self,
+        msg_before: &str,
+        msg_after: &str,
+        commit_error: Option<&str>,
         ai_generating: bool,
         commit_variant: PluginVariant,
         cp: &ControlPalette,
         p: Palette,
         cx: &Context<'_, Self>,
     ) -> Div {
+        let focused = self.commit_dock_message_focused;
+        let is_empty = msg_before.is_empty() && msg_after.is_empty();
+        let placeholder = if cfg!(target_os = "macos") {
+            "Commit message (⌘↵ to commit)"
+        } else {
+            "Commit message (Ctrl+↵ to commit)"
+        };
+        let msg_content = if is_empty && !focused {
+            div()
+                .text_size(px(11.5))
+                .text_color(p.text_muted)
+                .child(placeholder)
+        } else {
+            let caret = if focused { "▏" } else { "" };
+            div()
+                .text_size(px(11.5))
+                .text_color(p.text_primary)
+                .child(format!("{msg_before}{caret}{msg_after}"))
+        };
+
+        let amend = self.commit_dock_amend;
+        let (amend_bg, amend_border) = if amend {
+            (cp.primary.background, cp.primary.border)
+        } else {
+            (cp.input, cp.border)
+        };
+
         div()
+            .flex_none()
             .p(px(8.0))
             .border_t_1()
             .border_color(p.border_subtle)
@@ -875,92 +911,386 @@ impl WorkspaceShell {
             .gap(px(6.0))
             .child(
                 div()
-                    .id("dock-git-message-preview")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .id("dock-git-amend")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_commit_dock_amend(window, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .size(px(13.0))
+                                    .rounded(px(3.0))
+                                    .border_1()
+                                    .border_color(amend_border)
+                                    .bg(amend_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(cp.primary.foreground)
+                                    .child(if amend { "✓" } else { "" }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(if amend {
+                                        p.text_primary
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .child("Amend"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                Button::ghost(
+                                    if ai_generating { "✦ …" } else { "✦ AI" },
+                                    PluginVariant::Muted,
+                                )
+                                .render("dock-git-ai-msg", cp)
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, window, cx| {
+                                        let panel = this.ensure_commit_panel(window, cx);
+                                        panel.update(cx, CommitPanel::request_ai_message);
+                                    },
+                                )),
+                            )
+                            .child(
+                                Button::ghost("↻", PluginVariant::Muted)
+                                    .render("dock-git-refresh", cp)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        let panel = this.ensure_commit_panel(window, cx);
+                                        panel.update(cx, CommitPanel::refresh);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("dock-git-message-input")
+                    .w_full()
+                    .min_h(px(68.0))
+                    .max_h(px(110.0))
+                    .overflow_hidden()
                     .px(px(8.0))
                     .py(px(6.0))
                     .rounded(px(6.0))
                     .bg(p.input)
                     .border_1()
-                    .border_color(p.border_island)
-                    .text_size(px(11.5))
-                    .text_color(if msg_preview.is_empty() {
-                        p.text_muted
+                    .border_color(if focused {
+                        p.border_focus
                     } else {
-                        p.text_primary
+                        p.border_island
                     })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.open_commit_panel(window, cx);
-                    }))
-                    .child(if msg_preview.is_empty() {
-                        open_label.to_owned()
-                    } else {
-                        msg_preview
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(4.0))
-                    .child(
-                        Button::ghost(
-                            if ai_generating { "AI…" } else { "AI Message" },
-                            PluginVariant::Muted,
-                        )
-                        .render("dock-git-ai-msg", cp)
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, window, cx| {
-                                let panel = this.ensure_commit_panel(window, cx);
-                                panel.update(cx, CommitPanel::request_ai_message);
-                            },
-                        )),
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            drop(this.ensure_commit_panel(window, cx));
+                            this.commit_dock_message_focused = true;
+                            window.focus(&this.focus_handle);
+                            cx.notify();
+                        }),
                     )
-                    .child(
-                        Button::ghost("Refresh", PluginVariant::Muted)
-                            .render("dock-git-refresh", cp)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                let panel = this.ensure_commit_panel(window, cx);
-                                panel.update(cx, CommitPanel::refresh);
-                            })),
-                    ),
+                    .child(msg_content),
             )
+            .children(commit_error.map(|err| {
+                div()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(cp.danger.subtle_bg)
+                    .border_1()
+                    .border_color(cp.danger.border)
+                    .text_size(px(10.5))
+                    .text_color(cp.danger.subtle_fg)
+                    .child(err.to_owned())
+            }))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .child(
-                        Button::new("Commit", commit_variant)
+                        Button::new(if amend { "Amend" } else { "Commit" }, commit_variant)
                             .render("dock-git-commit", cp)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                let panel = this.ensure_commit_panel(window, cx);
-                                let ready = panel.read(cx).model().can_commit();
-                                if ready {
-                                    panel.update(cx, CommitPanel::commit_staged);
-                                } else {
-                                    this.open_commit_panel(window, cx);
-                                }
+                                this.submit_commit_dock(false, window, cx);
                             })),
                     )
                     .child(
-                        Button::ghost("Commit & Push", commit_variant)
-                            .render("dock-git-commit-push", cp)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                let panel = this.ensure_commit_panel(window, cx);
-                                let ready = panel.read(cx).model().can_commit();
-                                if ready {
-                                    panel.update(cx, CommitPanel::commit_and_push);
-                                } else {
-                                    this.open_commit_panel(window, cx);
-                                }
-                            })),
+                        Button::ghost(
+                            if amend {
+                                "Amend & Push"
+                            } else {
+                                "Commit & Push"
+                            },
+                            commit_variant,
+                        )
+                        .render("dock-git-commit-push", cp)
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| {
+                                this.submit_commit_dock(true, window, cx);
+                            },
+                        )),
                     ),
             )
     }
 
+    /// Toggles `Amend` mode in the left Commit dock and preloads the last commit message when
+    /// the message box is empty.
+    fn toggle_commit_dock_amend(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.commit_dock_amend = !self.commit_dock_amend;
+        if self.commit_dock_amend {
+            let panel = self.ensure_commit_panel(window, cx);
+            let is_empty = panel.read(cx).model().message().text().trim().is_empty();
+            if is_empty
+                && let Some(repo) = self.git_repo.as_deref()
+                && let Ok(out) = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(repo.workdir())
+                    .args(["log", "-1", "--pretty=%B"])
+                    .output()
+                && out.status.success()
+            {
+                let last_msg = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !last_msg.is_empty() {
+                    panel.update(cx, |p, cx| {
+                        p.model_mut().message_mut().set_text(last_msg);
+                        cx.notify();
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Submits a Commit (or Amend) directly from the left Commit dock without opening a modal.
+    pub(super) fn submit_commit_dock(
+        &mut self,
+        push: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let panel = self.ensure_commit_panel(window, cx);
+        if !self.commit_dock_amend {
+            let ready = panel.read(cx).model().can_commit();
+            if !ready {
+                let staged = panel.read(cx).model().staged_count();
+                let msg = if staged == 0 {
+                    "Select at least one file to commit"
+                } else {
+                    "Enter a commit message"
+                };
+                self.set_notice(StatusKind::Warning, msg.to_owned(), cx);
+                self.commit_dock_message_focused = true;
+                window.focus(&self.focus_handle);
+                cx.notify();
+                return;
+            }
+            if push {
+                panel.update(cx, CommitPanel::commit_and_push);
+            } else {
+                panel.update(cx, CommitPanel::commit_staged);
+            }
+            return;
+        }
+
+        let message = panel.read(cx).model().message().text().trim().to_owned();
+        if message.is_empty() {
+            self.set_notice(
+                StatusKind::Warning,
+                "Enter a commit message before amending".to_owned(),
+                cx,
+            );
+            return;
+        }
+        let Some(root) = self.git_repo.as_deref().map(|r| r.workdir().to_path_buf()) else {
+            return;
+        };
+        let bg = cx.background_executor().clone();
+        let task = bg.spawn(async move {
+            let amend_out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["commit", "--amend", "-m", &message])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !amend_out.status.success() {
+                return Err(String::from_utf8_lossy(&amend_out.stderr).trim().to_owned());
+            }
+            if push {
+                let push_out = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&root)
+                    .args(["push", "--force-with-lease"])
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if !push_out.status.success() {
+                    return Err(format!(
+                        "Amended locally, push failed: {}",
+                        String::from_utf8_lossy(&push_out.stderr).trim()
+                    ));
+                }
+            }
+            Ok(())
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            drop(this.update(cx, |shell, cx| {
+                match res {
+                    Ok(()) => {
+                        shell.commit_dock_amend = false;
+                        if let Some((panel, _)) = &shell.commit_panel {
+                            panel.update(cx, |p, cx| {
+                                p.model_mut().message_mut().clear();
+                                p.refresh(cx);
+                            });
+                        }
+                        shell.set_notice(
+                            StatusKind::Info,
+                            if push {
+                                "Amended commit and pushed".to_owned()
+                            } else {
+                                "Amended last commit".to_owned()
+                            },
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        shell.set_notice(StatusKind::Error, format!("Amend failed: {err}"), cx);
+                    }
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    /// Handles keyboard input while the inline Commit message box in the left Git dock is focused.
+    pub(super) fn handle_commit_dock_message_key(
+        &mut self,
+        keystroke: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if !self.commit_dock_message_focused
+            || self.dock_layout.left_open != Some(DockToolId::Commit)
+        {
+            return false;
+        }
+        let mods = keystroke.modifiers;
+        let key = keystroke.key.as_str();
+        if key == "escape" {
+            self.commit_dock_message_focused = false;
+            cx.notify();
+            return true;
+        }
+        if (mods.platform || mods.control) && key == "enter" {
+            self.submit_commit_dock(mods.shift, window, cx);
+            return true;
+        }
+        if mods.platform || mods.control || mods.alt {
+            return false;
+        }
+        let panel = self.ensure_commit_panel(window, cx);
+        let text = keystroke.key_char.as_deref();
+        let edited = panel.update(cx, |panel, cx| {
+            let changed = match text {
+                Some(t) if !t.is_empty() && key != "enter" && !t.chars().any(char::is_control) => {
+                    panel.model_mut().message_mut().insert(t)
+                }
+                _ => panel.model_mut().message_mut().handle_named_key(key),
+            };
+            if changed {
+                panel.model_mut().set_error(None);
+                cx.notify();
+            }
+            changed
+        });
+        if edited {
+            cx.notify();
+        }
+        true
+    }
+
+    /// Rolls back a single modified/untracked file in the working tree (creating a Shadow
+    /// Checkpoint first so it can always be undone).
+    pub(super) fn rollback_changed_file(
+        &mut self,
+        rel_path: &str,
+        is_untracked: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(root) = self.git_repo.as_deref().map(|r| r.workdir().to_path_buf()) else {
+            return;
+        };
+        drop(kova_tools::git::create_shadow_checkpoint(
+            &root,
+            &format!("Before rollback ({rel_path})"),
+        ));
+        let target = root.join(rel_path);
+        let res = if is_untracked {
+            std::fs::remove_file(&target).map_err(|e| e.to_string())
+        } else {
+            drop(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&root)
+                    .args(["reset", "HEAD", "--", rel_path])
+                    .output(),
+            );
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["checkout", "--", rel_path])
+                .output()
+                .map_err(|e| e.to_string());
+            match out {
+                Ok(o) if o.status.success() => Ok(()),
+                Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_owned()),
+                Err(e) => Err(e),
+            }
+        };
+        match res {
+            Ok(()) => {
+                self.after_git_write(window, cx);
+                self.set_notice(StatusKind::Info, format!("Rolled back {rel_path}"), cx);
+            }
+            Err(err) => {
+                self.set_notice(
+                    StatusKind::Error,
+                    format!("Rollback failed for {rel_path}: {err}"),
+                    cx,
+                );
+            }
+        }
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "renders checkbox, status code, file path, and inline rollback button"
+    )]
     fn render_commit_dock_row(
         idx: usize,
         entry: &kova_tools::git::FileStatus,
@@ -983,6 +1313,8 @@ impl WorkspaceShell {
             }
         };
         let rel = entry.path.clone();
+        let rollback_rel = entry.path.clone();
+        let is_untracked = kind == ChangeKind::Untracked;
         let (box_bg, box_border) = match check {
             CheckState::Checked | CheckState::Partial => (cp.primary.background, cp.primary.border),
             CheckState::Unchecked => (cp.input, cp.border),
@@ -999,6 +1331,7 @@ impl WorkspaceShell {
             .hover(|s| s.bg(p.hover))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.commit_dock_message_focused = false;
                 this.open_changes_for(&rel, window, cx);
             }))
             .child(
@@ -1040,9 +1373,32 @@ impl WorkspaceShell {
                     .min_w(px(0.0))
                     .overflow_hidden()
                     .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_size(px(12.0))
                     .text_color(p.text_primary)
                     .child(entry.path.clone()),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("dock-git-rollback-{idx}")))
+                    .flex_none()
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .rounded(px(3.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .hover(move |s| s.bg(p.active).text_color(p.text_primary))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.rollback_changed_file(&rollback_rel, is_untracked, window, cx);
+                    }))
+                    .child("↩"),
             )
     }
 }

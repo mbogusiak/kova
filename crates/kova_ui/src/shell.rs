@@ -1055,6 +1055,10 @@ pub struct WorkspaceShell {
     git_log_panel: Option<(Entity<GitLogPanel>, Subscription)>,
     /// Active `Changes | Log` tab of the *Commit* dock (`KOVA-080`).
     commit_dock_tab: CommitDockTab,
+    /// Whether the inline Commit message box in the left Git dock is focused.
+    commit_dock_message_focused: bool,
+    /// Whether `Amend` mode is toggled on in the left Git dock.
+    commit_dock_amend: bool,
     /// Background task reloading unmodified open files after a branch change (`KOVA-060`).
     branch_reload_task: Option<Task<()>>,
     /// *Search Everywhere* (`Shift+Shift`) modal overlay (`KOVA-050`).
@@ -1367,6 +1371,8 @@ impl WorkspaceShell {
             branches_popup_open: false,
             git_log_panel: None,
             commit_dock_tab: CommitDockTab::default(),
+            commit_dock_message_focused: false,
+            commit_dock_amend: false,
             branch_reload_task: None,
             search_everywhere: SearchEverywhereModal::new(cx.focus_handle()),
             search_symbol_index_task: None,
@@ -4788,6 +4794,10 @@ impl WorkspaceShell {
         true
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "handles editor find bar, inline commit message, and global Cmd+Shift/Cmd+Opt shortcuts"
+    )]
     fn handle_find_bar_capture(
         &mut self,
         keystroke: &gpui::Keystroke,
@@ -4807,6 +4817,10 @@ impl WorkspaceShell {
                 cx.notify();
                 return true;
             }
+        }
+        if self.handle_commit_dock_message_key(keystroke, window, cx) {
+            cx.stop_propagation();
+            return true;
         }
         if keystroke.key.eq_ignore_ascii_case("l")
             && keystroke.modifiers.shift

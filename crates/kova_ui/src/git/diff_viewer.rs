@@ -12,7 +12,7 @@ use gpui::{
     App, ClickEvent, Context, Div, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollStrategy,
     Stateful, StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle, Window,
-    div, px, relative, uniform_list,
+    div, px, uniform_list,
 };
 use kova_core::WorktreeId;
 use kova_theme::PluginVariant;
@@ -669,7 +669,18 @@ impl DiffViewerView {
         if !self.model.can_modify_active_hunk() {
             return;
         }
-        let (Some(repo), Some(hunk)) = (self.repo.clone(), self.model.active_hunk()) else {
+        if let Some(hunk) = self.model.active_hunk() {
+            self.stage_hunk(hunk, cx);
+        }
+    }
+
+    /// Stages a specific hunk (`«` transfer from Working Tree into Git index) on the background
+    /// executor.
+    pub fn stage_hunk(&mut self, hunk: usize, cx: &mut Context<'_, Self>) {
+        if !self.model.source().is_writable() || hunk >= self.model.hunk_count() {
+            return;
+        }
+        let Some(repo) = self.repo.clone() else {
             return;
         };
         let path = self.model.source().path().to_owned();
@@ -698,11 +709,19 @@ impl DiffViewerView {
             return;
         }
         if let Some(hunk) = self.model.active_hunk() {
-            cx.emit(DiffViewerEvent::RevertRequested {
-                path: self.model.source().path().to_owned(),
-                hunk,
-            });
+            self.request_revert_hunk(hunk, cx);
         }
+    }
+
+    /// Asks the shell to revert a specific hunk (`»` transfer from HEAD to Working Tree).
+    pub fn request_revert_hunk(&mut self, hunk: usize, cx: &mut Context<'_, Self>) {
+        if !self.model.source().is_writable() || hunk >= self.model.hunk_count() {
+            return;
+        }
+        cx.emit(DiffViewerEvent::RevertRequested {
+            path: self.model.source().path().to_owned(),
+            hunk,
+        });
     }
 
     /// Reverts hunk `hunk` in the working tree on the background executor.
@@ -1364,14 +1383,25 @@ impl DiffViewerView {
                         cx.stop_propagation();
                     }))
                     .child(gutter_label);
+                let is_writable = model.source().is_writable();
+                let hunk_start_idx = hunk.filter(|&h_idx| {
+                    model
+                        .diff()
+                        .hunks
+                        .get(h_idx)
+                        .is_some_and(|h| h.side_by_side_start_row == row)
+                });
                 let content = match model.mode() {
                     DiffViewMode::SideBySide => render_sbs_row(
                         model.diff(),
                         row,
+                        is_writable,
+                        hunk_start_idx,
                         colors,
                         &self.old_syntax,
                         &self.new_syntax,
                         &theme,
+                        cx,
                     ),
                     DiffViewMode::Unified => render_unified_row(
                         model.diff(),
@@ -1452,7 +1482,7 @@ fn sbs_cell(
     theme: &KovaTheme,
 ) -> Div {
     let base = div()
-        .w(relative(0.5))
+        .flex_1()
         .h_full()
         .min_w(px(0.0))
         .flex()
@@ -1488,17 +1518,95 @@ fn sbs_cell(
         ))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "renders side-by-side left/right cells plus IntelliJ-style center transfer gutter (>> / <<)"
+)]
 fn render_sbs_row(
     diff: &FileDiff,
     row: usize,
+    is_writable: bool,
+    hunk_start_idx: Option<usize>,
     colors: DiffColors,
     old_syntax: &SyntaxLines,
     new_syntax: &SyntaxLines,
     theme: &KovaTheme,
+    cx: &Context<'_, DiffViewerView>,
 ) -> Div {
     let Some(r) = diff.side_by_side_rows.get(row) else {
         return div();
     };
+    let gutter_bg = match r.change {
+        None => colors.toolbar,
+        Some(LineChangeKind::Added) => colors.added_bg,
+        Some(LineChangeKind::Deleted) => colors.removed_bg,
+        Some(LineChangeKind::Modified) => colors.modified_bg,
+    };
+    let mut center_gutter = div()
+        .w(px(38.0))
+        .h_full()
+        .flex_none()
+        .bg(gutter_bg)
+        .border_l_1()
+        .border_r_1()
+        .border_color(colors.border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(2.0));
+
+    if is_writable && let Some(hunk_idx) = hunk_start_idx {
+        let added_fg = hsla_from_rgba(theme.gutter().git_added);
+        let removed_fg = hsla_from_rgba(theme.gutter().git_deleted);
+        center_gutter = center_gutter
+            .child(
+                div()
+                    .id(("diff-sbs-revert", hunk_idx))
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .rounded(px(3.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(removed_fg)
+                    .hover(move |s| s.bg(colors.toolbar).text_color(colors.text))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.request_revert_hunk(hunk_idx, cx);
+                    }))
+                    .child("»"),
+            )
+            .child(
+                div()
+                    .id(("diff-sbs-stage", hunk_idx))
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .rounded(px(3.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(added_fg)
+                    .hover(move |s| s.bg(colors.toolbar).text_color(colors.text))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.stage_hunk(hunk_idx, cx);
+                    }))
+                    .child("«"),
+            );
+    }
+
     div()
         .size_full()
         .flex()
@@ -1510,7 +1618,7 @@ fn render_sbs_row(
             old_syntax,
             theme,
         ))
-        .child(div().w(px(1.0)).h_full().flex_none().bg(colors.border))
+        .child(center_gutter)
         .child(sbs_cell(
             r.right.as_ref(),
             r.change,
@@ -1573,6 +1681,10 @@ fn syntax_for_unified<'a>(
 }
 
 impl Render for DiffViewerView {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "renders diff toolbar, review banner/composer/basket, side-by-side column headers, and row list"
+    )]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let theme = cx.global::<KovaTheme>().clone();
         let colors = DiffColors::from_theme(&theme);
@@ -1635,6 +1747,52 @@ impl Render for DiffViewerView {
         }
         if let Some(drawer) = self.render_basket_drawer(colors, &cp, cx) {
             root = root.child(drawer);
+        }
+        if self.model.mode() == DiffViewMode::SideBySide {
+            let (left_title, right_title) = self
+                .model
+                .source()
+                .revisions_label()
+                .split_once(" → ")
+                .map_or_else(
+                    || {
+                        (
+                            "HEAD (Repository)".to_owned(),
+                            "Working Tree (Local)".to_owned(),
+                        )
+                    },
+                    |(l, r)| (l.to_owned(), r.to_owned()),
+                );
+            root = root.child(
+                div()
+                    .flex_none()
+                    .h(px(22.0))
+                    .w_full()
+                    .bg(colors.toolbar)
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .flex()
+                    .items_center()
+                    .text_size(px(10.5))
+                    .text_color(colors.muted)
+                    .child(div().w(px(22.0)).flex_none())
+                    .child(div().flex_1().min_w(px(0.0)).px(px(8.0)).child(left_title))
+                    .child(
+                        div()
+                            .w(px(38.0))
+                            .h_full()
+                            .flex_none()
+                            .border_l_1()
+                            .border_r_1()
+                            .border_color(colors.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(9.5))
+                            .child("» «"),
+                    )
+                    .child(div().flex_1().min_w(px(0.0)).px(px(8.0)).child(right_title)),
+            );
         }
         root.child(
             div()

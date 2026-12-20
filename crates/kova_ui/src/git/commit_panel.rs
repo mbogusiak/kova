@@ -656,6 +656,11 @@ impl CommitPanel {
         &self.model
     }
 
+    /// Returns a mutable reference to the underlying headless model (for inline dock editing).
+    pub const fn model_mut(&mut self) -> &mut CommitPanelModel {
+        &mut self.model
+    }
+
     /// Focuses the commit message field (default when `Cmd+K` opens).
     pub fn focus_message(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.model.set_focus(CommitFocus::Message);
