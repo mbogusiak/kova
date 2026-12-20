@@ -67,6 +67,7 @@ mod parameter_info;
 mod project;
 mod project_dropdown;
 mod project_panel;
+mod project_sidebar;
 mod quick_fix;
 mod refactor;
 mod update_modal;
@@ -1122,8 +1123,14 @@ pub struct WorkspaceShell {
     console_read_only: HashSet<PathBuf>,
     /// Whether the cursor is currently hovering the left `Project` island (`KOVA-055`).
     project_dock_hovered: bool,
-    /// Headless state of the 48 px Project Rail (`KOVA-096`).
+    /// Headless state of the expandable Project & Worktree sidebar (collapses to 48 px rail).
     project_rail: ProjectRailModel,
+    /// Cached worktree lists for non-active projects expanded in the left sidebar.
+    sidebar_worktrees_cache: HashMap<PathBuf, Vec<project_sidebar::SidebarWorktreeEntry>>,
+    /// Project roots currently loading their worktree lists in the background.
+    sidebar_worktrees_loading: HashSet<PathBuf>,
+    /// Deferred worktree root to activate right after switching to another project from the sidebar.
+    pending_worktree_switch: Option<PathBuf>,
     /// Inline `+` (*New File / New Folder*) modal state and bounds (`KOVA-055`).
     new_item_modal: NewProjectItemModal,
     /// Whether the `Project` header `Options (⋮)` popover is open (`KOVA-055`).
@@ -1402,6 +1409,9 @@ impl WorkspaceShell {
             console_read_only: HashSet::new(),
             project_dock_hovered: false,
             project_rail: ProjectRailModel::default(),
+            sidebar_worktrees_cache: HashMap::new(),
+            sidebar_worktrees_loading: HashSet::new(),
+            pending_worktree_switch: None,
             new_item_modal: NewProjectItemModal::default(),
             project_options_open: false,
             project_options_bounds: Rc::new(Cell::new(None)),
@@ -8517,6 +8527,45 @@ impl WorkspaceShell {
                 item.child(render_build_tool_stripe_icon(kind, icon_color))
             });
 
+        if !self.project_rail.sidebar_collapsed {
+            let horizontal_tool_stripe = div()
+                .w_full()
+                .px(px(4.0))
+                .py(px(4.0))
+                .rounded(px(8.0))
+                .bg(island_bg)
+                .border_1()
+                .border_color(island_border)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_around()
+                .gap(px(2.0))
+                .children(left_mode_buttons)
+                .children(build_tool_button)
+                .child(div().w(px(1.0)).h(px(18.0)).mx(px(2.0)).bg(island_border))
+                .children(bottom_drawer_buttons);
+            return self.render_expanded_project_sidebar(p, horizontal_tool_stripe, cx);
+        }
+
+        let expand_sidebar_btn = div()
+            .id("project-rail-expand-sidebar")
+            .w(px(28.0))
+            .h(px(20.0))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.0))
+            .text_color(p.text_muted)
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.project_rail.toggle_sidebar_collapsed();
+                cx.notify();
+            }))
+            .child("»");
+
         let tool_stripe_island = div()
             .w(px(38.0))
             .p(px(4.0))
@@ -8550,6 +8599,7 @@ impl WorkspaceShell {
                     .flex_col()
                     .items_center()
                     .gap(px(6.0))
+                    .child(expand_sidebar_btn)
                     .children(project_tiles)
                     .child(add_project_btn),
             )

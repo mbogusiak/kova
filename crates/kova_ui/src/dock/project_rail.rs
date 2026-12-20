@@ -4,6 +4,7 @@
 //! All state models in this module are pure headless Rust structures that can
 //! be unit-tested without a GPUI window or GPU context.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use gpui::{
@@ -18,8 +19,11 @@ use crate::dock::project_icons::{
 };
 use crate::theme::{KovaTheme, hsla_from_rgba};
 
-/// Fixed width of the vertical Project Rail on the far left of the workspace.
+/// Fixed width of the collapsed vertical Project Rail on the far left of the workspace.
 pub const PROJECT_RAIL_WIDTH_PX: f32 = 48.0;
+
+/// Width of the expanded Project & Worktree sidebar on the far left of the workspace.
+pub const PROJECT_SIDEBAR_EXPANDED_WIDTH_PX: f32 = 204.0;
 
 /// Fixed square size of each vector project tile inside the Project Rail.
 pub const PROJECT_TILE_SIZE_PX: f32 = 28.0;
@@ -251,7 +255,7 @@ pub struct ProjectRailTooltipSummary {
     pub hibernation: String,
 }
 
-/// Headless state model for the 48 px Project Rail.
+/// Headless state model for the expandable Project & Worktree sidebar (collapses to 48 px rail).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectRailModel {
     /// Ordered project tiles shown in the upper rail section.
@@ -262,9 +266,53 @@ pub struct ProjectRailModel {
     pub hovered_mode: Option<LeftPanelMode>,
     /// Currently hovered bottom-drawer tool button (`Run` / `Debug`) in the bottom island, if any.
     pub hovered_bottom_tool: Option<DockToolId>,
+    /// When `true`, collapses the sidebar to the compact 48 px icon rail.
+    pub sidebar_collapsed: bool,
+    /// Project roots currently expanded to show their nested worktree list.
+    pub expanded_projects: BTreeSet<PathBuf>,
+    /// Project roots explicitly collapsed by the user (prevents auto-re-expanding on sync).
+    pub manually_collapsed: BTreeSet<PathBuf>,
 }
 
 impl ProjectRailModel {
+    /// Current sidebar width in logical pixels (`48.0` collapsed, `204.0` expanded).
+    #[must_use]
+    pub const fn sidebar_width_px(&self) -> f32 {
+        if self.sidebar_collapsed {
+            PROJECT_RAIL_WIDTH_PX
+        } else {
+            PROJECT_SIDEBAR_EXPANDED_WIDTH_PX
+        }
+    }
+
+    /// Toggles between the expanded Project & Worktree sidebar and the 48 px icon rail.
+    pub const fn toggle_sidebar_collapsed(&mut self) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+    }
+
+    /// Returns `true` when the project at `root` is expanded to show its worktrees.
+    #[must_use]
+    pub fn is_project_expanded(&self, root: &Path) -> bool {
+        self.expanded_projects.contains(root)
+    }
+
+    /// Toggles expanded/collapsed worktree visibility for `root`.
+    pub fn toggle_project_expanded(&mut self, root: &Path) -> bool {
+        if self.expanded_projects.remove(root) {
+            self.manually_collapsed.insert(root.to_path_buf());
+            false
+        } else {
+            self.manually_collapsed.remove(root);
+            self.expanded_projects.insert(root.to_path_buf());
+            true
+        }
+    }
+
+    /// Ensures `root` is expanded in the sidebar.
+    pub fn expand_project(&mut self, root: &Path) {
+        self.manually_collapsed.remove(root);
+        self.expanded_projects.insert(root.to_path_buf());
+    }
     /// Returns the fixed ordered bottom-island modes (`Files`, `Git`, `DB`).
     #[must_use]
     pub const fn bottom_modes() -> &'static [LeftPanelMode; 3] {
@@ -330,6 +378,12 @@ impl ProjectRailModel {
             .filter(|b| !b.is_empty())
             .unwrap_or("main")
             .to_owned();
+
+        if let Some(root) = active_root
+            && !self.manually_collapsed.contains(root)
+        {
+            self.expanded_projects.insert(root.to_path_buf());
+        }
 
         // Build lookup for recent project names so existing slots keep stable order even when
         // `recent` arrives in MRU order or the active project changes.

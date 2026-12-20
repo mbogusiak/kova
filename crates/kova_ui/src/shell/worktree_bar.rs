@@ -1057,6 +1057,7 @@ impl WorkspaceShell {
     ) -> bool {
         let applied = self.worktree_bar.apply_snapshot(snapshot);
         if applied {
+            self.sync_sidebar_worktrees_from_active(cx);
             cx.notify();
         }
         applied
@@ -1351,109 +1352,65 @@ impl WorkspaceShell {
                     .child("›"),
             );
 
-        // Center-Left: recessed worktree tray (`#16171a`, border `#2d3036`, radius 8px, padding 3px)
-        // Pinned `main BASE` on the left, horizontally scrollable linked worktrees in the middle,
-        // and pinned `▾ N` overflow dropdown + compact `+` button on the right.
+        // Center-Left: compact active worktree context pill (all worktrees live in the left
+        // expandable Project & Worktree sidebar).
         let items = self.worktree_bar.items();
-        let total_worktrees = items.len();
-
-        let pinned_base = if items.is_empty() {
-            div()
-                .flex_none()
-                .h(px(26.0))
-                .px(px(8.0))
-                .rounded(px(5.0))
-                .border_1()
-                .border_color(hsla_from_rgba(theme.worktree().main))
-                .bg(p.active)
-                .flex()
-                .flex_row()
-                .flex_nowrap()
-                .items_center()
-                .gap(px(5.0))
-                .child(
+        let active_pill = self
+            .worktree_bar
+            .active_worktree_id()
+            .and_then(|active_id| {
+                items
+                    .iter()
+                    .enumerate()
+                    .find(|(_, item)| &item.worktree_id == active_id)
+            })
+            .or_else(|| items.first().map(|item| (0, item)))
+            .map_or_else(
+                || {
                     div()
-                        .text_size(px(11.0))
-                        .text_color(p.text_secondary)
-                        .child("⌂"),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_primary)
-                        .child("main"),
-                )
-                .child(
-                    div()
-                        .px(px(4.0))
-                        .py(px(1.0))
-                        .rounded(px(3.0))
-                        .bg(recessed_bg)
-                        .text_size(px(9.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_muted)
-                        .child("BASE"),
-                )
-                .into_any_element()
-        } else {
-            self.render_worktree_pill(0, &items[0], p, cx)
-                .into_any_element()
-        };
-
-        let mut linked_scroll = div()
-            .id("worktree-bar-items")
-            .flex_1()
-            .min_w(px(0.0))
-            .overflow_x_scroll()
-            .flex()
-            .flex_row()
-            .flex_nowrap()
-            .items_center()
-            .gap(px(2.0));
-
-        for (idx, item) in items.iter().enumerate().skip(1) {
-            linked_scroll = linked_scroll.child(self.render_worktree_pill(idx, item, p, cx));
-        }
-
-        let overflow_open = self.worktree_bar.is_overflow_menu_open();
-        let overflow_btn = (total_worktrees > 1).then(|| {
-            div()
-                .id("worktree-overflow-btn")
-                .flex_none()
-                .h(px(26.0))
-                .px(px(7.0))
-                .rounded(px(5.0))
-                .border_1()
-                .border_color(if overflow_open {
-                    p.border_focus
-                } else {
-                    p.border_subtle
-                })
-                .bg(if overflow_open { p.active } else { panel_bg })
-                .hover(move |style| style.bg(p.hover))
-                .flex()
-                .items_center()
-                .gap(px(3.0))
-                .cursor_pointer()
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if overflow_open {
-                    p.text_primary
-                } else {
-                    p.text_secondary
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.worktree_bar.close_item_menu();
-                    this.finish_menu.close();
-                    this.worktree_bar.toggle_overflow_menu();
-                    cx.notify();
-                }))
-                .child(format!("▾ {total_worktrees}"))
-        });
+                        .flex_none()
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(hsla_from_rgba(theme.worktree().main))
+                        .bg(p.active)
+                        .flex()
+                        .flex_row()
+                        .flex_nowrap()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(p.text_secondary)
+                                .child("⌂"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child("main"),
+                        )
+                        .child(
+                            div()
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(recessed_bg)
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_muted)
+                                .child("BASE"),
+                        )
+                        .into_any_element()
+                },
+                |(idx, item)| {
+                    self.render_worktree_pill(idx, item, p, cx)
+                        .into_any_element()
+                },
+            );
 
         let new_task_btn = div()
             .id("worktree-new-task-btn")
@@ -1487,43 +1444,16 @@ impl WorkspaceShell {
                     .child("+"),
             );
 
-        let mut worktree_tray = div()
+        let worktree_tray = div()
             .flex_1()
             .min_w(px(0.0))
-            .p(px(3.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(p.border_subtle)
-            .bg(recessed_bg)
             .flex()
             .flex_row()
             .flex_nowrap()
             .items_center()
-            .gap(px(4.0))
-            .child(pinned_base);
-
-        if total_worktrees > 1 {
-            worktree_tray = worktree_tray
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(1.0))
-                        .h(px(14.0))
-                        .mx(px(1.0))
-                        .bg(p.border_subtle),
-                )
-                .child(linked_scroll)
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(1.0))
-                        .h(px(14.0))
-                        .mx(px(1.0))
-                        .bg(p.border_subtle),
-                );
-        }
-
-        worktree_tray = worktree_tray.children(overflow_btn).child(new_task_btn);
+            .gap(px(6.0))
+            .child(active_pill)
+            .child(new_task_btn);
 
         div()
             .w_full()

@@ -36,9 +36,9 @@ pub use project_icons::{
     render_options_icon, render_run_play_icon, render_run_tests_icon, render_stop_icon,
 };
 pub use project_rail::{
-    LeftPanelMode, PROJECT_BADGE_SIZE_PX, PROJECT_RAIL_WIDTH_PX, PROJECT_TILE_SIZE_PX,
-    ProjectHealthStatus, ProjectRailEntry, ProjectRailModel, ProjectRailTooltip,
-    ProjectRailTooltipSummary, render_add_project_icon, render_project_tile,
+    LeftPanelMode, PROJECT_BADGE_SIZE_PX, PROJECT_RAIL_WIDTH_PX, PROJECT_SIDEBAR_EXPANDED_WIDTH_PX,
+    PROJECT_TILE_SIZE_PX, ProjectHealthStatus, ProjectRailEntry, ProjectRailModel,
+    ProjectRailTooltip, ProjectRailTooltipSummary, render_add_project_icon, render_project_tile,
     render_project_tile_with_blocked,
 };
 pub use project_tree::{
