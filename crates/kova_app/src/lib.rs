@@ -12,6 +12,7 @@ pub mod agent_handoff;
 pub mod cli;
 pub mod completion;
 pub mod db_console;
+pub mod db_runtime;
 pub mod debug_sessions;
 pub mod definition;
 pub mod diagnostics;
@@ -328,6 +329,8 @@ pub enum AppEvent {
         /// Oneshot channel for delivering the response back to the socket handler.
         reply: oneshot::Sender<ipc::IpcResponse>,
     },
+    /// Asynchronous database engine event delivered from `db_runtime` (`KOVA-067`..`KOVA-069`).
+    Database(kova_ui::DatabaseEvent),
 }
 
 /// Process-wide events independent of any single window's lifetime (`KOVA-054`).
@@ -789,6 +792,8 @@ pub(crate) struct AppHostState {
     pub(crate) update_controller: updater::UpdateController,
     /// Headless coordinator for worktree top bar, blocked queue, and finish actions (`KOVA-097`).
     pub(crate) worktree_coordinator: worktree_ui::WorktreeUiCoordinator,
+    /// Process-wide isolated database engine (`0 B` driver RAM until first DB action).
+    pub(crate) db_engine: Arc<kova_tools::db::DatabaseEngine>,
 }
 
 impl gpui::Global for AppHostState {}
@@ -1159,6 +1164,9 @@ pub fn handle_app_event(
         AppEvent::IpcRequest { request, reply } => {
             let response = handle_ipc_request(shell, request, window, cx);
             drop(reply.send(response));
+        }
+        AppEvent::Database(event) => {
+            shell.apply_database_event(event, window, cx);
         }
     }
 }
@@ -2184,6 +2192,7 @@ pub fn open_workspace_window(
         .update_controller
         .ui_state()
         .clone();
+    let db_engine = Arc::clone(&cx.global::<AppHostState>().db_engine);
     let initial_project_root = project_root.clone();
     let window = cx
         .open_window(default_window_options(cx), move |window, cx| {
@@ -2194,6 +2203,7 @@ pub fn open_workspace_window(
                     &mut shell,
                     &runtime_for_shell,
                     &events_for_shell,
+                    &db_engine,
                     project_host_sink,
                     update_host_sink,
                     worktree_host_sink,
@@ -2329,6 +2339,10 @@ fn init_app_globals(
             KovaPaths::from_roots(base.join("config"), base.join("data"), base.join("cache"))
                 .unwrap_or_else(|_| unreachable!("temp_dir paths are absolute"))
         });
+    let db_engine = Arc::new(
+        kova_tools::db::DatabaseEngine::from_paths(&paths)
+            .unwrap_or_else(|_| kova_tools::db::DatabaseEngine::in_memory()),
+    );
     cx.set_global(AppHostState {
         runtime: runtime_handle.clone(),
         process_tx: process_tx.clone(),
@@ -2342,6 +2356,7 @@ fn init_app_globals(
             kova_core::WorkspaceContexts::default(),
             paths,
         ),
+        db_engine,
     });
 
     cx.on_window_closed(|cx| {
@@ -2405,6 +2420,7 @@ fn launch_initial_app(
     let update_host_sink: UpdateHostSink = Arc::new(move |cmd| {
         drop(process_for_updates.send(ProcessEvent::UpdateHost(cmd)));
     });
+    let db_engine = Arc::clone(&cx.global::<AppHostState>().db_engine);
     let initial_project_root = project_root.clone();
 
     let open_result = cx.open_window(default_window_options(cx), move |window, cx| {
@@ -2428,6 +2444,7 @@ fn launch_initial_app(
                 &mut shell,
                 &runtime_for_shell,
                 &events_for_shell,
+                &db_engine,
                 project_host_sink,
                 update_host_sink,
                 worktree_host_sink,
@@ -2546,6 +2563,7 @@ fn install_shell_sinks(
     shell: &mut WorkspaceShell,
     runtime: &Handle,
     events: &mpsc::UnboundedSender<AppEvent>,
+    db_engine: &Arc<kova_tools::db::DatabaseEngine>,
     project_host_sink: ProjectHostSink,
     update_host_sink: UpdateHostSink,
     worktree_host_sink: WorktreeHostSink,
@@ -2553,6 +2571,11 @@ fn install_shell_sinks(
     agent_handoff_sink: AgentHandoffSink,
 ) {
     shell.set_save_sink(save_sink(runtime.clone(), events.clone()));
+    shell.set_database_sink(db_runtime::database_command_sink(
+        Arc::clone(db_engine),
+        runtime.clone(),
+        events.clone(),
+    ));
     shell.set_settings_sink(settings_write_sink(runtime, events.clone()));
     let sinks = test_runs::run_sinks(runtime.clone(), events.clone());
     shell.set_test_run_sink(sinks.test);

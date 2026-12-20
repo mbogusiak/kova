@@ -77,6 +77,21 @@ impl fmt::Debug for ConnectionSecrets {
 }
 
 impl ConnectionSecrets {
+    /// Constructs [`ConnectionSecrets`] from optional plain strings, wrapping any non-empty
+    /// values in [`Zeroizing`] and treating empty strings as absent.
+    #[must_use]
+    pub fn from_plain(
+        db_password: Option<String>,
+        ssh_password: Option<String>,
+        ssh_passphrase: Option<String>,
+    ) -> Self {
+        Self {
+            db_password: db_password.filter(|s| !s.is_empty()).map(Zeroizing::new),
+            ssh_password: ssh_password.filter(|s| !s.is_empty()).map(Zeroizing::new),
+            ssh_passphrase: ssh_passphrase.filter(|s| !s.is_empty()).map(Zeroizing::new),
+        }
+    }
+
     /// Returns `true` when no secret fields are populated.
     #[must_use]
     pub fn is_empty(&self) -> bool {
