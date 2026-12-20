@@ -50,7 +50,8 @@ pub struct TerminalLaunch {
     pub font_family: String,
     /// `terminal.font_size` in logical pixels.
     pub font_size: f32,
-    /// Optional command written to the PTY shortly after the shell attaches (e.g. `"claude\n"`).
+    /// Optional command executed directly via login shell (`exec <cmd>`) instead of an
+    /// interactive prompt (e.g. `"claude"`, `"codex"`, `"agy"`).
     pub initial_command: Option<String>,
 }
 
@@ -89,6 +90,19 @@ impl TerminalLaunch {
             self.cwd.as_deref(),
             java_home.as_deref(),
         );
+        if let Some(cmd) = self
+            .initial_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            config.args = vec![
+                "-l".to_owned(),
+                "-i".to_owned(),
+                "-c".to_owned(),
+                format!("exec {cmd}"),
+            ];
+        }
         config.scrollback = self.scrollback;
         if let Ok(paths) = kova_config::KovaPaths::resolve() {
             config
@@ -151,7 +165,6 @@ pub struct TerminalView {
     scroll_remainder: f32,
     java_home: Option<PathBuf>,
     last_attention: bool,
-    pending_initial_command: Option<String>,
     _spawn: Task<()>,
     _poll: Task<()>,
 }
@@ -205,7 +218,6 @@ impl TerminalView {
             scroll_remainder: 0.0,
             java_home: None,
             last_attention: false,
-            pending_initial_command: launch.initial_command.clone(),
             _spawn: spawn,
             _poll: poll,
         }
@@ -222,16 +234,6 @@ impl TerminalView {
                 self.session = Some(session);
                 self.java_home = java_home;
                 self.status = Status::Running;
-                if let Some(cmd) = self.pending_initial_command.take() {
-                    let timer_exec = cx.background_executor().clone();
-                    cx.spawn(async move |this, cx| {
-                        timer_exec.timer(Duration::from_millis(200)).await;
-                        drop(this.update(cx, |view, _cx| {
-                            let _ = view.write_text(&cmd);
-                        }));
-                    })
-                    .detach();
-                }
             }
             Err(err) => self.status = Status::Failed(err.to_string()),
         }

@@ -1091,7 +1091,7 @@ impl TerminalDock {
                 "Claude Code",
                 "1",
                 Some("Claude"),
-                Some("claude\n"),
+                Some("claude"),
             ))
             .child(item(
                 "terminal-new-menu-codex",
@@ -1099,7 +1099,7 @@ impl TerminalDock {
                 "Codex",
                 "2",
                 Some("Codex"),
-                Some("codex\n"),
+                Some("codex"),
             ))
             .child(item(
                 "terminal-new-menu-antigravity",
@@ -1107,7 +1107,7 @@ impl TerminalDock {
                 "Antigravity",
                 "3",
                 Some("Antigravity"),
-                Some("agy\n"),
+                Some("agy"),
             ))
     }
 
