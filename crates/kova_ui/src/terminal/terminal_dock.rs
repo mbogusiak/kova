@@ -6,9 +6,8 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use kova_config::KovaSettings;
 
@@ -935,7 +934,58 @@ impl TerminalDock {
         hover: gpui::Hsla,
         cx: &Context<'_, Self>,
     ) -> impl IntoElement {
-        let maximize_glyph = if self.is_maximized { "⤡" } else { "⤢" };
+        let theme = cx.global::<KovaTheme>();
+        let icon_color = if self.is_maximized {
+            text_primary
+        } else {
+            hsla_from_rgba(theme.text().secondary)
+        };
+        let min_color = hsla_from_rgba(theme.text().secondary);
+        let is_maximized = self.is_maximized;
+        let maximize_icon = vector_icon(14.0, 14.0, move |ox, oy, window| {
+            if is_maximized {
+                // Restore / unmaximize arrows pointing inward
+                stroke_segments(
+                    window,
+                    1.5,
+                    icon_color,
+                    &[
+                        &[(1.5, 12.5), (5.5, 8.5)],
+                        &[(2.5, 8.5), (5.5, 8.5), (5.5, 11.5)],
+                        &[(12.5, 1.5), (8.5, 5.5)],
+                        &[(8.5, 2.5), (8.5, 5.5), (11.5, 5.5)],
+                    ],
+                    ox,
+                    oy,
+                );
+            } else {
+                // Expand / maximize arrows pointing outward
+                stroke_segments(
+                    window,
+                    1.5,
+                    icon_color,
+                    &[
+                        &[(8.2, 5.8), (12.2, 1.8)],
+                        &[(8.8, 1.8), (12.2, 1.8), (12.2, 5.2)],
+                        &[(5.8, 8.2), (1.8, 12.2)],
+                        &[(1.8, 8.8), (1.8, 12.2), (5.2, 12.2)],
+                    ],
+                    ox,
+                    oy,
+                );
+            }
+        });
+        let minimize_icon = vector_icon(14.0, 14.0, move |ox, oy, window| {
+            stroke_segments(
+                window,
+                1.6,
+                min_color,
+                &[&[(2.5, 7.5), (11.5, 7.5)]],
+                ox,
+                oy,
+            );
+        });
+        let _ = text_muted;
         div()
             .flex_none()
             .flex()
@@ -945,16 +995,14 @@ impl TerminalDock {
             .child(
                 div()
                     .id("terminal-toggle-maximize")
-                    .w(px(24.0))
+                    .w(px(26.0))
                     .h(px(24.0))
                     .rounded(px(4.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(13.0))
-                    .text_color(text_muted)
                     .cursor_pointer()
-                    .hover(move |s| s.text_color(text_primary).bg(hover))
+                    .hover(move |s| s.bg(hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -962,21 +1010,19 @@ impl TerminalDock {
                         cx.stop_propagation();
                         cx.emit(TerminalDockEvent::ToggleMaximize);
                     }))
-                    .child(maximize_glyph),
+                    .child(maximize_icon),
             )
             .child(
                 div()
                     .id("terminal-minimize")
-                    .w(px(24.0))
+                    .w(px(26.0))
                     .h(px(24.0))
                     .rounded(px(4.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(12.0))
-                    .text_color(text_muted)
                     .cursor_pointer()
-                    .hover(move |s| s.text_color(text_primary).bg(hover))
+                    .hover(move |s| s.bg(hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -984,7 +1030,7 @@ impl TerminalDock {
                         cx.stop_propagation();
                         cx.emit(TerminalDockEvent::Minimize);
                     }))
-                    .child("—"),
+                    .child(minimize_icon),
             )
     }
 
@@ -1231,15 +1277,13 @@ impl Render for TerminalDock {
             .flex_1()
             .min_w(px(12.0))
             .h_full()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_dock, event: &MouseDownEvent, _window, cx| {
-                    if event.click_count >= 2 {
-                        cx.stop_propagation();
-                        cx.emit(TerminalDockEvent::ToggleMaximize);
-                    }
-                }),
-            );
+            .cursor_pointer()
+            .on_click(cx.listener(|_dock, event: &ClickEvent, _window, cx| {
+                if event.click_count() >= 2 {
+                    cx.stop_propagation();
+                    cx.emit(TerminalDockEvent::ToggleMaximize);
+                }
+            }));
 
         let window_controls = self.render_window_controls(text_primary, text_muted, hover, cx);
 

@@ -10450,7 +10450,9 @@ impl WorkspaceShell {
                 ));
             }
         }
-        if let Some(left) = self.render_left_dock(p, cx) {
+        if self.terminal_panel_state.mode() != TerminalPanelMode::Maximized
+            && let Some(left) = self.render_left_dock(p, cx)
+        {
             row = row.child(left).child(Self::splitter(
                 "left-splitter",
                 true,
