@@ -619,6 +619,7 @@ impl PaneState {
 /// Resizable island targeted by an in-progress splitter drag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DragTarget {
+    ProjectSidebar,
     LeftDock,
     RightDock,
     BottomPanel,
@@ -1123,6 +1124,8 @@ pub struct WorkspaceShell {
     console_read_only: HashSet<PathBuf>,
     /// Whether the cursor is currently hovering the left `Project` island (`KOVA-055`).
     project_dock_hovered: bool,
+    /// User-dragged width of the expanded left Project & Worktree sidebar (`160 px ..= 440 px`).
+    pub(super) project_sidebar_width_px: f32,
     /// Headless state of the expandable Project & Worktree sidebar (collapses to 48 px rail).
     project_rail: ProjectRailModel,
     /// Cached worktree lists for non-active projects expanded in the left sidebar.
@@ -1408,6 +1411,7 @@ impl WorkspaceShell {
             refactor_origin: None,
             console_read_only: HashSet::new(),
             project_dock_hovered: false,
+            project_sidebar_width_px: crate::dock::PROJECT_SIDEBAR_EXPANDED_WIDTH_PX,
             project_rail: ProjectRailModel::default(),
             sidebar_worktrees_cache: HashMap::new(),
             sidebar_worktrees_loading: HashSet::new(),
@@ -8034,6 +8038,9 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) {
         let (start_mouse, start_value) = match target {
+            DragTarget::ProjectSidebar => {
+                (f32::from(event.position.x), self.project_sidebar_width_px)
+            }
             DragTarget::LeftDock => (f32::from(event.position.x), self.dock_layout.left_width),
             DragTarget::RightDock => {
                 let width = if self.terminal_panel_state.mode() == TerminalPanelMode::Split {
@@ -8068,6 +8075,10 @@ impl WorkspaceShell {
         let x = f32::from(event.position.x);
         let y = f32::from(event.position.y);
         match drag.target {
+            DragTarget::ProjectSidebar => {
+                self.project_sidebar_width_px =
+                    (drag.start_value + (x - drag.start_mouse)).clamp(160.0, 440.0);
+            }
             DragTarget::LeftDock => self
                 .dock_layout
                 .set_left_width(drag.start_value + (x - drag.start_mouse)),
@@ -10420,9 +10431,18 @@ impl WorkspaceShell {
             .flex()
             .flex_row();
         if stripes {
-            row = row
-                .child(self.render_project_rail(p, cx))
-                .child(div().w(px(gap)).flex_none());
+            row = row.child(self.render_project_rail(p, cx));
+            if self.project_rail.sidebar_collapsed {
+                row = row.child(div().w(px(gap)).flex_none());
+            } else {
+                row = row.child(Self::splitter(
+                    "project-sidebar-splitter",
+                    true,
+                    DragTarget::ProjectSidebar,
+                    gap.max(5.0),
+                    cx,
+                ));
+            }
         }
         if let Some(left) = self.render_left_dock(p, cx) {
             row = row.child(left).child(Self::splitter(

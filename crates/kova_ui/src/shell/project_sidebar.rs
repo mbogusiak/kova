@@ -18,7 +18,7 @@ use kova_tools::git::{GitRepository, WorktreeRole};
 
 use super::worktree_bar::{WorktreeAccentSlot, WorktreeBarItem, WorktreeHostCommand};
 use super::{Palette, ProjectRailContextMenu, WorkspaceShell, rgb_hex};
-use crate::dock::{PROJECT_SIDEBAR_EXPANDED_WIDTH_PX, ProjectRailEntry, ProjectRailTooltip};
+use crate::dock::{ProjectRailEntry, ProjectRailTooltip};
 use crate::theme::{KovaTheme, hsla_from_rgba};
 
 /// Lightweight cached worktree entry for non-active projects expanded in the sidebar.
@@ -146,7 +146,7 @@ impl WorkspaceShell {
             .collect();
 
         div()
-            .w(px(PROJECT_SIDEBAR_EXPANDED_WIDTH_PX))
+            .w(px(self.project_sidebar_width_px))
             .h_full()
             .flex_none()
             .flex()
