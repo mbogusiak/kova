@@ -627,6 +627,11 @@ impl WorkspaceShell {
             self.active_pane,
             |pane| split_tree.contains(pane),
         );
+        if self.dock_layout.bottom_open == Some(DockToolId::DatabaseResults)
+            && !self.has_bottom_db_results()
+        {
+            self.dock_layout.bottom_open = None;
+        }
         if self.dock_layout.left_open == Some(DockToolId::Commit) {
             self.refresh_commit_dock(window, cx);
         }
@@ -908,8 +913,29 @@ impl WorkspaceShell {
         cx: &mut Context<'_, Self>,
     ) {
         self.emit_save_session(cx);
-        if let Some(prev_root) = self.active_project_root.clone()
-            && self.project_tree.node_count() > 0
+        let db_editor_tabs: Vec<(PathBuf, String, u64, bool)> = self
+            .panes
+            .get(&self.active_pane)
+            .map(|pane| {
+                let active_id = pane.tabs.active_tab_id();
+                pane.tabs
+                    .tabs()
+                    .iter()
+                    .filter_map(|tab| {
+                        let &qid = pane.db_result_tabs.get(&tab.id)?;
+                        let path = tab.path.clone()?;
+                        Some((path, tab.title.clone(), qid, Some(tab.id) == active_id))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(prev_root) = self
+            .active_project_root
+            .clone()
+            .or_else(|| self.canonical_project_root().map(Path::to_path_buf))
+            && (self.project_tree.node_count() > 0
+                || !db_editor_tabs.is_empty()
+                || !self.db_results.tabs.is_empty())
         {
             self.project_switch_cache.insert(
                 prev_root,
@@ -918,8 +944,16 @@ impl WorkspaceShell {
                     build_tools: self.build_tools.clone(),
                     git_branch: self.status_bar.git_branch.clone(),
                     workspace_modules: self.workspace_modules.clone(),
+                    db_results: self.db_results.clone(),
+                    db_editor_tabs,
+                    db_export_menu_open: self.db_export_menu_open,
                 },
             );
+        }
+        // Snapshot the live outgoing worktree BEFORE `reset_project_state` clears panes and
+        // `db_results`, so switching back restores open DB table tabs & editors intact.
+        if let Some(prev_key) = self.active_worktree.take() {
+            self.snapshot_outgoing_worktree(prev_key);
         }
         self.active_project_root = Some(root.clone());
         self.project.switch_to(root.clone());
@@ -935,6 +969,22 @@ impl WorkspaceShell {
             self.build_tools = cached.build_tools;
             self.status_bar.git_branch = cached.git_branch;
             self.workspace_modules = cached.workspace_modules;
+            self.db_results = cached.db_results;
+            self.db_export_menu_open = cached.db_export_menu_open;
+            if let Some(pane) = self.panes.get_mut(&self.active_pane) {
+                let mut active_db_tab = None;
+                for (path, title, query_id, was_active) in cached.db_editor_tabs {
+                    let tab_id = pane.tabs.open_or_focus(Some(path.as_path()), title, "SQL");
+                    pane.db_result_tabs.insert(tab_id, query_id);
+                    if was_active {
+                        active_db_tab = Some((tab_id, query_id));
+                    }
+                }
+                if let Some((tab_id, query_id)) = active_db_tab {
+                    pane.tabs.select_tab(tab_id);
+                    self.db_results.select_tab(query_id);
+                }
+            }
             self.refresh_worktree_in_background(cx);
         } else {
             self.load_project(cx);
@@ -972,6 +1022,10 @@ impl WorkspaceShell {
     }
 
     /// Drops every piece of state that belongs to the previous project.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "resets all per-project shell fields atomically on project switch"
+    )]
     pub(super) fn reset_project_state(&mut self, cx: &mut Context<'_, Self>) {
         self.session_ready = false;
         self.session_workspace_hash = None;
@@ -1062,9 +1116,11 @@ impl WorkspaceShell {
         self.active_port_badge = None;
         self.run_panel_shows_project = false;
         self.project_run_label.borrow_mut().take();
-        if let Some(cancel) = &self.cancel_run_sink {
+        if let Some(cancel) = &self.cancel_run_sink
+            && let Some(wt_id) = self.active_worktree_id()
+        {
             cancel(super::CancelRunRequest::new(
-                self.active_worktree_id(),
+                Some(wt_id),
                 super::CancelRunKind::All,
             ));
         }

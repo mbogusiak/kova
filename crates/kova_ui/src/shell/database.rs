@@ -64,7 +64,7 @@ impl WorkspaceShell {
             .any(|pane| pane.db_result_tabs.values().any(|&qid| qid == query_id))
     }
 
-    fn has_bottom_db_results(&self) -> bool {
+    pub(super) fn has_bottom_db_results(&self) -> bool {
         self.db_results
             .tabs
             .iter()

@@ -839,6 +839,10 @@ struct ProjectSwitchCache {
     build_tools: BuildToolsState,
     git_branch: String,
     workspace_modules: Vec<kova_core::WorkspaceModule>,
+    db_results: DatabaseResultsModel,
+    /// Open DB table tabs in the active editor: `(path, title, query_id, was_active)`.
+    db_editor_tabs: Vec<(PathBuf, String, u64, bool)>,
+    db_export_menu_open: bool,
 }
 
 /// Root GPUI view implementing the `IntelliJ` New UI Islands shell.

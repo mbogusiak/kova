@@ -286,7 +286,7 @@ impl WorkspaceShell {
         false
     }
 
-    fn snapshot_outgoing_worktree(&mut self, prev_key: WorktreeContextKey) {
+    pub(super) fn snapshot_outgoing_worktree(&mut self, prev_key: WorktreeContextKey) {
         let root_pane = PaneId(1);
         let mut fresh_panes = HashMap::new();
         fresh_panes.insert(root_pane, PaneState::new(root_pane));
