@@ -36,7 +36,7 @@ pub use conflict::{
     ConflictBlock, ConflictChoice, ConflictStages, MergeHunk, MergeModel, MergeResultLine,
     parse_conflicts,
 };
-pub use context_ops::GitContextOperation;
+pub use context_ops::{GitContextOperation, GitResetMode};
 pub use diff::{
     DiffHunk, DiffLine, DiffLineKind, DiffTarget, FileDiff, GutterHunk, IntralineSpan,
     LineChangeKind, SideBySideCell, SideBySideRow, UnifiedDiffRow, apply_hunk, base_line_for,

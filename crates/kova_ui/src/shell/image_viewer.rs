@@ -9,9 +9,9 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement as _, ObjectFit,
-    ParentElement as _, RetainAllImageCache, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, Window, div, img, px,
+    AnyElement, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement as _,
+    MouseButton, MouseDownEvent, ObjectFit, ParentElement as _, RetainAllImageCache, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img, px,
 };
 
 use super::{Palette, WorkspaceShell};
@@ -31,14 +31,14 @@ pub(super) enum ImageZoomMode {
 }
 
 impl ImageZoomMode {
-    fn label(self) -> String {
+    pub(super) fn label(self) -> String {
         match self {
             Self::Fit => "Fit".to_owned(),
             Self::Percent(pct) => format!("{pct}%"),
         }
     }
 
-    fn zoom_in(self) -> Self {
+    pub(super) fn zoom_in(self) -> Self {
         let current = match self {
             Self::Fit => 100,
             Self::Percent(p) => p,
@@ -51,7 +51,7 @@ impl ImageZoomMode {
         Self::Percent(next)
     }
 
-    fn zoom_out(self) -> Self {
+    pub(super) fn zoom_out(self) -> Self {
         let current = match self {
             Self::Fit => 100,
             Self::Percent(p) => p,
@@ -73,6 +73,8 @@ pub(super) struct ImageTabState {
     pub(super) file_size_bytes: u64,
     pub(super) dimensions: Option<(u32, u32)>,
     pub(super) zoom: ImageZoomMode,
+    /// When `true`, displays a high-contrast neutral backdrop behind transparent PNG/SVG images.
+    pub(super) show_chessboard: bool,
     /// Per-tab GPU image cache; drops GPU textures automatically when the tab closes.
     pub(super) cache: Entity<RetainAllImageCache>,
 }
@@ -229,6 +231,7 @@ impl WorkspaceShell {
                         file_size_bytes,
                         dimensions,
                         zoom: ImageZoomMode::Fit,
+                        show_chessboard: false,
                         cache,
                     },
                 );
@@ -255,6 +258,22 @@ impl WorkspaceShell {
             .and_then(|pane| pane.image_views.get_mut(&tab_id))
         {
             entry.zoom = next;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_image_chessboard(
+        &mut self,
+        pane_id: PaneId,
+        tab_id: TabId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(entry) = self
+            .panes
+            .get_mut(&pane_id)
+            .and_then(|pane| pane.image_views.get_mut(&tab_id))
+        {
+            entry.show_chessboard = !entry.show_chessboard;
             cx.notify();
         }
     }
@@ -372,6 +391,19 @@ impl WorkspaceShell {
                                 );
                             },
                         )),
+                    )
+                    .child(
+                        zoom_button(
+                            format!("img-chessboard-{}-{}", pane_id.0, tab_id.0),
+                            "▦",
+                            state.show_chessboard,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _window, cx| {
+                                this.toggle_image_chessboard(pane_id, tab_id, cx);
+                            },
+                        )),
                     ),
             );
 
@@ -386,9 +418,18 @@ impl WorkspaceShell {
                     .child(format!("Unable to decode image: {path_display}"))
                     .into_any_element()
             });
+        let img_backdrop = if state.show_chessboard {
+            gpui::hsla(0.0, 0.0, 0.84, 1.0)
+        } else {
+            canvas_bg
+        };
 
         let canvas = match state.zoom {
             ImageZoomMode::Fit => div()
+                .id(SharedString::from(format!(
+                    "img-canvas-fit-{}-{}",
+                    pane_id.0, tab_id.0
+                )))
                 .flex_1()
                 .size_full()
                 .min_w(px(0.0))
@@ -399,11 +440,30 @@ impl WorkspaceShell {
                 .items_center()
                 .justify_center()
                 .overflow_hidden()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_image_context_menu(pane_id, tab_id, event.position, window, cx);
+                    }),
+                )
                 .child(
-                    base_img
-                        .object_fit(ObjectFit::ScaleDown)
+                    div()
                         .max_w_full()
-                        .max_h_full(),
+                        .max_h_full()
+                        .bg(img_backdrop)
+                        .border_1()
+                        .border_color(if state.show_chessboard {
+                            p.border_focus
+                        } else {
+                            p.border_subtle
+                        })
+                        .child(
+                            base_img
+                                .object_fit(ObjectFit::ScaleDown)
+                                .max_w_full()
+                                .max_h_full(),
+                        ),
                 )
                 .into_any_element(),
             ImageZoomMode::Percent(pct) => {
@@ -435,7 +495,31 @@ impl WorkspaceShell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(sized_img)
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_image_context_menu(
+                                pane_id,
+                                tab_id,
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .bg(img_backdrop)
+                            .border_1()
+                            .border_color(if state.show_chessboard {
+                                p.border_focus
+                            } else {
+                                p.border_subtle
+                            })
+                            .child(sized_img),
+                    )
                     .into_any_element()
             }
         };

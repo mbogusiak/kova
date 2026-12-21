@@ -9,6 +9,27 @@ use kova_config::{ChildProcessEnvironment, WorktreePathBoundary, redact_sensitiv
 
 use super::{GitError, GitRepository, GitResult};
 
+/// Mode for `git reset` invoked from the Git context submenu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitResetMode {
+    /// Keep index and working tree (`git reset --soft`).
+    Soft,
+    /// Reset index, keep working tree (`git reset --mixed`).
+    Mixed,
+    /// Discard index and working tree changes (`git reset --hard`).
+    Hard,
+}
+
+impl GitResetMode {
+    const fn flag(self) -> &'static str {
+        match self {
+            Self::Soft => "--soft",
+            Self::Mixed => "--mixed",
+            Self::Hard => "--hard",
+        }
+    }
+}
+
 /// A repository operation exposed by the Git context submenu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitContextOperation {
@@ -22,6 +43,15 @@ pub enum GitContextOperation {
     Merge(String),
     /// Rebase the current branch onto the named branch or commit.
     Rebase(String),
+    /// Create a lightweight Git tag pointing at `HEAD`.
+    CreateTag(String),
+    /// Reset `HEAD` to `revision` using `mode`.
+    ResetHead {
+        /// Soft, mixed, or hard reset mode.
+        mode: GitResetMode,
+        /// Target revision (e.g. `HEAD~1`).
+        revision: String,
+    },
     /// Stash working-tree changes with an optional message.
     Stash(String),
     /// Apply and remove the most recent stash entry.
@@ -35,7 +65,14 @@ impl GitContextOperation {
     pub const fn is_destructive(&self) -> bool {
         matches!(
             self,
-            Self::Rollback(_) | Self::Merge(_) | Self::Rebase(_) | Self::Unstash
+            Self::Rollback(_)
+                | Self::Merge(_)
+                | Self::Rebase(_)
+                | Self::ResetHead {
+                    mode: GitResetMode::Hard,
+                    ..
+                }
+                | Self::Unstash
         )
     }
 }
@@ -87,7 +124,16 @@ impl GitRepository {
                     ],
                 )
             }
-            GitContextOperation::Push => self.run_context_git("push", &["push"]),
+            GitContextOperation::Push => match self.run_context_git("push", &["push"]) {
+                Ok(out) => Ok(out),
+                Err(GitError::RemoteCommandFailed { ref message, .. })
+                    if message.contains("has no upstream branch")
+                        || message.contains("set-upstream") =>
+                {
+                    self.run_context_git("push", &["push", "--set-upstream", "origin", "HEAD"])
+                }
+                Err(err) => Err(err),
+            },
             GitContextOperation::Merge(revision) => {
                 validate_revision(revision)?;
                 self.run_context_git("merge", &["merge", "--", revision])
@@ -95,6 +141,14 @@ impl GitRepository {
             GitContextOperation::Rebase(revision) => {
                 validate_revision(revision)?;
                 self.run_context_git("rebase", &["rebase", "--", revision])
+            }
+            GitContextOperation::CreateTag(tag_name) => {
+                validate_revision(tag_name)?;
+                self.run_context_git("tag", &["tag", "--", tag_name])
+            }
+            GitContextOperation::ResetHead { mode, revision } => {
+                validate_revision(revision)?;
+                self.run_context_git("reset", &["reset", mode.flag(), revision])
             }
             GitContextOperation::Stash(message) => {
                 if message.trim().is_empty() {
@@ -123,9 +177,18 @@ impl GitRepository {
             }
             GitContextOperation::Merge(_)
             | GitContextOperation::Rebase(_)
+            | GitContextOperation::ResetHead {
+                mode: GitResetMode::Hard,
+                ..
+            }
             | GitContextOperation::Unstash => status.into_iter().map(|entry| entry.path).collect(),
             GitContextOperation::Add(_)
             | GitContextOperation::Push
+            | GitContextOperation::CreateTag(_)
+            | GitContextOperation::ResetHead {
+                mode: GitResetMode::Soft | GitResetMode::Mixed,
+                ..
+            }
             | GitContextOperation::Stash(_) => Vec::new(),
         };
         if !affected.is_empty() {
@@ -202,6 +265,56 @@ impl GitRepository {
         Ok(output.lines().map(str::to_owned).collect())
     }
 
+    /// Lists configured remotes (`git remote -v`) with credentials redacted.
+    ///
+    /// # Errors
+    /// Returns an error when `git remote -v` fails.
+    pub fn list_remotes(&self) -> GitResult<String> {
+        self.run_context_git("remote", &["remote", "-v"])
+    }
+
+    /// Resolves a browser-openable HTTPS URL for the repository (and optional `rel_path` on the
+    /// current branch/commit), supporting GitHub, GitLab, and Bitbucket SSH/HTTPS remotes.
+    ///
+    /// # Errors
+    /// Returns an error when no remote is configured or its URL cannot be mapped to HTTPS.
+    pub fn remote_web_url(&self, rel_path: Option<&str>) -> GitResult<String> {
+        let raw_url = self
+            .run_context_git("remote", &["remote", "get-url", "origin"])
+            .or_else(|_| {
+                let names = self.run_context_git("remote", &["remote"])?;
+                let first = names
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .ok_or_else(|| GitError::Gix("no Git remotes configured".to_owned()))?;
+                self.run_context_git("remote", &["remote", "get-url", first])
+            })?;
+        let base = normalize_remote_to_https(&raw_url).ok_or_else(|| {
+            GitError::Gix(format!("unsupported remote URL format: {}", raw_url.trim()))
+        })?;
+        let Some(path) = rel_path
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && *p != ".")
+        else {
+            return Ok(base);
+        };
+        let normalized_path = self.relative_path(path)?;
+        let ref_name = match self.head()? {
+            super::HeadState::Branch(name)
+            | super::HeadState::Detached(name)
+            | super::HeadState::Unborn(name) => name,
+        };
+        let encoded_path = normalized_path.replace(' ', "%20");
+        if base.contains("gitlab") {
+            Ok(format!("{base}/-/blob/{ref_name}/{encoded_path}"))
+        } else if base.contains("bitbucket") {
+            Ok(format!("{base}/src/{ref_name}/{encoded_path}"))
+        } else {
+            Ok(format!("{base}/blob/{ref_name}/{encoded_path}"))
+        }
+    }
+
     fn git_process_boundary(
         &self,
         op: &'static str,
@@ -248,6 +361,32 @@ impl GitRepository {
     }
 }
 
+pub(crate) fn normalize_remote_to_https(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let host_and_path = rest.rsplit_once('@').map_or(rest, |(_, rhs)| rhs);
+        return (!host_and_path.is_empty()).then(|| format!("https://{host_and_path}"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        let host_and_path = rest.rsplit_once('@').map_or(rest, |(_, rhs)| rhs);
+        return (!host_and_path.is_empty()).then(|| format!("http://{host_and_path}"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("ssh://") {
+        let without_user = rest.rsplit_once('@').map_or(rest, |(_, rhs)| rhs);
+        return (!without_user.is_empty()).then(|| format!("https://{without_user}"));
+    }
+    // SCP-like syntax: `git@github.com:org/repo`
+    if let Some((_, rhs)) = trimmed.split_once('@')
+        && let Some((host, path)) = rhs.split_once(':')
+        && !host.is_empty()
+        && !path.is_empty()
+    {
+        return Some(format!("https://{host}/{path}"));
+    }
+    None
+}
+
 pub(crate) fn validate_revision(revision: &str) -> GitResult<()> {
     if revision.trim().is_empty()
         || revision.starts_with('-')
@@ -267,5 +406,22 @@ mod tests {
         assert!(validate_revision("--delete").is_err());
         assert!(validate_revision("").is_err());
         assert!(validate_revision("main").is_ok());
+    }
+
+    #[test]
+    fn normalizes_ssh_and_https_remotes_without_leaking_credentials() {
+        assert_eq!(
+            normalize_remote_to_https("git@github.com:mbogusiak/kova.git").as_deref(),
+            Some("https://github.com/mbogusiak/kova")
+        );
+        assert_eq!(
+            normalize_remote_to_https("ssh://git@gitlab.com/team/service.git").as_deref(),
+            Some("https://gitlab.com/team/service")
+        );
+        assert_eq!(
+            normalize_remote_to_https("https://token@github.com/mbogusiak/kova.git").as_deref(),
+            Some("https://github.com/mbogusiak/kova")
+        );
+        assert_eq!(normalize_remote_to_https("/local/bare/repo"), None);
     }
 }

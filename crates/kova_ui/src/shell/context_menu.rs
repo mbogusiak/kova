@@ -20,7 +20,7 @@ use kova_syntax::{
     EntryPoint, EntryPointKind, LanguageRegistry, SyntaxEngine, SyntaxEngineConfig,
     detect_entry_points, detect_language,
 };
-use kova_tools::git::GitContextOperation;
+use kova_tools::git::{GitContextOperation, GitResetMode};
 
 use super::{NewEntryKind, Palette, WorkspaceShell, line_comment_prefix};
 use crate::database::explorer::{DB_JUMP_TO_DATA_LIMIT, DbNodeKey};
@@ -73,6 +73,10 @@ pub(super) enum ContextMenuAction {
     DebugEntryPoint(EntryPoint),
     /// Jump to definition at the right-clicked UTF-8 byte offset.
     EditorGoToDefinition(usize),
+    /// Find usages (project-wide search) for the symbol at the right-clicked byte offset.
+    EditorFindUsages(usize),
+    /// Open the Refactor This menu (`⇧F6` / `⌃T`).
+    EditorRefactor,
     /// Cut active selection/line to clipboard.
     EditorCut,
     /// Copy active selection/line to clipboard.
@@ -83,6 +87,32 @@ pub(super) enum ContextMenuAction {
     EditorToggleLineComment,
     /// Reformat active buffer.
     EditorReformatCode,
+    /// Copy the workspace-relative path of the clicked file/node to the clipboard.
+    CopyRelativePath(PathBuf),
+    /// Copy `rel/path:line` reference to the clipboard.
+    CopyPathWithLine(PathBuf, usize),
+    /// Open the target file in the OS default external application (`open` / `xdg-open`).
+    OpenInExternalApp(PathBuf),
+    /// Save a local Shadow Checkpoint snapshot (`Local History`).
+    LocalHistorySaveCheckpoint,
+    /// Restore the latest local Shadow Checkpoint snapshot (`Local History`).
+    LocalHistoryRestoreLatest,
+    /// Adjust zoom mode on an open image preview tab.
+    ImageZoom {
+        /// Pane containing the image tab.
+        pane_id: crate::dock::PaneId,
+        /// Target image tab identifier.
+        tab_id: crate::dock::TabId,
+        /// Desired zoom mode.
+        mode: super::image_viewer::ImageZoomMode,
+    },
+    /// Toggle checkerboard transparency backdrop on an open image preview tab.
+    ImageToggleChessboard {
+        /// Pane containing the image tab.
+        pane_id: crate::dock::PaneId,
+        /// Target image tab identifier.
+        tab_id: crate::dock::TabId,
+    },
     /// Run all tests in the selected *Project* tree file or directory.
     ProjectRunTests {
         /// Project-relative path of the clicked node (empty for project root).
@@ -234,8 +264,12 @@ pub(super) enum GitContextCommand {
     Rebase,
     Branches,
     NewBranch,
+    NewTag,
+    ResetHead,
     Stash,
     Unstash,
+    OpenOnRemote,
+    ShowRemotes,
 }
 
 const GIT_MENU_ROWS: &[(GitContextCommand, &str, &str, Option<&str>)] = &[
@@ -294,7 +328,7 @@ const GIT_MENU_ROWS: &[(GitContextCommand, &str, &str, Option<&str>)] = &[
         "Rollback...",
         Some("⌥⌘Z"),
     ),
-    (GitContextCommand::Push, "push", "Push...", Some("⌥⌘K")),
+    (GitContextCommand::Push, "push", "Push...", Some("⇧⌘K")),
     (GitContextCommand::Pull, "pull", "Pull...", None),
     (GitContextCommand::Fetch, "fetch", "Fetch", None),
     (GitContextCommand::Merge, "merge", "Merge...", None),
@@ -306,11 +340,30 @@ const GIT_MENU_ROWS: &[(GitContextCommand, &str, &str, Option<&str>)] = &[
         "New Branch...",
         Some("⌥⌘N"),
     ),
+    (GitContextCommand::NewTag, "new-tag", "New Tag...", None),
+    (
+        GitContextCommand::ResetHead,
+        "reset-head",
+        "Reset HEAD...",
+        None,
+    ),
     (GitContextCommand::Stash, "stash", "Stash Changes...", None),
     (
         GitContextCommand::Unstash,
         "unstash",
         "Unstash Changes...",
+        None,
+    ),
+    (
+        GitContextCommand::OpenOnRemote,
+        "open-on-remote",
+        "Open on GitHub / GitLab",
+        None,
+    ),
+    (
+        GitContextCommand::ShowRemotes,
+        "show-remotes",
+        "Show Remotes",
         None,
     ),
 ];
@@ -325,6 +378,7 @@ fn build_git_submenu(target: &GitContextTarget, macos: bool) -> Vec<ContextMenuI
                 | GitContextCommand::Merge
                 | GitContextCommand::Branches
                 | GitContextCommand::Stash
+                | GitContextCommand::OpenOnRemote
         ) {
             items.push(ContextMenuItem::Separator);
         }
@@ -381,6 +435,8 @@ impl GitPromptState {
             GitContextCommand::CompareBranch => "Compare with Branch or Tag",
             GitContextCommand::Merge => "Merge Branch or Tag",
             GitContextCommand::Rebase => "Rebase onto Branch or Tag",
+            GitContextCommand::NewTag => "New Tag Name (at HEAD)",
+            GitContextCommand::ResetHead => "Reset HEAD (e.g. HEAD~1, soft HEAD~1, hard HEAD~1)",
             GitContextCommand::Stash => "Stash Changes (optional message)",
             GitContextCommand::Rollback => "Rollback Changes (type ROLLBACK)",
             _ => "Git",
@@ -782,6 +838,14 @@ pub(super) fn build_project_tree_context_menu(
         enabled: true,
         action: ContextMenuAction::ProjectCopyPath(rel_path.clone()),
     });
+    items.push(ContextMenuItem::Action {
+        id: "project-copy-rel-path",
+        icon: ContextMenuIcon::None,
+        label: "Copy Relative Path".to_owned(),
+        shortcut: if macos { Some("⇧⌘C") } else { None },
+        enabled: !rel_path.as_os_str().is_empty(),
+        action: ContextMenuAction::CopyRelativePath(rel_path.clone()),
+    });
 
     let reveal_label = if macos {
         "Reveal in Finder"
@@ -796,8 +860,18 @@ pub(super) fn build_project_tree_context_menu(
         label: reveal_label.to_owned(),
         shortcut: None,
         enabled: true,
-        action: ContextMenuAction::ProjectRevealInFinder(rel_path),
+        action: ContextMenuAction::ProjectRevealInFinder(rel_path.clone()),
     });
+    if !is_dir {
+        items.push(ContextMenuItem::Action {
+            id: "project-open-external",
+            icon: ContextMenuIcon::None,
+            label: "Open in External App".to_owned(),
+            shortcut: if macos { Some("⌥⌘F4") } else { None },
+            enabled: true,
+            action: ContextMenuAction::OpenInExternalApp(rel_path),
+        });
+    }
 
     items
 }
@@ -1433,6 +1507,10 @@ impl ContextMenuState {
 
 impl WorkspaceShell {
     /// Opens the editor right-click context menu at `position` for `(row, byte)`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "assembles editor navigation, refactoring, path copy, Local History, and Git entries"
+    )]
     pub(super) fn open_editor_context_menu(
         &mut self,
         position: Point<Pixels>,
@@ -1452,6 +1530,8 @@ impl WorkspaceShell {
             .and_then(|item| item.text())
             .is_some_and(|text| !text.is_empty());
 
+        let read_only = editor.read(cx).is_read_only();
+        let macos = cfg!(target_os = "macos");
         let mut items = {
             let ed = editor.read(cx);
             let enclosing = ed
@@ -1461,11 +1541,72 @@ impl WorkspaceShell {
                 enclosing,
                 clicked_byte: byte,
                 can_go_to_definition: ed.can_go_to_definition_at(byte),
-                read_only: ed.is_read_only(),
+                read_only,
                 can_paste,
-                macos: cfg!(target_os = "macos"),
+                macos,
             })
         };
+        items.push(ContextMenuItem::Separator);
+        items.push(ContextMenuItem::Action {
+            id: "find-usages",
+            icon: ContextMenuIcon::None,
+            label: "Find Usages".to_owned(),
+            shortcut: Some(if macos { "⌥F7" } else { "Alt+F7" }),
+            enabled: true,
+            action: ContextMenuAction::EditorFindUsages(byte),
+        });
+        items.push(ContextMenuItem::Action {
+            id: "refactor-this",
+            icon: ContextMenuIcon::None,
+            label: "Refactor...".to_owned(),
+            shortcut: Some(if macos { "⌃T" } else { "Ctrl+Alt+Shift+T" }),
+            enabled: !read_only,
+            action: ContextMenuAction::EditorRefactor,
+        });
+        if let Some(key) = self.active_document_key() {
+            items.push(ContextMenuItem::Separator);
+            items.push(ContextMenuItem::Action {
+                id: "editor-copy-rel-path",
+                icon: ContextMenuIcon::None,
+                label: "Copy Relative Path".to_owned(),
+                shortcut: if macos { Some("⇧⌘C") } else { None },
+                enabled: true,
+                action: ContextMenuAction::CopyRelativePath(key.clone()),
+            });
+            items.push(ContextMenuItem::Action {
+                id: "editor-copy-path-line",
+                icon: ContextMenuIcon::None,
+                label: format!("Copy Path:Line ({})", row.saturating_add(1)),
+                shortcut: None,
+                enabled: true,
+                action: ContextMenuAction::CopyPathWithLine(key.clone(), row.saturating_add(1)),
+            });
+            items.push(ContextMenuItem::Action {
+                id: "editor-open-external",
+                icon: ContextMenuIcon::None,
+                label: "Open in External App".to_owned(),
+                shortcut: if macos { Some("⌥⌘F4") } else { None },
+                enabled: self.disk_path_for_key(&key).is_some(),
+                action: ContextMenuAction::OpenInExternalApp(key.clone()),
+            });
+        }
+        items.push(ContextMenuItem::Separator);
+        items.push(ContextMenuItem::Action {
+            id: "local-history-save",
+            icon: ContextMenuIcon::None,
+            label: "Local History: Save Checkpoint".to_owned(),
+            shortcut: None,
+            enabled: self.project.root().is_some(),
+            action: ContextMenuAction::LocalHistorySaveCheckpoint,
+        });
+        items.push(ContextMenuItem::Action {
+            id: "local-history-restore",
+            icon: ContextMenuIcon::None,
+            label: "Local History: Restore Latest".to_owned(),
+            shortcut: None,
+            enabled: self.project.root().is_some(),
+            action: ContextMenuAction::LocalHistoryRestoreLatest,
+        });
         if let (Some(repo), Some(key)) = (self.git_repo.as_ref(), self.active_document_key()) {
             let path = self
                 .disk_path_for_key(&key)
@@ -1479,6 +1620,166 @@ impl WorkspaceShell {
                 }));
             }
         }
+        self.context_menu = Some(ContextMenuState::new(ContextMenuModel::new(
+            (f32::from(position.x), f32::from(position.y)),
+            items,
+        )));
+        cx.notify();
+    }
+
+    /// Opens the right-click context menu for an open image preview tab (`Zoom`, `Chessboard`,
+    /// `Copy Path`, `Reveal in Finder`, `Open in External App`, and `Git ›`).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "builds complete image viewer context menu with zoom, backdrop, file, and Git entries"
+    )]
+    pub(super) fn open_image_context_menu(
+        &mut self,
+        pane_id: crate::dock::PaneId,
+        tab_id: crate::dock::TabId,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.close_completion_popup(cx);
+        self.close_hover_doc(cx);
+        self.close_project_options(cx);
+        self.set_active_pane(pane_id, cx);
+        self.focus_active_editor(window, cx);
+
+        let Some((rel_path, abs_path, zoom, show_chessboard)) =
+            self.panes.get(&pane_id).and_then(|pane| {
+                let img_state = pane.image_views.get(&tab_id)?;
+                let rel = pane
+                    .tabs
+                    .tabs()
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| t.path.clone())
+                    .unwrap_or_else(|| img_state.abs_path.clone());
+                Some((
+                    rel,
+                    img_state.abs_path.clone(),
+                    img_state.zoom,
+                    img_state.show_chessboard,
+                ))
+            })
+        else {
+            return;
+        };
+
+        let macos = cfg!(target_os = "macos");
+        let mut items = vec![
+            ContextMenuItem::Action {
+                id: "image-zoom-in",
+                icon: ContextMenuIcon::None,
+                label: "Zoom In".to_owned(),
+                shortcut: if macos { Some("⌘+") } else { Some("Ctrl++") },
+                enabled: true,
+                action: ContextMenuAction::ImageZoom {
+                    pane_id,
+                    tab_id,
+                    mode: zoom.zoom_in(),
+                },
+            },
+            ContextMenuItem::Action {
+                id: "image-zoom-out",
+                icon: ContextMenuIcon::None,
+                label: "Zoom Out".to_owned(),
+                shortcut: if macos { Some("⌘-") } else { Some("Ctrl+-") },
+                enabled: true,
+                action: ContextMenuAction::ImageZoom {
+                    pane_id,
+                    tab_id,
+                    mode: zoom.zoom_out(),
+                },
+            },
+            ContextMenuItem::Action {
+                id: "image-actual-size",
+                icon: ContextMenuIcon::None,
+                label: "1:1 Actual Size".to_owned(),
+                shortcut: None,
+                enabled: zoom != super::image_viewer::ImageZoomMode::Percent(100),
+                action: ContextMenuAction::ImageZoom {
+                    pane_id,
+                    tab_id,
+                    mode: super::image_viewer::ImageZoomMode::Percent(100),
+                },
+            },
+            ContextMenuItem::Action {
+                id: "image-fit-window",
+                icon: ContextMenuIcon::None,
+                label: "Fit Zoom to Window".to_owned(),
+                shortcut: None,
+                enabled: zoom != super::image_viewer::ImageZoomMode::Fit,
+                action: ContextMenuAction::ImageZoom {
+                    pane_id,
+                    tab_id,
+                    mode: super::image_viewer::ImageZoomMode::Fit,
+                },
+            },
+            ContextMenuItem::Separator,
+            ContextMenuItem::Action {
+                id: "image-toggle-chessboard",
+                icon: ContextMenuIcon::None,
+                label: if show_chessboard {
+                    "Hide Chessboard".to_owned()
+                } else {
+                    "Show Chessboard".to_owned()
+                },
+                shortcut: None,
+                enabled: true,
+                action: ContextMenuAction::ImageToggleChessboard { pane_id, tab_id },
+            },
+            ContextMenuItem::Separator,
+            ContextMenuItem::Action {
+                id: "image-copy-path",
+                icon: ContextMenuIcon::None,
+                label: "Copy Path".to_owned(),
+                shortcut: None,
+                enabled: true,
+                action: ContextMenuAction::ProjectCopyPath(rel_path.clone()),
+            },
+            ContextMenuItem::Action {
+                id: "image-copy-rel-path",
+                icon: ContextMenuIcon::None,
+                label: "Copy Relative Path".to_owned(),
+                shortcut: if macos { Some("⇧⌘C") } else { None },
+                enabled: true,
+                action: ContextMenuAction::CopyRelativePath(rel_path.clone()),
+            },
+            ContextMenuItem::Action {
+                id: "image-reveal",
+                icon: ContextMenuIcon::None,
+                label: if macos {
+                    "Reveal in Finder".to_owned()
+                } else {
+                    "Show in File Manager".to_owned()
+                },
+                shortcut: None,
+                enabled: true,
+                action: ContextMenuAction::ProjectRevealInFinder(rel_path.clone()),
+            },
+            ContextMenuItem::Action {
+                id: "image-open-external",
+                icon: ContextMenuIcon::None,
+                label: "Open in External App".to_owned(),
+                shortcut: if macos { Some("⌥⌘F4") } else { None },
+                enabled: true,
+                action: ContextMenuAction::OpenInExternalApp(rel_path),
+            },
+        ];
+
+        if let Some(repo) = self.git_repo.as_ref()
+            && let Ok(git_rel) = repo.relative_path(&abs_path)
+        {
+            items.push(ContextMenuItem::Separator);
+            items.push(git_parent_item(GitContextTarget {
+                path: Some(git_rel),
+                selection: None,
+            }));
+        }
+
         self.context_menu = Some(ContextMenuState::new(ContextMenuModel::new(
             (f32::from(position.x), f32::from(position.y)),
             items,
@@ -1548,6 +1849,25 @@ impl WorkspaceShell {
             cfg!(target_os = "macos"),
             cfg!(target_os = "windows"),
         );
+        if self.project.root().is_some() {
+            items.push(ContextMenuItem::Separator);
+            items.push(ContextMenuItem::Action {
+                id: "project-local-history-save",
+                icon: ContextMenuIcon::None,
+                label: "Local History: Save Checkpoint".to_owned(),
+                shortcut: None,
+                enabled: true,
+                action: ContextMenuAction::LocalHistorySaveCheckpoint,
+            });
+            items.push(ContextMenuItem::Action {
+                id: "project-local-history-restore",
+                icon: ContextMenuIcon::None,
+                label: "Local History: Restore Latest".to_owned(),
+                shortcut: None,
+                enabled: true,
+                action: ContextMenuAction::LocalHistoryRestoreLatest,
+            });
+        }
         if let (Some(repo), Some(root)) = (self.git_repo.as_ref(), self.project.root()) {
             let path = repo.relative_path(root.join(rel_path)).ok();
             items.push(ContextMenuItem::Separator);
@@ -1788,6 +2108,10 @@ impl WorkspaceShell {
         )
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "central match dispatching every GitContextCommand variant"
+    )]
     fn execute_git_context_action(
         &mut self,
         command: GitContextCommand,
@@ -1822,9 +2146,8 @@ impl WorkspaceShell {
                 }
             }
             GitContextCommand::Blame => {
-                if let (Some(repo), Some(path)) = (self.git_repo.as_ref(), target.path) {
-                    let absolute = repo.absolute_path(&path);
-                    self.open_path(&absolute, None, window, cx);
+                if let Some(path) = target.path {
+                    self.open_path(Path::new(&path), None, window, cx);
                     if let Some(editor) = self.active_editor().cloned() {
                         editor.update(cx, |editor, cx| editor.set_inline_blame(true, cx));
                     }
@@ -1844,6 +2167,8 @@ impl WorkspaceShell {
             | GitContextCommand::CompareBranch
             | GitContextCommand::Merge
             | GitContextCommand::Rebase
+            | GitContextCommand::NewTag
+            | GitContextCommand::ResetHead
             | GitContextCommand::Stash
             | GitContextCommand::Rollback => {
                 self.open_git_prompt(command, target, cx);
@@ -1885,11 +2210,22 @@ impl WorkspaceShell {
                 }
             }
             GitContextCommand::Unstash => {
+                self.save_shadow_checkpoint("Pre-unstash", cx);
                 self.run_git_context_operation(command, GitContextOperation::Unstash, window, cx);
+            }
+            GitContextCommand::OpenOnRemote => {
+                self.open_git_target_on_remote(target.path, cx);
+            }
+            GitContextCommand::ShowRemotes => {
+                self.show_git_remotes(cx);
             }
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "central match handling user-entered Git prompt inputs across commands"
+    )]
     fn execute_git_context_with_input(
         &mut self,
         command: GitContextCommand,
@@ -1933,12 +2269,45 @@ impl WorkspaceShell {
                     );
                     return;
                 }
+                self.save_shadow_checkpoint("Pre-merge/rebase", cx);
                 let operation = if command == GitContextCommand::Merge {
                     GitContextOperation::Merge(value)
                 } else {
                     GitContextOperation::Rebase(value)
                 };
                 self.run_git_context_operation(command, operation, window, cx);
+            }
+            GitContextCommand::NewTag => {
+                if value.is_empty() {
+                    self.set_notice(StatusKind::Warning, "Enter a tag name".to_owned(), cx);
+                    return;
+                }
+                self.run_git_context_operation(
+                    command,
+                    GitContextOperation::CreateTag(value),
+                    window,
+                    cx,
+                );
+            }
+            GitContextCommand::ResetHead => {
+                let Some((mode, revision)) = parse_reset_head_input(&value) else {
+                    self.set_notice(
+                        StatusKind::Warning,
+                        "Enter a revision (e.g. HEAD~1, soft HEAD~1, mixed HEAD~1, hard HEAD~1)"
+                            .to_owned(),
+                        cx,
+                    );
+                    return;
+                };
+                if mode == GitResetMode::Hard {
+                    self.save_shadow_checkpoint("Pre-reset-hard", cx);
+                }
+                self.run_git_context_operation(
+                    command,
+                    GitContextOperation::ResetHead { mode, revision },
+                    window,
+                    cx,
+                );
             }
             GitContextCommand::Stash => self.run_git_context_operation(
                 command,
@@ -1964,6 +2333,7 @@ impl WorkspaceShell {
                         );
                         return;
                     }
+                    self.save_shadow_checkpoint(&format!("Pre-rollback {path}"), cx);
                     self.run_git_context_operation(
                         command,
                         GitContextOperation::Rollback(path),
@@ -1992,7 +2362,14 @@ impl WorkspaceShell {
             let (result, head) = cx
                 .background_executor()
                 .spawn(async move {
-                    let confirmed = matches!(operation, GitContextOperation::Rollback(_));
+                    let confirmed = matches!(
+                        operation,
+                        GitContextOperation::Rollback(_)
+                            | GitContextOperation::Merge(_)
+                            | GitContextOperation::Rebase(_)
+                            | GitContextOperation::ResetHead { .. }
+                            | GitContextOperation::Unstash
+                    );
                     let result =
                         repo.run_context_operation_with_confirmation(&operation, confirmed);
                     let head = if result.is_ok() {
@@ -2173,6 +2550,10 @@ impl WorkspaceShell {
     }
 
     /// Executes `action` triggered from the floating context menu.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "central router dispatching all ContextMenuAction variants onto WorkspaceShell"
+    )]
     pub(super) fn execute_context_menu_action(
         &mut self,
         action: ContextMenuAction,
@@ -2203,6 +2584,45 @@ impl WorkspaceShell {
             }
             ContextMenuAction::EditorGoToDefinition(byte) => {
                 self.go_to_definition_at(Some(byte), window, cx);
+            }
+            ContextMenuAction::EditorFindUsages(byte) => {
+                self.find_usages_at_byte(byte, window, cx);
+            }
+            ContextMenuAction::EditorRefactor => {
+                self.trigger_refactor_this(cx);
+            }
+            ContextMenuAction::CopyRelativePath(rel_path) => {
+                let text = rel_path.to_string_lossy().into_owned();
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                self.set_notice(
+                    StatusKind::Info,
+                    format!("Copied relative path: {text}"),
+                    cx,
+                );
+            }
+            ContextMenuAction::CopyPathWithLine(rel_path, line) => {
+                let text = format!("{}:{line}", rel_path.display());
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                self.set_notice(StatusKind::Info, format!("Copied reference: {text}"), cx);
+            }
+            ContextMenuAction::OpenInExternalApp(rel_path) => {
+                self.open_project_node_in_external_app(&rel_path, cx);
+            }
+            ContextMenuAction::LocalHistorySaveCheckpoint => {
+                self.save_shadow_checkpoint("Manual checkpoint", cx);
+            }
+            ContextMenuAction::LocalHistoryRestoreLatest => {
+                self.restore_latest_shadow_checkpoint(window, cx);
+            }
+            ContextMenuAction::ImageZoom {
+                pane_id,
+                tab_id,
+                mode,
+            } => {
+                self.update_image_zoom(pane_id, tab_id, mode, cx);
+            }
+            ContextMenuAction::ImageToggleChessboard { pane_id, tab_id } => {
+                self.toggle_image_chessboard(pane_id, tab_id, cx);
             }
             ContextMenuAction::EditorCut => {
                 if let Some(editor) = self.active_editor().cloned() {
@@ -2594,6 +3014,111 @@ impl WorkspaceShell {
         .detach();
     }
 
+    fn open_project_node_in_external_app(&mut self, rel_path: &Path, cx: &mut Context<'_, Self>) {
+        let abs_path = if rel_path.is_absolute() {
+            rel_path.to_path_buf()
+        } else if let Some(root) = self.project.root() {
+            root.join(rel_path)
+        } else {
+            self.set_notice(
+                StatusKind::Info,
+                "Open in External App requires a project opened from disk".to_owned(),
+                cx,
+            );
+            return;
+        };
+        let bg = cx
+            .background_executor()
+            .spawn(async move { open_in_os_default_app(&abs_path) });
+        cx.spawn(async move |this, cx| {
+            if let Err(err) = bg.await {
+                drop(this.update(cx, |this, cx| {
+                    this.set_notice(StatusKind::Error, err, cx);
+                }));
+            }
+        })
+        .detach();
+    }
+
+    fn find_usages_at_byte(
+        &mut self,
+        byte: usize,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let return_focus = window.focused(cx);
+        let query = self.active_editor().and_then(|ed| {
+            let view = ed.read(cx);
+            if let Some(sel) = view.primary_selection_text().filter(|s| !s.contains('\n')) {
+                return Some(sel);
+            }
+            let text = view.shared_buffer().snapshot().text();
+            extract_identifier_at_byte(&text, byte)
+        });
+        let generation = self.find_in_files.open(query.as_deref(), return_focus);
+        window.focus(self.find_in_files.focus_handle());
+        self.schedule_find_in_files_search(generation, cx);
+        cx.notify();
+    }
+
+    fn open_git_target_on_remote(&mut self, rel_path: Option<String>, cx: &mut Context<'_, Self>) {
+        let Some(repo) = self.git_repo.clone() else {
+            self.set_notice(StatusKind::Warning, "No Git repository".to_owned(), cx);
+            return;
+        };
+        let bg = cx.background_executor().spawn(async move {
+            let url = repo
+                .remote_web_url(rel_path.as_deref())
+                .map_err(|e| e.to_string())?;
+            open_url_in_os_browser(&url)?;
+            Ok::<String, String>(url)
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = bg.await;
+            drop(this.update(cx, |this, cx| match outcome {
+                Ok(url) => this.set_notice(StatusKind::Info, format!("Opened {url}"), cx),
+                Err(err) => this.set_notice(StatusKind::Error, err, cx),
+            }));
+        })
+        .detach();
+    }
+
+    fn show_git_remotes(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(repo) = self.git_repo.clone() else {
+            self.set_notice(StatusKind::Warning, "No Git repository".to_owned(), cx);
+            return;
+        };
+        let bg = cx.background_executor().spawn(async move {
+            let list = repo.list_remotes().map_err(|e| e.to_string())?;
+            let web = repo.remote_web_url(None).ok();
+            Ok::<(String, Option<String>), String>((list, web))
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = bg.await;
+            drop(this.update(cx, |this, cx| match outcome {
+                Ok((list, web)) => {
+                    let summary = list
+                        .lines()
+                        .next()
+                        .unwrap_or("No Git remotes configured")
+                        .to_owned();
+                    if let Some(url) = web {
+                        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                        this.set_notice(
+                            StatusKind::Info,
+                            format!("Remotes: {summary} (copied {url})"),
+                            cx,
+                        );
+                    } else {
+                        this.set_notice(StatusKind::Info, format!("Remotes: {summary}"), cx);
+                    }
+                }
+                Err(err) => this.set_notice(StatusKind::Error, err, cx),
+            }));
+        })
+        .detach();
+    }
+
     /// Renders the floating context menu overlay when open.
     pub(super) fn render_context_menu_overlay(
         &self,
@@ -2810,15 +3335,25 @@ impl WorkspaceShell {
 
 fn git_icon_for_action(action: &ContextMenuAction) -> &'static str {
     match action {
-        ContextMenuAction::Git(GitContextCommand::Add | GitContextCommand::NewBranch, _) => "+",
+        ContextMenuAction::Git(
+            GitContextCommand::Add | GitContextCommand::NewBranch | GitContextCommand::NewTag,
+            _,
+        ) => "+",
         ContextMenuAction::Git(
             GitContextCommand::ShowHistory | GitContextCommand::ShowSelectionHistory,
             _,
         ) => "◷",
-        ContextMenuAction::Git(GitContextCommand::Push, _) => "↗",
+        ContextMenuAction::Git(
+            GitContextCommand::Push
+            | GitContextCommand::OpenOnRemote
+            | GitContextCommand::ShowRemotes,
+            _,
+        ) => "↗",
         ContextMenuAction::Git(GitContextCommand::Pull, _) => "↙",
         ContextMenuAction::Git(GitContextCommand::Fetch, _) => "↓",
-        ContextMenuAction::Git(GitContextCommand::Rollback, _) => "↶",
+        ContextMenuAction::Git(GitContextCommand::Rollback | GitContextCommand::ResetHead, _) => {
+            "↶"
+        }
         ContextMenuAction::Git(GitContextCommand::Branches, _) => "⑂",
         ContextMenuAction::Git(GitContextCommand::Merge, _) => "⋔",
         ContextMenuAction::Git(GitContextCommand::Rebase, _) => "⇡",
@@ -2905,6 +3440,89 @@ fn reveal_in_os_file_manager(abs_path: &Path, is_root: bool) -> Result<(), Strin
         Ok(exit) => Err(format!("File manager exited with status {exit}")),
         Err(err) => Err(format!("Cannot open file manager: {err}")),
     }
+}
+
+fn open_in_os_default_app(abs_path: &Path) -> Result<(), String> {
+    let status = if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(abs_path).status()
+    } else if cfg!(target_os = "windows") {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(abs_path)
+            .status()
+    } else {
+        std::process::Command::new("xdg-open")
+            .arg(abs_path)
+            .status()
+    };
+    match status {
+        Ok(exit) if exit.success() => Ok(()),
+        Ok(exit) => Err(format!("External app launcher exited with status {exit}")),
+        Err(err) => Err(format!("Cannot open external app: {err}")),
+    }
+}
+
+fn open_url_in_os_browser(url: &str) -> Result<(), String> {
+    let status = if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url).status()
+    } else if cfg!(target_os = "windows") {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .status()
+    } else {
+        std::process::Command::new("xdg-open").arg(url).status()
+    };
+    match status {
+        Ok(exit) if exit.success() => Ok(()),
+        Ok(exit) => Err(format!("Browser launcher exited with status {exit}")),
+        Err(err) => Err(format!("Cannot open browser: {err}")),
+    }
+}
+
+fn parse_reset_head_input(raw: &str) -> Option<(GitResetMode, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let first = parts.next()?;
+    if let Some(rest) = parts.next() {
+        let mode = match first.to_ascii_lowercase().as_str() {
+            "soft" | "--soft" => Some(GitResetMode::Soft),
+            "mixed" | "--mixed" => Some(GitResetMode::Mixed),
+            "hard" | "--hard" => Some(GitResetMode::Hard),
+            _ => None,
+        };
+        if let Some(mode) = mode {
+            return Some((mode, rest.to_owned()));
+        }
+    }
+    Some((GitResetMode::Mixed, first.to_owned()))
+}
+
+fn extract_identifier_at_byte(text: &str, byte: usize) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let idx = byte.min(text.len());
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let mut start = idx;
+    for (pos, ch) in text[..idx].char_indices().rev() {
+        if is_ident(ch) {
+            start = pos;
+        } else {
+            break;
+        }
+    }
+    let mut end = idx;
+    for (rel, ch) in text[idx..].char_indices() {
+        if is_ident(ch) {
+            end = idx + rel + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (end > start).then(|| text[start..end].to_owned())
 }
 
 #[cfg(test)]
@@ -3328,9 +3946,29 @@ mod tests {
                 "Rebase...",
                 "Branches...",
                 "New Branch...",
+                "New Tag...",
+                "Reset HEAD...",
                 "Stash Changes...",
                 "Unstash Changes...",
+                "Open on GitHub / GitLab",
+                "Show Remotes",
             ]
+        );
+        assert_eq!(
+            parse_reset_head_input("HEAD~1"),
+            Some((GitResetMode::Mixed, "HEAD~1".to_owned()))
+        );
+        assert_eq!(
+            parse_reset_head_input("soft HEAD~2"),
+            Some((GitResetMode::Soft, "HEAD~2".to_owned()))
+        );
+        assert_eq!(
+            parse_reset_head_input("hard origin/main"),
+            Some((GitResetMode::Hard, "origin/main".to_owned()))
+        );
+        assert_eq!(
+            extract_identifier_at_byte("fn handle_order(id: u64)", 6).as_deref(),
+            Some("handle_order")
         );
         assert!(items.iter().any(|item| matches!(
             item,
