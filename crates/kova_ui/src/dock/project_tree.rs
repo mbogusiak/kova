@@ -611,6 +611,7 @@ pub fn lang_hint_for(name: &str) -> &'static str {
             "http" => "H",
             "toml" => "≡",
             "json" => "{}",
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "svg" => "IMG",
             _ => "·",
         }
     }

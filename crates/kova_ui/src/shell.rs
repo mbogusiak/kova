@@ -61,6 +61,7 @@ mod finish_menu;
 mod git;
 mod git_views;
 mod hover_doc;
+mod image_viewer;
 mod mini_herdr;
 mod open_project_modal;
 mod parameter_info;
@@ -561,6 +562,8 @@ struct PaneState {
     build_tools_tabs: HashSet<TabId>,
     /// Database table / query result tabs hosted directly in this center pane.
     db_result_tabs: HashMap<TabId, u64>,
+    /// Native GPU image preview tabs hosted directly in this center pane.
+    image_views: HashMap<TabId, image_viewer::ImageTabState>,
 }
 
 impl PaneState {
@@ -575,6 +578,7 @@ impl PaneState {
             merge_views: HashMap::new(),
             build_tools_tabs: HashSet::new(),
             db_result_tabs: HashMap::new(),
+            image_views: HashMap::new(),
         }
     }
 
@@ -617,6 +621,7 @@ impl PaneState {
         self.merge_views.remove(&tab);
         self.build_tools_tabs.remove(&tab);
         self.db_result_tabs.remove(&tab);
+        self.image_views.remove(&tab);
     }
 }
 
@@ -3774,6 +3779,10 @@ impl WorkspaceShell {
             return;
         };
         let abs = root.join(&rel);
+        if image_viewer::is_image_preview_path(&abs) {
+            self.open_image_tab(&rel, abs, window, cx);
+            return;
+        }
         let read = cx.background_executor().spawn({
             let abs = abs.clone();
             async move { std::fs::read_to_string(abs) }
@@ -9735,7 +9744,9 @@ impl WorkspaceShell {
             ))
         } else if active_tab.is_some()
             && !active_tab_id.is_some_and(|tab_id| {
-                pane.build_tools_tabs.contains(&tab_id) || pane.db_result_tabs.contains_key(&tab_id)
+                pane.build_tools_tabs.contains(&tab_id)
+                    || pane.db_result_tabs.contains_key(&tab_id)
+                    || pane.image_views.contains_key(&tab_id)
             })
         {
             Some(self.render_editor_breadcrumbs_bar(pane_id, pane, p, cx))
@@ -9750,6 +9761,10 @@ impl WorkspaceShell {
                 active_tab_id.and_then(|tab_id| pane.db_result_tabs.get(&tab_id).copied())
             {
                 self.render_db_result_editor_body(pane_id, query_id, cx)
+            } else if let Some((tab_id, image_state)) =
+                active_tab_id.and_then(|tab_id| pane.image_views.get(&tab_id).map(|s| (tab_id, s)))
+            {
+                Self::render_image_viewer(pane_id, tab_id, image_state, p, cx)
             } else if let Some(view) = Self::render_git_view(pane) {
                 view
             } else {
@@ -12530,7 +12545,7 @@ fn block_comment_delimiters(path: Option<&Path>) -> (&'static str, &'static str)
 fn file_badge_color(hint: &str, p: Palette) -> Hsla {
     match hint {
         "J" | "DB" => p.tab_indicator,
-        "T" => p.run_icon,
+        "T" | "IMG" => p.run_icon,
         "K" | "⚙" => p.warning,
         "H" => p.error,
         "G" => hsla_from_rgba(p.badge_groovy),
