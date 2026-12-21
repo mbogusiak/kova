@@ -903,6 +903,10 @@ pub struct WorkspaceShell {
     syntax_engine: Option<Arc<SyntaxEngine>>,
     analysis_task: Option<Task<()>>,
     project_task: Option<Task<()>>,
+    /// Recursive OS filesystem watcher for the active project/worktree root.
+    fs_watcher: Option<(PathBuf, kova_config::ProjectFsWatcher)>,
+    /// Background task forwarding debounced filesystem changes into silent tree refreshes.
+    fs_watcher_task: Option<Task<()>>,
     /// Focus Mode snapshot and Islands / Tiling density (`KOVA-026`).
     focus_tiling: FocusTilingController,
     /// `JetBrains` keymap bridge with the chord session (`KOVA-026`).
@@ -1299,6 +1303,8 @@ impl WorkspaceShell {
             syntax_engine: None,
             analysis_task: None,
             project_task: None,
+            fs_watcher: None,
+            fs_watcher_task: None,
             focus_tiling: FocusTilingController::new(),
             keymap: KeyDispatchLayer::new(kova_core::Platform::current()),
             chord_hint: None,
@@ -1696,6 +1702,51 @@ impl WorkspaceShell {
         self.load_project_with_mode(true, cx);
     }
 
+    /// Ensures a recursive OS filesystem watcher is active for `root`, triggering silent
+    /// background tree + Git status refreshes whenever external files are added, renamed, or deleted.
+    fn ensure_project_fs_watcher(&mut self, root: &Path, cx: &mut Context<'_, Self>) {
+        if self
+            .fs_watcher
+            .as_ref()
+            .is_some_and(|(watched, _)| watched == root)
+        {
+            return;
+        }
+        self.fs_watcher = None;
+        self.fs_watcher_task = None;
+
+        let Ok((watcher, rx)) = kova_config::ProjectFsWatcher::watch(
+            root.to_path_buf(),
+            kova_config::DEFAULT_PROJECT_FS_DEBOUNCE,
+        ) else {
+            return;
+        };
+        let watched_root = root.to_path_buf();
+        self.fs_watcher = Some((watched_root.clone(), watcher));
+        self.fs_watcher_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let rx_clone = Arc::clone(&rx);
+                let changed = cx
+                    .background_executor()
+                    .spawn(async move { rx_clone.recv_blocking() })
+                    .await;
+                if !changed {
+                    break;
+                }
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if this.project.root() == Some(watched_root.as_path()) {
+                            this.refresh_worktree_in_background(cx);
+                        }
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "coordinates background project scan, module discovery, and UI hydration"
@@ -1704,6 +1755,7 @@ impl WorkspaceShell {
         let Some(root) = self.project.root_owned() else {
             return;
         };
+        self.ensure_project_fs_watcher(&root, cx);
         let generation = if silent {
             self.project.generation()
         } else {
@@ -1713,9 +1765,13 @@ impl WorkspaceShell {
             generation
         };
         let active_worktree_id = self.active_worktree_id();
-        let pinned_epoch = self
-            .pinned_changed_files
-            .reset_for_worktree(active_worktree_id.clone());
+        let pinned_epoch = if silent {
+            self.pinned_changed_files
+                .next_epoch_for_worktree(active_worktree_id.clone())
+        } else {
+            self.pinned_changed_files
+                .reset_for_worktree(active_worktree_id.clone())
+        };
         let scan = cx.background_executor().spawn(async move {
             let options = ProjectScanOptions {
                 include_git_ignored: true,
@@ -1774,6 +1830,16 @@ impl WorkspaceShell {
                     return;
                 }
                 let prev_scope = this.project_tree.scope_prefix().map(Path::to_path_buf);
+                let prev_selected = silent
+                    .then(|| {
+                        this.project_tree
+                            .visible_row(this.project_tree.selected_index())
+                            .map(|node| node.path.clone())
+                    })
+                    .flatten();
+                let prev_filter = silent
+                    .then(|| this.project_tree.filter_query().to_owned())
+                    .filter(|q| !q.is_empty());
                 match tree {
                     Ok(mut tree) => {
                         tree.set_show_git_ignored(this.project_tree.show_git_ignored());
@@ -1787,6 +1853,12 @@ impl WorkspaceShell {
                             && workspace_modules.iter().any(|m| m.relative_path == scope)
                         {
                             tree.set_scope_prefix(Some(scope));
+                        }
+                        if let Some(filter) = prev_filter {
+                            tree.set_filter(&filter);
+                        }
+                        if let Some(selected) = prev_selected {
+                            tree.select_visible_path(&selected);
                         }
                         this.test_runner
                             .set_project_files(tree.file_paths().map(Path::to_path_buf).collect());

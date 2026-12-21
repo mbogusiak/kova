@@ -1062,6 +1062,8 @@ impl WorkspaceShell {
         self.drag = None;
         self.analysis_task = None;
         self.project_task = None;
+        self.fs_watcher = None;
+        self.fs_watcher_task = None;
 
         self.project_tree = ProjectTreeModel::default();
         self.project_tree.set_filter("");

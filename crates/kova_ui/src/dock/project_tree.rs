@@ -207,6 +207,16 @@ impl PinnedChangedFilesModel {
         self.epoch
     }
 
+    /// Bumps `epoch` for `worktree_id` without clearing existing entries when `worktree_id`
+    /// is unchanged, avoiding empty-list flicker during silent background refreshes.
+    pub fn next_epoch_for_worktree(&mut self, worktree_id: Option<WorktreeId>) -> u64 {
+        if self.worktree_id != worktree_id {
+            return self.reset_for_worktree(worktree_id);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        self.epoch
+    }
+
     /// Stores optional per-file `(additions, deletions)` line counts for the active worktree.
     pub fn set_line_stats(&mut self, stats: HashMap<String, (usize, usize)>) {
         self.line_stats = stats;
@@ -1148,6 +1158,21 @@ impl ProjectTreeModel {
                 Some(TreeActivation::Toggled)
             }
             ProjectNodeKind::File { .. } => Some(TreeActivation::OpenFile(node.path.clone())),
+        }
+    }
+
+    /// Selects the visible row matching `path` without altering folder expansion or filters.
+    /// Returns `true` when `path` is currently visible.
+    pub fn select_visible_path(&mut self, path: &Path) -> bool {
+        let row = (0..self.visible.len()).find(|row| {
+            self.visible_row(*row)
+                .is_some_and(|node| node.path.as_path() == path)
+        });
+        if let Some(row) = row {
+            self.selected_index = row;
+            true
+        } else {
+            false
         }
     }
 

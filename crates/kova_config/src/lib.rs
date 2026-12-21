@@ -10,6 +10,7 @@ pub mod model;
 pub mod paths;
 pub mod process_boundary;
 pub mod project;
+pub mod project_watcher;
 pub mod run_config;
 pub mod secret_policy;
 pub mod watcher;
@@ -33,6 +34,10 @@ pub use project::{
     EffectiveConfig, ProjectBuildTool, ProjectConfig, ProjectConfigDocument,
     ProjectEditorOverrides, ProjectHttpConfig, ProjectJvmOverrides, ProjectWorktreeConfig,
     RunConfigKind, RunConfiguration, WorkspaceModuleConfig,
+};
+pub use project_watcher::{
+    DEFAULT_PROJECT_FS_DEBOUNCE, ProjectFsEventReceiver, ProjectFsWatcher,
+    is_relevant_workspace_event,
 };
 pub use secret_policy::{
     contains_url_credentials, is_secret_key_name, is_secret_reference,
