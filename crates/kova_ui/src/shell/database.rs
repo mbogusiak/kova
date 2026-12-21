@@ -64,6 +64,41 @@ impl WorkspaceShell {
             .any(|pane| pane.db_result_tabs.values().any(|&qid| qid == query_id))
     }
 
+    fn has_bottom_db_results(&self) -> bool {
+        self.db_results
+            .tabs
+            .iter()
+            .any(|tab| !self.is_db_query_in_editor_tab(tab.query_id))
+    }
+
+    fn bottom_active_db_query_id(&self) -> Option<u64> {
+        if let Some(active_id) = self.db_results.active_tab_id
+            && !self.is_db_query_in_editor_tab(active_id)
+            && self.db_results.has_tab(active_id)
+        {
+            return Some(active_id);
+        }
+        self.db_results
+            .tabs
+            .iter()
+            .rev()
+            .find(|tab| !self.is_db_query_in_editor_tab(tab.query_id))
+            .map(|tab| tab.query_id)
+    }
+
+    fn bottom_panel_db_results(&self) -> DatabaseResultsModel {
+        let mut filtered = DatabaseResultsModel::new();
+        filtered.tabs = self
+            .db_results
+            .tabs
+            .iter()
+            .filter(|tab| !self.is_db_query_in_editor_tab(tab.query_id))
+            .cloned()
+            .collect();
+        filtered.active_tab_id = self.bottom_active_db_query_id();
+        filtered
+    }
+
     /// Opens or focuses a center editor tab displaying a database table / query result set.
     pub(super) fn open_or_update_db_result_editor_tab(
         &mut self,
@@ -96,6 +131,11 @@ impl WorkspaceShell {
         };
 
         self.db_results.select_tab(query_id);
+        if self.dock_layout.bottom_open == Some(DockToolId::DatabaseResults)
+            && !self.has_bottom_db_results()
+        {
+            self.dock_layout.bottom_open = None;
+        }
         self.set_active_pane(target_pane, cx);
         self.focus_active_editor(window, cx);
     }
@@ -239,7 +279,8 @@ impl WorkspaceShell {
     }
 
     pub(super) fn render_db_results_badge(&self, p: Palette) -> Option<gpui::Div> {
-        let (source, has_error) = self.db_results.bottom_tab_badge();
+        let bottom_results = self.bottom_panel_db_results();
+        let (source, has_error) = bottom_results.bottom_tab_badge();
         if source.is_none() && !has_error {
             return None;
         }
@@ -269,6 +310,9 @@ impl WorkspaceShell {
     fn db_grid_handler(cx: &Context<'_, Self>) -> DataGridActionHandler {
         let listener = cx.listener(|this, action: &DataGridAction, window, cx| {
             this.dock_layout.focus(FocusedRegion::BottomPanel);
+            if let Some(qid) = this.bottom_active_db_query_id() {
+                this.db_results.select_tab(qid);
+            }
             this.handle_db_grid_action(action, window, cx);
         });
         Rc::new(move |action, window, cx| listener(&action, window, cx))
@@ -357,8 +401,9 @@ impl WorkspaceShell {
         let theme = cx.global::<KovaTheme>();
         let handler = Self::db_grid_handler(cx);
         let scroll = self.db_grid_scroll.clone();
+        let bottom_results = self.bottom_panel_db_results();
         render_database_results_panel(
-            &self.db_results,
+            &bottom_results,
             self.db_export_menu_open,
             theme,
             &handler,
@@ -385,7 +430,10 @@ impl WorkspaceShell {
     ) -> Vec<AnyElement> {
         let theme = cx.global::<KovaTheme>().clone();
         let handler = Self::db_grid_handler(cx);
-        let Some(grid) = self.db_results.active_grid() else {
+        let Some(grid) = self
+            .bottom_active_db_query_id()
+            .and_then(|qid| self.db_results.grid_for(qid))
+        else {
             return Vec::new();
         };
         let total = grid.visible_rows.len();
