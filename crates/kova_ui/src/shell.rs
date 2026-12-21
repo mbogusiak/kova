@@ -1775,6 +1775,7 @@ impl WorkspaceShell {
         let scan = cx.background_executor().spawn(async move {
             let options = ProjectScanOptions {
                 include_git_ignored: true,
+                ignored_max_depth: 16,
                 ..ProjectScanOptions::default()
             };
             let tree = scan_project(&root, &options)

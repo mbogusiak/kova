@@ -18,6 +18,27 @@ pub const DEFAULT_MAX_ENTRIES: usize = 250_000;
 /// Default maximum relative depth traversed inside a `.gitignore`-matched directory.
 pub const DEFAULT_IGNORED_MAX_DEPTH: usize = 2;
 
+/// Relative depth cap applied inside heavy build/dependency directories (such as `node_modules`
+/// or `target`) even when `ignored_max_depth` is raised for normal gitignored folders.
+const HEAVY_IGNORED_MAX_DEPTH: usize = 2;
+
+/// Heavy build/dependency directory names that stay shallowly capped during ignored scans.
+const HEAVY_IGNORED_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    ".gradle",
+    "build",
+    "dist",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".cache",
+    "__pycache__",
+    ".venv",
+    ".dart_tool",
+    "Pods",
+];
+
 /// Options controlling `.gitignore` handling, symlink traversal, and safety limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(
@@ -410,7 +431,8 @@ struct IgnoreTracker {
     project_root: PathBuf,
     dir_rules: HashMap<PathBuf, Vec<Gitignore>>,
     exclude_rule: Option<Gitignore>,
-    ignored_dirs: HashMap<PathBuf, usize>,
+    /// Maps ignored directory paths to `(depth_inside_ignored, optional_depth_inside_heavy_dir)`.
+    ignored_dirs: HashMap<PathBuf, (usize, Option<usize>)>,
     ignored_paths: HashSet<PathBuf>,
 }
 
@@ -508,10 +530,10 @@ impl IgnoreTracker {
     }
 
     fn check_and_record(&mut self, abs_path: &Path, is_dir: bool, max_depth: usize) -> bool {
-        let parent_depth = abs_path
+        let parent_entry = abs_path
             .parent()
             .and_then(|parent| self.ignored_dirs.get(parent).copied());
-        let ignored_depth = if let Some(depth) = parent_depth {
+        let ignored_depth = if let Some((depth, _)) = parent_entry {
             Some(depth + 1)
         } else if self.is_ignored(abs_path, is_dir) {
             Some(0)
@@ -520,16 +542,30 @@ impl IgnoreTracker {
         };
 
         if let Some(depth) = ignored_depth {
-            if depth > max_depth {
+            let heavy_depth = match parent_entry.and_then(|(_, hd)| hd) {
+                Some(hd) => Some(hd + 1),
+                None if is_dir && is_heavy_ignored_dir_name(abs_path) => Some(0),
+                None => None,
+            };
+            if depth > max_depth
+                || heavy_depth.is_some_and(|hd| hd > max_depth.min(HEAVY_IGNORED_MAX_DEPTH))
+            {
                 return false;
             }
             self.ignored_paths.insert(abs_path.to_path_buf());
             if is_dir {
-                self.ignored_dirs.insert(abs_path.to_path_buf(), depth);
+                self.ignored_dirs
+                    .insert(abs_path.to_path_buf(), (depth, heavy_depth));
             }
         }
         true
     }
+}
+
+fn is_heavy_ignored_dir_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| HEAVY_IGNORED_DIRS.contains(&name))
 }
 
 fn collect_walk_entries(
@@ -576,7 +612,10 @@ fn collect_walk_entries_with_seed(
     let tracker = if track_ignored {
         let mut tracker = IgnoreTracker::new(project_root);
         if let Some(depth) = seed_ignored_depth {
-            tracker.ignored_dirs.insert(scan_root.to_path_buf(), depth);
+            let heavy_seed = is_heavy_ignored_dir_name(scan_root).then_some(0);
+            tracker
+                .ignored_dirs
+                .insert(scan_root.to_path_buf(), (depth, heavy_seed));
         }
         Some(Arc::new(Mutex::new(tracker)))
     } else {
@@ -1167,5 +1206,64 @@ mod tests {
             .find_by_rel_path(Path::new(".claude/.cc-writes"))
             .expect(".cc-writes after rescan");
         assert!(tree.get(cc_after).expect("node").is_git_ignored);
+    }
+
+    #[test]
+    fn deep_user_gitignored_folders_traverse_while_heavy_build_dirs_stay_capped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(".gitignore"), "raw/\ntarget/\n").expect("gitignore");
+        std::fs::create_dir_all(dir.path().join("raw/CX-Desk-Demo/Screeny")).expect("screeny");
+        std::fs::write(
+            dir.path().join("raw/CX-Desk-Demo/Screeny/shot1.png"),
+            "png-bytes",
+        )
+        .expect("shot1");
+        std::fs::create_dir_all(dir.path().join("raw/CX-Desk-Demo/repo/src/nested"))
+            .expect("repo src");
+        std::fs::write(
+            dir.path().join("raw/CX-Desk-Demo/repo/src/nested/app.ts"),
+            "export const x = 1;",
+        )
+        .expect("app.ts");
+        std::fs::create_dir_all(
+            dir.path()
+                .join("raw/CX-Desk-Demo/repo/node_modules/pkg/a/b"),
+        )
+        .expect("nested node_modules");
+        std::fs::write(
+            dir.path()
+                .join("raw/CX-Desk-Demo/repo/node_modules/pkg/a/b/deep.js"),
+            "module.exports = 1;",
+        )
+        .expect("deep.js");
+
+        let opts = ProjectScanOptions {
+            include_git_ignored: true,
+            ignored_max_depth: 16,
+            ..ProjectScanOptions::default()
+        };
+        let tree = scan_project(dir.path(), &opts).expect("scan");
+
+        let shot = tree
+            .find_by_rel_path(Path::new("raw/CX-Desk-Demo/Screeny/shot1.png"))
+            .expect("deep file inside user gitignored dir must be visible");
+        assert!(tree.get(shot).expect("node").is_git_ignored);
+
+        let app_ts = tree
+            .find_by_rel_path(Path::new("raw/CX-Desk-Demo/repo/src/nested/app.ts"))
+            .expect("nested repo file inside gitignored dir must be visible");
+        assert!(tree.get(app_ts).expect("node").is_git_ignored);
+
+        // Nested `node_modules` stays capped at depth 2 relative to `node_modules`.
+        assert!(
+            tree.find_by_rel_path(Path::new("raw/CX-Desk-Demo/repo/node_modules/pkg"))
+                .is_some()
+        );
+        assert!(
+            tree.find_by_rel_path(Path::new(
+                "raw/CX-Desk-Demo/repo/node_modules/pkg/a/b/deep.js"
+            ))
+            .is_none()
+        );
     }
 }
