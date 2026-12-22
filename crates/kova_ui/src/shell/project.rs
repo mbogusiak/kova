@@ -945,6 +945,7 @@ impl WorkspaceShell {
                     git_repo: self.git_repo.clone(),
                     git_branch: self.status_bar.git_branch.clone(),
                     workspace_modules: self.workspace_modules.clone(),
+                    run_configs: self.run_configs.clone(),
                     db_results: self.db_results.clone(),
                     db_editor_tabs,
                     db_export_menu_open: self.db_export_menu_open,
@@ -977,6 +978,8 @@ impl WorkspaceShell {
                 self.status_bar.git_branch = cached.git_branch;
             }
             self.workspace_modules = cached.workspace_modules;
+            self.run_configs = cached.run_configs;
+            self.sync_tab_bar_run_widget();
             self.db_results = cached.db_results;
             self.db_export_menu_open = cached.db_export_menu_open;
             self.db_studio_active_source = cached.db_studio_active_source;

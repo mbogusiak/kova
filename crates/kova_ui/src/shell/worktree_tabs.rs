@@ -844,7 +844,7 @@ impl WorkspaceShell {
             .absolute()
             .top(menu_top)
             .left(menu_left)
-            .w(px(240.0))
+            .w(px(280.0))
             .max_h(px(360.0))
             .overflow_y_scroll()
             .py(px(4.0))
@@ -868,14 +868,26 @@ impl WorkspaceShell {
             );
 
         if configs.is_empty() {
-            menu = menu.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .text_size(px(11.0))
-                    .text_color(p.text_muted)
-                    .child(self.tab_bar_run_widget.selected_label()),
-            );
+            menu = menu
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_secondary)
+                        .child(self.tab_bar_run_widget.selected_label()),
+                )
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .pb(px(6.0))
+                        .text_size(px(10.5))
+                        .text_color(p.text_muted)
+                        .child(
+                            "No runnable goals found (pom.xml, build.gradle, package.json, or kova.toml)",
+                        ),
+                );
         } else {
             for (idx, config) in configs.iter().enumerate() {
                 let is_selected = selected == Some(idx);

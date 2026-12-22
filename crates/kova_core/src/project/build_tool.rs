@@ -155,7 +155,7 @@ pub fn resolve_build_tool_root(root: &Path) -> Option<(PathBuf, BuildToolKind)> 
         return root_tool.map(|kind| (root.to_path_buf(), kind));
     }
     let modules = super::discover_workspace_modules(root, &[]);
-    if let Some(jvm_module) = modules.into_iter().find(|m| {
+    if let Some(jvm_module) = modules.iter().find(|m| {
         matches!(
             m.build_system,
             BuildSystemKind::Gradle | BuildSystemKind::Maven | BuildSystemKind::Mixed
@@ -165,9 +165,20 @@ pub fn resolve_build_tool_root(root: &Path) -> Option<(PathBuf, BuildToolKind)> 
             BuildSystemKind::Maven => BuildToolKind::Maven,
             _ => BuildToolKind::Gradle,
         };
-        return Some((jvm_module.root, kind));
+        return Some((jvm_module.root.clone(), kind));
     }
-    root_tool.map(|kind| (root.to_path_buf(), kind))
+    if let Some(kind) = root_tool {
+        return Some((root.to_path_buf(), kind));
+    }
+    modules
+        .into_iter()
+        .find(|m| {
+            matches!(
+                m.build_system,
+                BuildSystemKind::React | BuildSystemKind::Node
+            )
+        })
+        .map(|node_module| (node_module.root, BuildToolKind::Node))
 }
 
 /// Parses Maven, Gradle, or Node.js (`package.json`) build files into the tool window tree.

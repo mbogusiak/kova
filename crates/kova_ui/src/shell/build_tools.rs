@@ -1111,7 +1111,7 @@ impl WorkspaceShell {
             return;
         };
         if tool == BuildToolKind::Node && kova_core::is_dev_server_script(&target) {
-            self.run_node_script_as_project_run(&target, BTreeMap::new(), cx);
+            self.run_node_script_as_project_run_in_dir(root, None, &target, BTreeMap::new(), cx);
             return;
         }
         let command = build_tool_command(

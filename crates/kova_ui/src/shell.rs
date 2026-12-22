@@ -875,6 +875,7 @@ struct ProjectSwitchCache {
     git_repo: Option<Arc<GitRepository>>,
     git_branch: String,
     workspace_modules: Vec<kova_core::WorkspaceModule>,
+    run_configs: Vec<RunConfiguration>,
     db_results: DatabaseResultsModel,
     /// Open DB table tabs in the active editor: `(path, title, query_id, was_active)`.
     db_editor_tabs: Vec<(PathBuf, String, u64, bool)>,
@@ -1934,7 +1935,10 @@ impl WorkspaceShell {
                         .run_logs
                         .push(format!("Project scan failed: {err}")),
                 }
-                if !silent || this.build_tools.root() != Some(root.as_path()) {
+                if !silent
+                    || this.build_tools.root() != Some(root.as_path())
+                    || this.build_tools.execution_root() != build_tools_state.execution_root()
+                {
                     this.build_tools = build_tools_state;
                 }
                 let stack_labels: Vec<String> =
@@ -3041,18 +3045,6 @@ impl WorkspaceShell {
     /// Starts a Node.js / React `package.json` dev server script via [`ProjectRunRequest`] so it
     /// gets worktree `PORT` offset isolation, `OutputPortMonitor` detection into the Status Bar,
     /// and process-group `Stop` support (`KOVA-128`).
-    pub(super) fn run_node_script_as_project_run(
-        &mut self,
-        script: &str,
-        env: BTreeMap<String, String>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let Some(root) = self.project.root_owned() else {
-            return;
-        };
-        self.run_node_script_as_project_run_in_dir(root, None, script, env, cx);
-    }
-
     pub(super) fn run_node_script_as_project_run_in_dir(
         &mut self,
         root: PathBuf,
@@ -12851,59 +12843,70 @@ fn load_run_configurations(root: &Path) -> Result<Vec<RunConfiguration>, String>
         .unwrap_or_default();
 
     let modules = kova_core::discover_workspace_modules(root, &configured_modules);
-    if modules.len() >= 2 {
-        for module in &modules {
-            let rel = module.relative_path.to_string_lossy().into_owned();
-            match module.build_system {
-                BuildSystemKind::Gradle | BuildSystemKind::Mixed => {
-                    let gradle_text = std::fs::read_to_string(module.root.join("build.gradle.kts"))
-                        .or_else(|_| std::fs::read_to_string(module.root.join("build.gradle")))
-                        .unwrap_or_default();
-                    let task = if gradle_text.contains("org.springframework.boot") {
-                        "bootRun"
-                    } else {
-                        "run"
-                    };
+    for module in &modules {
+        if module.relative_path.as_os_str().is_empty() {
+            continue;
+        }
+        let rel = module.relative_path.to_string_lossy().into_owned();
+        match module.build_system {
+            BuildSystemKind::Gradle | BuildSystemKind::Mixed => {
+                let gradle_text = std::fs::read_to_string(module.root.join("build.gradle.kts"))
+                    .or_else(|_| std::fs::read_to_string(module.root.join("build.gradle")))
+                    .unwrap_or_default();
+                let run_task = if gradle_text.contains("org.springframework.boot") {
+                    "bootRun"
+                } else {
+                    "run"
+                };
+                for task in [run_task, "test", "build"] {
                     let name = format!("{} · {task}", module.name);
                     if !configs.iter().any(|existing| existing.name == name) {
                         configs
                             .push(RunConfiguration::gradle_task(name, task).with_working_dir(&rel));
                     }
                 }
-                BuildSystemKind::Maven => {
-                    let name = format!("{} · spring-boot:run", module.name);
+            }
+            BuildSystemKind::Maven => {
+                let pom_text =
+                    std::fs::read_to_string(module.root.join("pom.xml")).unwrap_or_default();
+                let mut goals = Vec::new();
+                if pom_text.contains("spring-boot") {
+                    goals.push("spring-boot:run");
+                }
+                goals.push("test");
+                goals.push("package");
+                for goal in goals {
+                    let name = format!("{} · {goal}", module.name);
                     if !configs.iter().any(|existing| existing.name == name) {
-                        configs.push(
-                            RunConfiguration::maven_goal(name, "spring-boot:run")
-                                .with_working_dir(&rel),
-                        );
+                        configs
+                            .push(RunConfiguration::maven_goal(name, goal).with_working_dir(&rel));
                     }
                 }
-                BuildSystemKind::React | BuildSystemKind::Node => {
-                    let scripts = kova_core::parse_package_json_scripts(&module.root);
-                    if !scripts.is_empty() {
-                        let pm = kova_core::NodePackageManager::detect(&module.root)
-                            .unwrap_or(kova_core::NodePackageManager::Npm);
-                        let pm_name = pm.command_name();
-                        for script in scripts.into_iter().take(4) {
-                            let name = format!("{} · {pm_name} {}", module.name, script.name);
-                            if !configs.iter().any(|existing| existing.name == name) {
-                                configs.push(
-                                    RunConfiguration::node_script(name, script.name)
-                                        .with_working_dir(&rel),
-                                );
-                            }
+            }
+            BuildSystemKind::React | BuildSystemKind::Node => {
+                let scripts = kova_core::parse_package_json_scripts(&module.root);
+                if !scripts.is_empty() {
+                    let pm = kova_core::NodePackageManager::detect(&module.root)
+                        .unwrap_or(kova_core::NodePackageManager::Npm);
+                    let pm_name = pm.command_name();
+                    for script in scripts.into_iter().take(6) {
+                        let name = format!("{} · {pm_name} {}", module.name, script.name);
+                        if !configs.iter().any(|existing| existing.name == name) {
+                            configs.push(
+                                RunConfiguration::node_script(name, script.name)
+                                    .with_working_dir(&rel),
+                            );
                         }
                     }
                 }
-                BuildSystemKind::Flutter => {
-                    let name = format!("{} · flutter run", module.name);
-                    if !configs.iter().any(|existing| existing.name == name) {
-                        configs.push(RunConfiguration::flutter_run(name).with_working_dir(&rel));
-                    }
-                }
-                BuildSystemKind::Cargo | BuildSystemKind::Dart | BuildSystemKind::Unknown => {}
             }
+            BuildSystemKind::Flutter => {
+                let name = format!("{} · flutter run", module.name);
+                if !configs.iter().any(|existing| existing.name == name) {
+                    configs.push(RunConfiguration::flutter_run(name).with_working_dir(&rel));
+                }
+            }
+            BuildSystemKind::Cargo | BuildSystemKind::Dart | BuildSystemKind::Unknown => {}
         }
     }
 
@@ -13623,6 +13626,58 @@ mod tests {
         assert_eq!(names, ["pnpm dev", "pnpm build", "pnpm test", "pnpm lint"]);
         assert!(configs.iter().all(|c| c.kind == RunConfigKind::NodeScript));
         assert_eq!(configs[0].task.as_deref(), Some("dev"));
+        std::fs::remove_dir_all(&root).expect("cleanup tempdir");
+    }
+
+    #[test]
+    fn load_run_configurations_discovers_single_and_multi_module_backend_and_frontend_goals() {
+        let root = std::env::temp_dir().join(format!(
+            "kova-ui-fullstack-run-configs-{}",
+            std::process::id()
+        ));
+        drop(std::fs::remove_dir_all(&root));
+        let frontend = root.join("customer360-crm-frontend");
+        std::fs::create_dir_all(&frontend).expect("create frontend dir");
+        std::fs::write(
+            frontend.join("package.json"),
+            r#"{
+                "name": "crm-frontend",
+                "scripts": { "dev": "vite", "build": "vite build", "test": "vitest" },
+                "dependencies": { "react": "^19.0.0" }
+            }"#,
+        )
+        .expect("write frontend package.json");
+        std::fs::write(frontend.join("pnpm-lock.yaml"), "").expect("write pnpm lock");
+
+        // Even with only 1 sub-module present, its goals must be discovered.
+        let single_configs = load_run_configurations(&root).expect("single submodule configs");
+        let single_names: Vec<&str> = single_configs.iter().map(|c| c.name.as_str()).collect();
+        assert!(
+            single_names.contains(&"customer360-crm-frontend · pnpm dev"),
+            "expected single frontend submodule dev script, got {single_names:?}"
+        );
+        assert_eq!(
+            single_configs[0].working_dir.as_deref(),
+            Some("customer360-crm-frontend")
+        );
+
+        // Adding a Spring Boot Maven backend sub-module exposes both backend and frontend goals.
+        let backend = root.join("customer360-crm-api");
+        std::fs::create_dir_all(&backend).expect("create backend dir");
+        std::fs::write(
+            backend.join("pom.xml"),
+            "<project><dependencies><dependency><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>",
+        )
+        .expect("write pom.xml");
+
+        let full_configs = load_run_configurations(&root).expect("multi submodule configs");
+        let full_names: Vec<&str> = full_configs.iter().map(|c| c.name.as_str()).collect();
+        assert!(full_names.contains(&"customer360-crm-api · spring-boot:run"));
+        assert!(full_names.contains(&"customer360-crm-api · test"));
+        assert!(full_names.contains(&"customer360-crm-api · package"));
+        assert!(full_names.contains(&"customer360-crm-frontend · pnpm dev"));
+        assert!(full_names.contains(&"customer360-crm-frontend · pnpm build"));
+
         std::fs::remove_dir_all(&root).expect("cleanup tempdir");
     }
 
