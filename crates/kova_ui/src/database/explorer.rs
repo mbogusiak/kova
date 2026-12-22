@@ -346,6 +346,8 @@ pub enum DbTreeKeyOutcome {
 pub struct DatabaseExplorerModel {
     sources: Vec<DataSourceEntry>,
     active_project: Option<String>,
+    /// Optional active connection scope used inside dedicated Database Studio mode.
+    focused_source: Option<DataSourceId>,
     project_selections: BTreeMap<String, DataSourceId>,
     discovered: Vec<DiscoveredDataSource>,
     expanded: HashSet<DbNodeKey>,
@@ -387,6 +389,57 @@ impl DatabaseExplorerModel {
                     .is_visible_for_project(self.active_project.as_deref())
             })
             .collect()
+    }
+
+    /// Scopes the explorer tree to a single entered data source (or clears the scope when `None`)
+    /// and auto-expands the source plus its default schema & `Tables` category.
+    pub fn set_focused_source(&mut self, source_id: Option<DataSourceId>) {
+        self.focused_source.clone_from(&source_id);
+        if let Some(id) = source_id {
+            self.auto_expand_source(&id);
+            self.selected = Some(DbNodeKey::DataSource(id));
+        }
+        self.rebuild_visible_rows();
+    }
+
+    /// Expands `source_id`, its preferred schema (`public` / first loaded schema), and `Tables`.
+    fn auto_expand_source(&mut self, source_id: &DataSourceId) {
+        self.expanded
+            .insert(DbNodeKey::DataSource(source_id.clone()));
+        let preferred_schema = self.source_entry(source_id).and_then(|entry| {
+            let LoadState::Loaded(schemas) = &entry.schemas else {
+                return None;
+            };
+            schemas
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case("public"))
+                .or_else(|| schemas.first())
+                .map(|s| s.name.clone())
+        });
+        if let Some(schema_name) = preferred_schema {
+            self.expanded
+                .insert(DbNodeKey::Schema(source_id.clone(), schema_name.clone()));
+            self.expanded.insert(DbNodeKey::Category(
+                source_id.clone(),
+                schema_name,
+                DbCategoryKind::Tables,
+            ));
+        }
+    }
+
+    /// Returns the first unloaded schema name for `source_id` (preferring `public`) so Database
+    /// Studio can kick off automatic table discovery when entering a connection.
+    #[must_use]
+    pub fn preferred_unloaded_schema(&self, source_id: &DataSourceId) -> Option<String> {
+        let entry = self.source_entry(source_id)?;
+        let LoadState::Loaded(schemas) = &entry.schemas else {
+            return None;
+        };
+        let target = schemas
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case("public"))
+            .or_else(|| schemas.first())?;
+        matches!(target.objects_state, LoadState::NotLoaded).then(|| target.name.clone())
     }
 
     /// Switches the active project context (`KOVA-107`).
@@ -712,6 +765,9 @@ impl DatabaseExplorerModel {
                         };
                     }
                 }
+                if self.focused_source.as_ref() == Some(&source_id) {
+                    self.auto_expand_source(&source_id);
+                }
             }
             DatabaseEvent::SchemaObjectsLoaded {
                 source_id,
@@ -720,6 +776,15 @@ impl DatabaseExplorerModel {
             } => {
                 if let Some(schema_meta) = self.find_schema_mut(&source_id, &schema) {
                     schema_meta.objects_state = LoadState::Loaded(objects);
+                }
+                if self.focused_source.as_ref() == Some(&source_id) {
+                    self.expanded
+                        .insert(DbNodeKey::Schema(source_id.clone(), schema.clone()));
+                    self.expanded.insert(DbNodeKey::Category(
+                        source_id,
+                        schema,
+                        DbCategoryKind::Tables,
+                    ));
                 }
             }
             DatabaseEvent::TableColumnsLoaded {
@@ -1429,6 +1494,11 @@ impl DatabaseExplorerModel {
         let mut rows = Vec::new();
 
         for entry in &self.sources {
+            if let Some(focused_id) = &self.focused_source
+                && &entry.summary.config.id != focused_id
+            {
+                continue;
+            }
             if !entry
                 .summary
                 .config

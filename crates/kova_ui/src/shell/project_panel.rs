@@ -849,11 +849,9 @@ impl WorkspaceShell {
         let toolbar_active =
             self.project_dock_hovered || self.new_item_modal.is_open() || self.project_options_open;
         let icon_color = if toolbar_active {
-            p.text_secondary
+            p.text_primary
         } else {
-            let mut muted = p.text_muted;
-            muted.a *= 0.55;
-            muted
+            p.text_secondary
         };
 
         let action_btn = |id: &'static str| {
@@ -1328,6 +1326,7 @@ fn render_tree_node_label(node: &ProjectNode, text_color: Hsla, p: Palette) -> D
                     .min_w(px(0.0))
                     .overflow_hidden()
                     .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_size(px(11.5))
                     .text_color(p.text_muted)
                     .child(hint.clone()),

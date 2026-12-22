@@ -1275,6 +1275,7 @@ impl BranchesPopup {
             )
             .when(can_delete, |right| {
                 let del_name = info.name.clone();
+                let muted = p.text_muted;
                 right.child(
                     div()
                         .id(SharedString::from(format!("branches-del-{idx}")))
@@ -1285,7 +1286,7 @@ impl BranchesPopup {
                         .justify_center()
                         .rounded(px(4.0))
                         .text_size(px(12.0))
-                        .text_color(p.text_muted)
+                        .text_color(muted)
                         .hover(|s| s.bg(p.danger.subtle_bg).text_color(p.danger.subtle_fg))
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -1295,11 +1296,28 @@ impl BranchesPopup {
                             cx.stop_propagation();
                             this.delete_branch(del_name.clone(), false, cx);
                         }))
-                        .child("×"),
+                        .child(crate::dock::project_icons::vector_icon(
+                            10.0,
+                            10.0,
+                            move |ox, oy, window| {
+                                crate::dock::project_icons::stroke_segments(
+                                    window,
+                                    1.25,
+                                    muted,
+                                    &[&[(2.2, 2.2), (7.8, 7.8)], &[(7.8, 2.2), (2.2, 7.8)]],
+                                    ox,
+                                    oy,
+                                );
+                            },
+                        )),
                 )
             })
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "declarative GPUI Git Branches modal header with vector branch badge, Fetch, Pull, and close button"
+    )]
     fn render_header(
         &self,
         p: &ControlPalette,
@@ -1309,8 +1327,15 @@ impl BranchesPopup {
         let head_badge = self
             .model
             .branch_list()
-            .map(|list| format!("⎇ {}", list.head.label()));
+            .map(|list| list.head.label().to_owned());
         let busy = self.model.busy().is_some();
+        let pull_label = if cfg!(target_os = "macos") {
+            "Pull ⌘T"
+        } else {
+            "Pull Ctrl+T"
+        };
+        let badge_icon_color = p.text_secondary;
+        let close_icon_color = p.text_muted;
 
         div()
             .h(px(38.0))
@@ -1338,15 +1363,35 @@ impl BranchesPopup {
                     .children(head_badge.map(|label| {
                         div()
                             .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
+                            .py(px(1.5))
+                            .rounded(px(5.0))
                             .bg(p.input)
                             .border_1()
                             .border_color(border_subtle)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
                             .text_size(px(11.0))
                             .text_color(p.text_secondary)
                             .overflow_hidden()
                             .whitespace_nowrap()
+                            .child(crate::dock::project_icons::vector_icon(
+                                11.0,
+                                11.0,
+                                move |ox, oy, window| {
+                                    crate::dock::project_icons::stroke_segments(
+                                        window,
+                                        1.2,
+                                        badge_icon_color,
+                                        &[
+                                            &[(3.0, 2.0), (3.0, 9.0)],
+                                            &[(3.0, 7.0), (8.0, 4.8), (8.0, 2.8)],
+                                        ],
+                                        ox,
+                                        oy,
+                                    );
+                                },
+                            ))
                             .child(label)
                     })),
             )
@@ -1365,7 +1410,7 @@ impl BranchesPopup {
                                 })),
                         )
                         .child(
-                            Button::ghost("Pull", PluginVariant::Muted)
+                            Button::ghost(pull_label, PluginVariant::Muted)
                                 .render("branches-pull", p)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.pull(cx);
@@ -1373,11 +1418,33 @@ impl BranchesPopup {
                         )
                     })
                     .child(
-                        Button::ghost("×", PluginVariant::Muted)
-                            .render("branches-close", p)
+                        div()
+                            .id("branches-close")
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover))
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                 cx.emit(BranchesPopupEvent::CloseRequested);
-                            })),
+                            }))
+                            .child(crate::dock::project_icons::vector_icon(
+                                10.0,
+                                10.0,
+                                move |ox, oy, window| {
+                                    crate::dock::project_icons::stroke_segments(
+                                        window,
+                                        1.35,
+                                        close_icon_color,
+                                        &[&[(2.0, 2.0), (8.0, 8.0)], &[(8.0, 2.0), (2.0, 8.0)]],
+                                        ox,
+                                        oy,
+                                    );
+                                },
+                            )),
                     ),
             )
     }
@@ -1411,6 +1478,7 @@ impl BranchesPopup {
             );
         }
 
+        let search_muted = p.text_muted;
         div()
             .h(px(36.0))
             .px(px(12.0))
@@ -1421,12 +1489,28 @@ impl BranchesPopup {
             .bg(p.input)
             .border_b_1()
             .border_color(border_subtle)
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(p.text_muted)
-                    .child("⌕"),
-            )
+            .child(crate::dock::project_icons::vector_icon(
+                12.0,
+                12.0,
+                move |ox, oy, window| {
+                    crate::dock::project_icons::paint_outlined_rounded_rect(
+                        window,
+                        (ox, oy),
+                        (1.6, 1.6, 6.8, 6.8),
+                        3.4,
+                        1.25,
+                        search_muted,
+                    );
+                    crate::dock::project_icons::stroke_segments(
+                        window,
+                        1.35,
+                        search_muted,
+                        &[&[(7.5, 7.5), (10.5, 10.5)]],
+                        ox,
+                        oy,
+                    );
+                },
+            ))
             .child(field)
     }
 
@@ -1646,7 +1730,7 @@ impl BranchesPopup {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded(px(8.0))
+            .rounded(px(12.0))
             .bg(elevated)
             .border_1()
             .border_color(border_strong)

@@ -208,6 +208,7 @@ impl WorkspaceShell {
             self.db_studio_active_source = Some(source_id.clone());
             self.db_studio_active_tab = Some(super::db_studio::DbStudioTab::TableResult(query_id));
             if self.is_database_studio_active() {
+                self.db_explorer.set_focused_source(Some(source_id));
                 self.db_results.select_tab(query_id);
                 self.dock_layout.focused = FocusedRegion::EditorPane(self.active_pane);
                 window.focus(&self.focus_handle);

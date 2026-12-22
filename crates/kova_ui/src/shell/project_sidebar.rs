@@ -911,7 +911,7 @@ impl WorkspaceShell {
                     .items_center()
                     .text_size(px(8.5))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb_hex(0x11_12_15))
+                    .text_color(hsla_from_rgba(theme.text().inverse))
                     .child(terminal_attention.to_string()),
             );
         }
@@ -1180,7 +1180,11 @@ fn render_sidebar_branch_icon(color: gpui::Hsla) -> AnyElement {
 }
 
 /// Renders a sleek 22×22 soft-tinted vector stack icon for each project in the expanded sidebar.
-fn render_sidebar_stack_icon(stack: BuildSystemKind, project_name: &str, theme: &KovaTheme) -> Div {
+pub(super) fn render_sidebar_stack_icon(
+    stack: BuildSystemKind,
+    project_name: &str,
+    theme: &KovaTheme,
+) -> Div {
     let color = match stack {
         BuildSystemKind::Gradle | BuildSystemKind::Maven | BuildSystemKind::Mixed => {
             rgb_hex(0xF8_98_20)

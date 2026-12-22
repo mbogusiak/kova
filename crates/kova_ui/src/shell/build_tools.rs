@@ -683,7 +683,7 @@ impl WorkspaceShell {
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.toggle_build_tools_left_dock(window, cx);
                     }))
-                    .child("—"),
+                    .child(crate::dock::project_icons::render_hide_icon(p.text_muted)),
             );
         }
 

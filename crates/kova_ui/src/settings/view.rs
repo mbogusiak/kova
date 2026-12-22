@@ -537,7 +537,7 @@ impl SettingsView {
             .h(px(height))
             .flex()
             .flex_row()
-            .rounded(px(10.0))
+            .rounded(px(12.0))
             .border_1()
             .border_color(border)
             .bg(editor_bg)

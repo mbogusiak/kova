@@ -822,6 +822,10 @@ impl TerminalDock {
         cx.stop_propagation();
         cx.notify();
     }
+    #[allow(
+        clippy::too_many_lines,
+        reason = "declarative GPUI terminal tab with shell/agent vector icon, attention indicator, and hover close button"
+    )]
     fn render_tab(
         &self,
         id: TerminalTabId,
@@ -837,16 +841,75 @@ impl TerminalDock {
         let is_active = Some(id) == active;
         let needs_attention = self.tab_needs_attention(id, cx);
         let attention_amber = hsla_from_rgba(theme.status().blocked_staging);
+        let raw_title = self.tabs.title(id).unwrap_or_default();
         let label = match &self.renaming {
             Some((rid, buffer)) if *rid == id => format!("{buffer}▏"),
-            _ => self.tabs.title(id).unwrap_or_default(),
+            _ => raw_title.clone(),
         };
         let renaming = self.renaming.as_ref().is_some_and(|(rid, _)| *rid == id);
+        let tab_icon_color = if needs_attention {
+            attention_amber
+        } else if is_active {
+            text_primary
+        } else {
+            text_muted
+        };
+        let is_agent_tab = {
+            let lower = raw_title.to_ascii_lowercase();
+            lower.contains("claude") || lower.contains("codex") || lower.contains("antigravity")
+        };
+        let tab_glyph = vector_icon(12.0, 12.0, move |ox, oy, window| {
+            if is_agent_tab {
+                // Crisp 4-point sparkle diamond for AI agent tabs
+                stroke_segments(
+                    window,
+                    1.2,
+                    tab_icon_color,
+                    &[&[
+                        (6.0, 1.5),
+                        (7.6, 4.4),
+                        (10.5, 6.0),
+                        (7.6, 7.6),
+                        (6.0, 10.5),
+                        (4.4, 7.6),
+                        (1.5, 6.0),
+                        (4.4, 4.4),
+                        (6.0, 1.5),
+                    ]],
+                    ox,
+                    oy,
+                );
+            } else {
+                // Crisp `>_` shell glyph for standard terminal tabs
+                stroke_segments(
+                    window,
+                    1.25,
+                    tab_icon_color,
+                    &[
+                        &[(2.0, 3.2), (5.0, 6.0), (2.0, 8.8)],
+                        &[(6.0, 8.8), (10.0, 8.8)],
+                    ],
+                    ox,
+                    oy,
+                );
+            }
+        });
+        let close_glyph = vector_icon(10.0, 10.0, move |ox, oy, window| {
+            stroke_segments(
+                window,
+                1.3,
+                text_muted,
+                &[&[(2.2, 2.2), (7.8, 7.8)], &[(7.8, 2.2), (2.2, 7.8)]],
+                ox,
+                oy,
+            );
+        });
         let mut tab = div()
             .id(SharedString::from(format!("terminal-tab-{}", id.0)))
+            .group("terminal-tab")
             .h_full()
             .flex_none()
-            .px(px(8.0))
+            .px(px(10.0))
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -871,7 +934,7 @@ impl TerminalDock {
             }));
         tab = if is_active {
             tab.text_color(text_primary)
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .border_b_2()
                 .border_color(if needs_attention {
                     attention_amber
@@ -909,22 +972,32 @@ impl TerminalDock {
                     .text_color(gpui::hsla(0.0, 0.0, 0.08, 1.0))
                     .child("!"),
             );
+        } else {
+            tab = tab.child(tab_glyph);
         }
-        tab.child(label).child(
-            div()
-                .id(SharedString::from(format!("terminal-tab-close-{}", id.0)))
-                .px(px(3.0))
-                .rounded(px(3.0))
-                .text_color(text_muted)
-                .cursor_pointer()
-                .hover(|s| s.text_color(text_primary).bg(hover))
-                .on_click(cx.listener(move |dock, _: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    dock.close_tab(id, cx);
-                    dock.focus_active(window, cx);
-                }))
-                .child("×"),
-        )
+        let mut close_btn = div()
+            .id(SharedString::from(format!("terminal-tab-close-{}", id.0)))
+            .w(px(16.0))
+            .h(px(16.0))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(hover))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |dock, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                dock.close_tab(id, cx);
+                dock.focus_active(window, cx);
+            }))
+            .child(close_glyph);
+        if !is_active {
+            close_btn = close_btn
+                .opacity(0.0)
+                .group_hover("terminal-tab", |s| s.opacity(1.0));
+        }
+        tab.child(label).child(close_btn)
     }
 
     fn render_window_controls(

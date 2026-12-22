@@ -503,9 +503,6 @@ pub(crate) struct Palette {
     pub(crate) warning: Hsla,
     pub(crate) error: Hsla,
     border_strong_rgba: RgbaColor,
-    badge_groovy: RgbaColor,
-    badge_xml: RgbaColor,
-    badge_yaml: RgbaColor,
 }
 
 impl Palette {
@@ -531,9 +528,6 @@ impl Palette {
             warning: hsla_from_rgba(theme.editor().diagnostic_warning),
             error: hsla_from_rgba(theme.editor().diagnostic_error),
             border_strong_rgba: theme.borders().strong,
-            badge_groovy: theme.tokens().syntax.string.fg,
-            badge_xml: theme.tokens().syntax.annotation.fg,
-            badge_yaml: theme.tokens().syntax.property.fg,
         }
     }
 }
@@ -1248,6 +1242,8 @@ pub struct WorkspaceShell {
     db_studio_active_source: Option<DataSourceId>,
     /// Active tab selected inside dedicated Database Studio mode (`⌘6`).
     db_studio_active_tab: Option<db_studio::DbStudioTab>,
+    /// Vertical split layout mode for Database Studio SQL Console (`SQL | Split | Grid`).
+    db_studio_console_layout: db_studio::DbStudioConsoleLayout,
     /// Last non-database Code tab active before entering Database Studio, restored on `⌘1`.
     last_code_tab_id: Option<TabId>,
     /// Per-document Query Console state (keyed by virtual `kova-console://...` or `.sql` path) (`KOVA-068`).
@@ -1527,6 +1523,7 @@ impl WorkspaceShell {
             db_export_menu_open: false,
             db_studio_active_source: None,
             db_studio_active_tab: None,
+            db_studio_console_layout: db_studio::DbStudioConsoleLayout::Split,
             last_code_tab_id: None,
             query_consoles: HashMap::new(),
             next_query_console_id: 1,
@@ -10114,26 +10111,16 @@ impl WorkspaceShell {
             .panes
             .get(&pane_id)
             .is_some_and(|st| st.db_result_tabs.contains_key(&tab_id));
-        let tab_icon = if is_db_result_tab
-            || tab
-                .path
+        let icon_palette = ProjectIconPalette::from_theme(cx.global::<KovaTheme>());
+        let tab_icon_kind = if is_db_result_tab {
+            FileIconKind::Sql
+        } else {
+            tab.path
                 .as_deref()
                 .and_then(|path| path.file_name().and_then(|name| name.to_str()))
-                .is_some_and(|name| file_icon_kind_for(name) == FileIconKind::Sql)
-        {
-            let icon_palette = ProjectIconPalette::from_theme(cx.global::<KovaTheme>());
-            render_file_icon(FileIconKind::Sql, &icon_palette, false)
-        } else {
-            let tab_hint = tab
-                .path
-                .as_deref()
-                .map_or("·", |path| lang_hint_for(&path.to_string_lossy()));
-            div()
-                .text_color(file_badge_color(tab_hint, p))
-                .text_size(px(10.0))
-                .child(tab_hint)
-                .into_any_element()
+                .map_or(FileIconKind::Generic, file_icon_kind_for)
         };
+        let tab_icon = render_file_icon(tab_icon_kind, &icon_palette, false);
         let env_badge = tab
             .path
             .as_deref()
@@ -10422,7 +10409,7 @@ impl WorkspaceShell {
             .gap(px(8.0))
             .bg(hsla_from_rgba(theme.surfaces().editor))
             .border_b_1()
-            .border_color(rgb_hex(0x2D_30_36))
+            .border_color(p.border_subtle)
             .child(
                 div()
                     .flex_1()
@@ -12835,20 +12822,6 @@ fn block_comment_delimiters(path: Option<&Path>) -> (&'static str, &'static str)
         ("<!--", "-->")
     } else {
         ("/*", "*/")
-    }
-}
-
-/// Returns the semantic theme color for a file type badge (`J`, `K`, `G`, `Y`, `<>`, `DB`, `T`, `H`, `⚙`).
-fn file_badge_color(hint: &str, p: Palette) -> Hsla {
-    match hint {
-        "J" | "DB" => p.tab_indicator,
-        "T" | "IMG" => p.run_icon,
-        "K" | "⚙" => p.warning,
-        "H" => p.error,
-        "G" => hsla_from_rgba(p.badge_groovy),
-        "<>" => hsla_from_rgba(p.badge_xml),
-        "Y" => hsla_from_rgba(p.badge_yaml),
-        _ => p.text_secondary,
     }
 }
 

@@ -13,15 +13,18 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement as _, IntoElement as _,
-    MouseButton, MouseDownEvent, ParentElement as _, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    MouseButton, MouseDownEvent, ParentElement as _, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use super::{ISLAND_RADIUS_PX, Palette, WorkspaceShell, render_small_close_icon};
 use crate::controls::ControlPalette;
 use crate::database::console::{render_console_header, render_env_badge};
 use crate::database::explorer::{render_engine_icon, render_header_database_icon};
-use crate::database::{ConnectionStatus, DataSourceId, DatabaseCommand, LoadState, RefreshScope};
+use crate::database::{
+    ConnectionStatus, DataSourceId, DatabaseCommand, DbObjectKind, EnvironmentTag, LoadState,
+    RefreshScope,
+};
 use crate::dock::{DockToolId, FocusedRegion, PaneId, TabId};
 use crate::document::StatusKind;
 use crate::theme::{KovaTheme, hsla_from_rgba};
@@ -33,6 +36,30 @@ pub(super) enum DbStudioTab {
     TableResult(u64),
     /// Interactive SQL Query Console hosted in `self.query_consoles`.
     Console(PathBuf),
+}
+
+/// Vertical split layout mode for a Database Studio SQL Console tab when results are present.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum DbStudioConsoleLayout {
+    /// SQL editor takes 100% of the studio canvas.
+    SqlOnly,
+    /// Balanced vertical split with SQL editor on top and results Data Grid below.
+    #[default]
+    Split,
+    /// Results Data Grid takes 100% of the studio canvas.
+    ResultsOnly,
+}
+
+impl DbStudioConsoleLayout {
+    const ALL: [Self; 3] = [Self::SqlOnly, Self::Split, Self::ResultsOnly];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::SqlOnly => "SQL",
+            Self::Split => "Split",
+            Self::ResultsOnly => "Grid",
+        }
+    }
 }
 
 impl WorkspaceShell {
@@ -87,6 +114,8 @@ impl WorkspaceShell {
         }
         // Ensure a valid studio tab is focused if any DB tab is open.
         self.db_studio_active_tab = self.resolved_db_studio_active_tab();
+        self.db_explorer
+            .set_focused_source(self.db_studio_active_source.clone());
     }
 
     /// Called when switching back from Database Studio to Code (`⌘1`, `⌘9`, or `← Code`).
@@ -95,6 +124,7 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.db_explorer.set_focused_source(None);
         let pane_id = self.active_pane;
         let current_is_db = self
             .panes
@@ -283,6 +313,7 @@ impl WorkspaceShell {
             )
         });
         self.db_studio_active_source = Some(source_id.clone());
+        self.db_explorer.set_focused_source(Some(source_id.clone()));
         if !already_connected {
             self.dispatch_database_command(
                 DatabaseCommand::Refresh {
@@ -297,6 +328,15 @@ impl WorkspaceShell {
                 "Connecting to data source…".to_owned(),
                 cx,
             );
+        } else if let Some(schema) = self.db_explorer.preferred_unloaded_schema(&source_id) {
+            self.dispatch_database_command(
+                DatabaseCommand::Refresh {
+                    source_id,
+                    scope: RefreshScope::Schema(schema),
+                },
+                window,
+                cx,
+            );
         }
         cx.notify();
     }
@@ -304,6 +344,7 @@ impl WorkspaceShell {
     /// Leaves the active connection and returns to the full-screen Connections Launcher.
     pub(super) fn leave_db_studio_source(&mut self, cx: &mut Context<'_, Self>) {
         self.db_studio_active_source = None;
+        self.db_explorer.set_focused_source(None);
         cx.notify();
     }
 
@@ -638,6 +679,93 @@ impl WorkspaceShell {
             tabs_strip = tabs_strip.child(item);
         }
 
+        // Optional segmented SQL | Split | Grid switcher when viewing a SQL Console with results
+        let layout_switcher = match active_tab {
+            Some(DbStudioTab::Console(path)) if self.latest_result_for_console(path).is_some() => {
+                let mut pill = div()
+                    .h(px(24.0))
+                    .p(px(2.0))
+                    .rounded(px(6.0))
+                    .bg(p.input)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .flex()
+                    .items_center()
+                    .gap(px(1.0));
+                for mode in DbStudioConsoleLayout::ALL {
+                    let selected = self.db_studio_console_layout == mode;
+                    let mut btn = div()
+                        .id(SharedString::from(format!(
+                            "db-studio-layout-{}",
+                            mode.label()
+                        )))
+                        .h_full()
+                        .px(px(7.0))
+                        .rounded(px(4.0))
+                        .flex()
+                        .items_center()
+                        .text_size(px(10.5))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            this.db_studio_console_layout = mode;
+                            cx.notify();
+                        }))
+                        .child(mode.label());
+                    btn = if selected {
+                        btn.bg(p.tab_active)
+                            .text_color(p.text_primary)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    } else {
+                        btn.text_color(p.text_muted)
+                            .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
+                    };
+                    pill = pill.child(btn);
+                }
+                Some(pill)
+            }
+            _ => None,
+        };
+
+        // Optional quick DDL action when viewing an open table Data Grid
+        let ddl_btn = match active_tab {
+            Some(DbStudioTab::TableResult(qid)) => self.db_results.tab(*qid).and_then(|tab| {
+                let target = tab.editable_target.as_ref()?;
+                let source_id = tab.source_id.clone();
+                let schema = target.schema.clone();
+                let table_name = target.table.clone();
+                Some(
+                    div()
+                        .id("db-studio-quick-ddl")
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_secondary)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.dispatch_database_command(
+                                DatabaseCommand::GenerateDdl {
+                                    source_id: source_id.clone(),
+                                    object_kind: DbObjectKind::Table,
+                                    schema: schema.clone(),
+                                    name: table_name.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child("DDL"),
+                )
+            }),
+            _ => None,
+        };
+
         // Right-hand Studio controls
         let controls = div()
             .flex_none()
@@ -645,6 +773,8 @@ impl WorkspaceShell {
             .flex()
             .items_center()
             .gap(px(6.0))
+            .children(layout_switcher)
+            .children(ddl_btn)
             .child(
                 div()
                     .id("db-studio-new-sql")
@@ -780,27 +910,53 @@ impl WorkspaceShell {
             .child(header);
 
         if let Some(qid) = result_qid {
-            container = container
-                .child(
-                    div()
-                        .h(px(240.0))
-                        .min_h(px(140.0))
-                        .w_full()
-                        .flex_none()
-                        .overflow_hidden()
-                        .child(editor),
-                )
-                .child(div().h(px(1.0)).w_full().flex_none().bg(p.border_strong()))
-                .child(
-                    div()
-                        .flex_1()
-                        .w_full()
-                        .min_h(px(160.0))
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .child(self.render_db_result_editor_body(pane_id, qid, cx)),
-                );
+            match self.db_studio_console_layout {
+                DbStudioConsoleLayout::SqlOnly => {
+                    container = container.child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .min_h(px(0.0))
+                            .overflow_hidden()
+                            .child(editor),
+                    );
+                }
+                DbStudioConsoleLayout::ResultsOnly => {
+                    container = container.child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .min_h(px(0.0))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(self.render_db_result_editor_body(pane_id, qid, cx)),
+                    );
+                }
+                DbStudioConsoleLayout::Split => {
+                    container = container
+                        .child(
+                            div()
+                                .h(px(260.0))
+                                .min_h(px(140.0))
+                                .w_full()
+                                .flex_none()
+                                .overflow_hidden()
+                                .child(editor),
+                        )
+                        .child(div().h(px(1.0)).w_full().flex_none().bg(p.border_strong()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .min_h(px(160.0))
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .child(self.render_db_result_editor_body(pane_id, qid, cx)),
+                        );
+                }
+            }
         } else {
             container = container.child(
                 div()
@@ -901,21 +1057,24 @@ impl WorkspaceShell {
                     "Open →"
                 });
 
+            let env_strip_color = match cfg.environment {
+                EnvironmentTag::Prod => p.error,
+                EnvironmentTag::Staging => p.warning,
+                EnvironmentTag::Dev => p.tab_indicator,
+                EnvironmentTag::None => p.border_strong(),
+            };
             let card_enter_id = cfg.id.clone();
             let card = div()
                 .id(("db-studio-source-card", idx))
                 .w_full()
-                .px(px(16.0))
-                .py(px(13.0))
+                .overflow_hidden()
                 .rounded(px(10.0))
                 .bg(p.island)
                 .border_1()
                 .border_color(p.border_island)
                 .hover(move |s| s.bg(p.hover).border_color(p.border_strong()))
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
+                .flex_row()
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -925,69 +1084,81 @@ impl WorkspaceShell {
                         }
                     }),
                 )
+                .child(div().w(px(3.5)).flex_none().bg(env_strip_color))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
+                        .px(px(15.0))
+                        .py(px(13.0))
                         .flex()
                         .items_center()
+                        .justify_between()
                         .gap(px(12.0))
-                        .child(render_engine_icon(cfg.engine, theme))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .flex()
-                                .flex_col()
-                                .gap(px(2.0))
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(render_engine_icon(cfg.engine, theme))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
                                         .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
+                                        .flex_col()
+                                        .gap(px(2.0))
                                         .child(
                                             div()
-                                                .text_size(px(13.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(p.text_primary)
-                                                .child(cfg.effective_name()),
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(p.text_primary)
+                                                        .child(cfg.effective_name()),
+                                                )
+                                                .children(env_badge),
                                         )
-                                        .children(env_badge),
-                                )
-                                .child(
-                                    div()
-                                        .font_family("JetBrains Mono")
-                                        .text_size(px(11.0))
-                                        .text_color(p.text_muted)
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .child(subtitle),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .pr(px(4.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .child(div().size(px(6.0)).rounded_full().bg(dot_color))
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(p.text_muted)
-                                        .child(status_text),
+                                        .child(
+                                            div()
+                                                .font_family("JetBrains Mono")
+                                                .text_size(px(11.0))
+                                                .text_color(p.text_muted)
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .child(subtitle),
+                                        ),
                                 ),
                         )
-                        .child(edit_btn)
-                        .child(open_btn),
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .pr(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(p.text_muted)
+                                                .child(status_text),
+                                        ),
+                                )
+                                .child(edit_btn)
+                                .child(open_btn),
+                        ),
                 );
             source_cards = source_cards.child(card);
         }

@@ -368,9 +368,12 @@ fn append_breakpoints_section(
                     .child(
                         div()
                             .id(("dbg-bp-remove", bp_index))
-                            .px(px(4.0))
-                            .text_color(colors.text_muted)
-                            .hover(|s| s.text_color(colors.error))
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .on_click(move |_: &ClickEvent, window, cx| {
                                 on_remove(
                                     &DebuggerAction::RemoveBreakpoint {
@@ -381,7 +384,20 @@ fn append_breakpoints_section(
                                     cx,
                                 );
                             })
-                            .child("×"),
+                            .child(crate::dock::project_icons::vector_icon(
+                                10.0,
+                                10.0,
+                                move |ox, oy, window| {
+                                    crate::dock::project_icons::stroke_segments(
+                                        window,
+                                        1.25,
+                                        colors.text_muted,
+                                        &[&[(2.2, 2.2), (7.8, 7.8)], &[(7.8, 2.2), (2.2, 7.8)]],
+                                        ox,
+                                        oy,
+                                    );
+                                },
+                            )),
                     ),
             );
             bp_index += 1;
@@ -500,13 +516,29 @@ fn render_watch(
         .child(
             div()
                 .id(("dbg-watch-remove", index))
-                .px(px(4.0))
-                .text_color(colors.text_muted)
-                .hover(|s| s.text_color(colors.error))
+                .w(px(18.0))
+                .h(px(18.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
                 .on_click(move |_: &ClickEvent, window, cx| {
                     handler(&DebuggerAction::RemoveWatch(index), window, cx);
                 })
-                .child("×"),
+                .child(crate::dock::project_icons::vector_icon(
+                    10.0,
+                    10.0,
+                    move |ox, oy, window| {
+                        crate::dock::project_icons::stroke_segments(
+                            window,
+                            1.25,
+                            colors.text_muted,
+                            &[&[(2.2, 2.2), (7.8, 7.8)], &[(7.8, 2.2), (2.2, 7.8)]],
+                            ox,
+                            oy,
+                        );
+                    },
+                )),
         )
 }
 

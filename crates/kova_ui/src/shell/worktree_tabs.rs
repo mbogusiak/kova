@@ -571,7 +571,20 @@ impl WorkspaceShell {
                     .text_ellipsis()
                     .child(label.clone()),
             )
-            .child(div().text_color(p.text_muted).child("▾"));
+            .child(crate::dock::project_icons::vector_icon(
+                10.0,
+                10.0,
+                move |ox, oy, window| {
+                    crate::dock::project_icons::stroke_segments(
+                        window,
+                        1.3,
+                        p.text_muted,
+                        &[&[(2.4, 3.8), (5.0, 6.4), (7.6, 3.8)]],
+                        ox,
+                        oy,
+                    );
+                },
+            ));
 
         let run_tip_label = format!("Run '{label}'");
         let run_btn = div()
@@ -602,6 +615,11 @@ impl WorkspaceShell {
             }));
 
         let rerun_tip_label = format!("Rerun '{label}'");
+        let rerun_icon_color = if actions.can_rerun {
+            p.run_icon
+        } else {
+            p.text_muted
+        };
         let rerun_btn = div()
             .id(SharedString::from(format!(
                 "tabbar-run-rerun-{}",
@@ -613,12 +631,6 @@ impl WorkspaceShell {
             .items_center()
             .justify_center()
             .rounded(px(4.0))
-            .text_size(px(12.0))
-            .text_color(if actions.can_rerun {
-                p.run_icon
-            } else {
-                p.text_muted
-            })
             .cursor_pointer()
             .hover(|s| s.bg(p.hover))
             .tooltip(move |_window, cx| {
@@ -632,7 +644,32 @@ impl WorkspaceShell {
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.handle_tab_bar_run_widget_action(RunDebugWidgetAction::Rerun, window, cx);
             }))
-            .child("↻");
+            .child(crate::dock::project_icons::vector_icon(
+                12.0,
+                12.0,
+                move |ox, oy, window| {
+                    crate::dock::project_icons::stroke_segments(
+                        window,
+                        1.3,
+                        rerun_icon_color,
+                        &[
+                            &[
+                                (9.5, 5.2),
+                                (8.6, 2.8),
+                                (6.0, 2.0),
+                                (3.4, 3.0),
+                                (2.2, 5.6),
+                                (3.0, 8.6),
+                                (5.8, 9.8),
+                                (8.8, 8.8),
+                            ],
+                            &[(7.4, 5.2), (9.8, 5.2), (9.8, 2.8)],
+                        ],
+                        ox,
+                        oy,
+                    );
+                },
+            ));
 
         let stop_tip_label = format!("Stop '{label}'");
         let stop_btn = div()
@@ -718,20 +755,31 @@ impl WorkspaceShell {
             }))
             .child(render_tool_icon(DockToolId::Tests, p.run_icon));
 
+        let mut actions_pill = div()
+            .h(px(24.0))
+            .px(px(2.0))
+            .rounded(px(6.0))
+            .bg(p.input)
+            .border_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .items_center()
+            .gap(px(1.0));
+        if actions.can_stop {
+            actions_pill = actions_pill.child(rerun_btn).child(stop_btn);
+        } else {
+            actions_pill = actions_pill.child(run_btn);
+        }
+        actions_pill = actions_pill.child(debug_btn).child(run_tests_btn);
+
         let mut strip = div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(2.0))
-            .child(div().w(px(1.0)).h(px(14.0)).mx(px(3.0)).bg(p.border_subtle))
-            .child(dropdown_btn);
-
-        if actions.can_stop {
-            strip = strip.child(rerun_btn).child(stop_btn);
-        } else {
-            strip = strip.child(run_btn);
-        }
-        strip = strip.child(debug_btn).child(run_tests_btn);
+            .gap(px(4.0))
+            .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(p.border_subtle))
+            .child(dropdown_btn)
+            .child(actions_pill);
 
         if let Some(badge_vm) = self.active_port_badge_view_model() {
             let (bg_rgb, border_rgb, fg_rgb) = badge_vm.variant.colors_rgb();

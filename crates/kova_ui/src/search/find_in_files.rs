@@ -554,7 +554,7 @@ impl FindInFilesModal {
             .w(px(width))
             .flex()
             .flex_col()
-            .rounded(px(10.0))
+            .rounded(px(12.0))
             .border_1()
             .border_color(border_strong)
             .bg(elevated)

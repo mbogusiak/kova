@@ -1170,7 +1170,20 @@ impl DiffViewerView {
                     cx.stop_propagation();
                     cx.emit(DiffViewerEvent::CloseRequested);
                 }))
-                .child("×"),
+                .child(crate::dock::project_icons::vector_icon(
+                    11.0,
+                    11.0,
+                    move |ox, oy, window| {
+                        crate::dock::project_icons::stroke_segments(
+                            window,
+                            1.35,
+                            colors.muted,
+                            &[&[(2.2, 2.2), (8.8, 8.8)], &[(8.8, 2.2), (2.2, 8.8)]],
+                            ox,
+                            oy,
+                        );
+                    },
+                )),
         )
     }
 
@@ -1653,7 +1666,23 @@ fn render_sbs_row(
                 cx.stop_propagation();
                 this.request_revert_hunk(hunk_idx, cx);
             }))
-            .child("»")
+            .child(crate::dock::project_icons::vector_icon(
+                11.0,
+                11.0,
+                move |ox, oy, window| {
+                    crate::dock::project_icons::stroke_segments(
+                        window,
+                        1.3,
+                        apply_left_fg,
+                        &[
+                            &[(2.2, 2.8), (5.0, 5.5), (2.2, 8.2)],
+                            &[(5.8, 2.8), (8.6, 5.5), (5.8, 8.2)],
+                        ],
+                        ox,
+                        oy,
+                    );
+                },
+            ))
             .into_any_element()
     } else {
         div().w(px(20.0)).h_full().flex_none().into_any_element()
@@ -1683,7 +1712,23 @@ fn render_sbs_row(
                 cx.stop_propagation();
                 this.stage_hunk(hunk_idx, cx);
             }))
-            .child("«")
+            .child(crate::dock::project_icons::vector_icon(
+                11.0,
+                11.0,
+                move |ox, oy, window| {
+                    crate::dock::project_icons::stroke_segments(
+                        window,
+                        1.3,
+                        apply_right_fg,
+                        &[
+                            &[(5.2, 2.8), (2.4, 5.5), (5.2, 8.2)],
+                            &[(8.8, 2.8), (6.0, 5.5), (8.8, 8.2)],
+                        ],
+                        ox,
+                        oy,
+                    );
+                },
+            ))
             .into_any_element()
     } else {
         div().w(px(20.0)).h_full().flex_none().into_any_element()

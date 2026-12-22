@@ -27,6 +27,7 @@ use kova_core::{ProjectId, WorktreeId};
 use kova_theme::{RgbaColor, StatusState, StatusTokens, WorktreeSlot, WorktreeTokens};
 
 use super::finish_menu::FinishActionKind;
+use super::project_sidebar::render_sidebar_stack_icon;
 use super::{Palette, TITLEBAR_LEFT_PADDING_PX, WorkspaceShell};
 use crate::app_menu::CommandPalette;
 use crate::dock::focus::WORKTREE_BAR_HEIGHT_PX;
@@ -1283,7 +1284,7 @@ impl WorkspaceShell {
             .map(|entry| entry.stack)
             .or_else(|| self.canonical_project_root().map(BuildSystemKind::detect))
             .unwrap_or(BuildSystemKind::Unknown);
-        let (stack_badge, stack_color) = stack_badge_and_color(active_stack, theme);
+        let project_name = self.canonical_project_name();
         let pill_bounds = Rc::clone(&self.project_pill_bounds);
         let dropdown_open = self.project_dropdown.is_some();
 
@@ -1299,7 +1300,8 @@ impl WorkspaceShell {
                     .id("titlebar-open-project")
                     .relative()
                     .h(px(28.0))
-                    .px(px(8.0))
+                    .pl(px(5.0))
+                    .pr(px(8.0))
                     .rounded(px(6.0))
                     .bg(if dropdown_open { p.hover } else { panel_bg })
                     .hover(move |style| style.bg(p.hover))
@@ -1307,7 +1309,7 @@ impl WorkspaceShell {
                     .flex_row()
                     .flex_nowrap()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(7.0))
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
@@ -1315,19 +1317,11 @@ impl WorkspaceShell {
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.toggle_project_dropdown(window, cx);
                     }))
-                    .child(
-                        div()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(recessed_bg)
-                            .border_1()
-                            .border_color(p.border_subtle)
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(stack_color)
-                            .child(stack_badge),
-                    )
+                    .child(render_sidebar_stack_icon(
+                        active_stack,
+                        &project_name,
+                        theme,
+                    ))
                     .child(
                         div()
                             .max_w(px(180.0))
@@ -1337,7 +1331,7 @@ impl WorkspaceShell {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child(self.canonical_project_name()),
+                            .child(project_name),
                     )
                     .child(
                         gpui::canvas(
@@ -1385,12 +1379,7 @@ impl WorkspaceShell {
                         .flex_nowrap()
                         .items_center()
                         .gap(px(5.0))
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(p.text_secondary)
-                                .child("⌂"),
-                        )
+                        .child(render_bar_branch_icon(p.text_secondary))
                         .child(
                             div()
                                 .text_size(px(12.0))
@@ -1449,16 +1438,54 @@ impl WorkspaceShell {
                     .child("+"),
             );
 
-        let worktree_tray = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex()
-            .flex_row()
-            .flex_nowrap()
-            .items_center()
-            .gap(px(6.0))
-            .child(active_pill)
-            .child(new_task_btn);
+        let worktree_tray = if self.is_database_studio_active() {
+            let db_label = self
+                .db_studio_active_source
+                .as_ref()
+                .and_then(|id| self.db_explorer.source_entry(id))
+                .map_or_else(
+                    || "Database Studio".to_owned(),
+                    |e| format!("Database · {}", e.summary.config.effective_name()),
+                );
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .flex_nowrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded(px(6.0))
+                        .bg(p.active)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_primary)
+                        .child(crate::database::explorer::render_header_database_icon(
+                            p.tab_indicator,
+                        ))
+                        .child(db_label),
+                )
+        } else {
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .flex_nowrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(active_pill)
+                .child(new_task_btn)
+        };
 
         div()
             .w_full()
@@ -1564,16 +1591,11 @@ impl WorkspaceShell {
 
         if item.is_main_base {
             pill = pill
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(if is_active {
-                            p.text_primary
-                        } else {
-                            p.text_muted
-                        })
-                        .child("⌂"),
-                )
+                .child(render_bar_branch_icon(if is_active {
+                    p.text_primary
+                } else {
+                    p.text_muted
+                }))
                 .child(
                     div()
                         .max_w(px(110.0))
@@ -1605,12 +1627,7 @@ impl WorkspaceShell {
                         .child("BASE"),
                 )
                 .when(is_active, |el| {
-                    el.child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(p.text_secondary)
-                            .child("▾"),
-                    )
+                    el.child(render_bar_chevron_down(p.text_secondary))
                 });
         } else {
             pill = pill
@@ -2010,11 +2027,12 @@ impl WorkspaceShell {
                 .gap(px(7.0))
                 .child(if item.is_main_base {
                     div()
-                        .w(px(10.0))
+                        .w(px(12.0))
                         .flex_none()
-                        .text_size(px(11.0))
-                        .text_color(p.text_secondary)
-                        .child("⌂")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(render_bar_branch_icon(p.text_secondary))
                 } else {
                     div().w(px(7.0)).h(px(7.0)).flex_none().rounded(px(3.5)).bg(
                         if terminal_attention > 0 {
@@ -2468,22 +2486,57 @@ pub fn resolve_new_task_project_id(
         })
 }
 
-fn stack_badge_and_color(stack: BuildSystemKind, theme: &KovaTheme) -> (&'static str, gpui::Hsla) {
-    match stack {
-        BuildSystemKind::Gradle | BuildSystemKind::Maven | BuildSystemKind::Mixed => {
-            ("JVM", hsla_from_rgba(theme.status().blocked_staging))
-        }
-        BuildSystemKind::React => ("REACT", hsla_from_rgba(RgbaColor::rgb(0x61, 0xDA, 0xFB))),
-        BuildSystemKind::Node => (
-            "NODE",
-            hsla_from_rgba(theme.status().ready_running_connected_add),
-        ),
-        BuildSystemKind::Flutter | BuildSystemKind::Dart => {
-            ("FLT", hsla_from_rgba(theme.worktree().wt4))
-        }
-        BuildSystemKind::Cargo => ("RS", hsla_from_rgba(theme.worktree().wt1)),
-        BuildSystemKind::Unknown => ("PRJ", hsla_from_rgba(theme.text().secondary)),
-    }
+fn render_bar_branch_icon(color: gpui::Hsla) -> gpui::AnyElement {
+    crate::dock::project_icons::vector_icon(12.0, 12.0, move |ox, oy, window| {
+        crate::dock::project_icons::stroke_segments(
+            window,
+            1.25,
+            color,
+            &[
+                &[(3.5, 2.0), (3.5, 10.0)],
+                &[(3.5, 7.6), (8.5, 5.2), (8.5, 2.8)],
+            ],
+            ox,
+            oy,
+        );
+        crate::dock::project_icons::paint_outlined_rounded_rect(
+            window,
+            (ox, oy),
+            (2.2, 1.2, 2.6, 2.6),
+            1.3,
+            1.2,
+            color,
+        );
+        crate::dock::project_icons::paint_outlined_rounded_rect(
+            window,
+            (ox, oy),
+            (7.2, 1.8, 2.6, 2.6),
+            1.3,
+            1.2,
+            color,
+        );
+        crate::dock::project_icons::paint_outlined_rounded_rect(
+            window,
+            (ox, oy),
+            (2.2, 8.2, 2.6, 2.6),
+            1.3,
+            1.2,
+            color,
+        );
+    })
+}
+
+fn render_bar_chevron_down(color: gpui::Hsla) -> gpui::AnyElement {
+    crate::dock::project_icons::vector_icon(10.0, 10.0, move |ox, oy, window| {
+        crate::dock::project_icons::stroke_segments(
+            window,
+            1.3,
+            color,
+            &[&[(2.4, 3.8), (5.0, 6.4), (7.6, 3.8)]],
+            ox,
+            oy,
+        );
+    })
 }
 
 #[allow(

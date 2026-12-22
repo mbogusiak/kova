@@ -3123,21 +3123,36 @@ fn render_result_tab_strip(
             .child(
                 div()
                     .id(("db-res-close", qid))
-                    .px(px(3.0))
-                    .rounded(px(3.0))
-                    .text_size(px(11.0))
-                    .text_color(p.text_muted)
-                    .hover(|s| s.bg(p.hover).text_color(p.text))
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(p.hover))
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         on_close(DataGridAction::CloseTab(qid), window, cx);
                     })
-                    .child("×"),
+                    .child(render_grid_close_icon(p.text_muted)),
             );
         strip = strip.child(el);
     }
 
     strip
+}
+
+fn render_grid_close_icon(color: gpui::Hsla) -> AnyElement {
+    crate::dock::project_icons::vector_icon(10.0, 10.0, move |ox, oy, window| {
+        crate::dock::project_icons::stroke_segments(
+            window,
+            1.3,
+            color,
+            &[&[(2.2, 2.2), (7.8, 7.8)], &[(7.8, 2.2), (2.2, 7.8)]],
+            ox,
+            oy,
+        );
+    })
 }
 
 fn render_loading_view(
@@ -3627,13 +3642,16 @@ fn render_notice_bar(
         bar = bar.child(
             div()
                 .id("db-notice-dismiss")
-                .px(px(6.0))
-                .py(px(1.0))
+                .w(px(20.0))
+                .h(px(20.0))
                 .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
                 .cursor_pointer()
                 .hover(|s| s.bg(p.hover))
                 .on_click(move |_, window, cx| dismiss(window, cx))
-                .child("×"),
+                .child(render_grid_close_icon(p.text_muted)),
         );
     }
     bar
@@ -3737,16 +3755,18 @@ fn render_preview_sql_bar(
                 .child(
                     div()
                         .id("db-preview-close")
-                        .px(px(6.0))
+                        .w(px(20.0))
+                        .h(px(20.0))
                         .rounded(px(4.0))
-                        .text_size(px(11.0))
-                        .text_color(p.text_muted)
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor_pointer()
                         .hover(|s| s.bg(p.hover))
                         .on_click(move |_, window, cx| {
                             on_close(DataGridAction::TogglePreviewSql, window, cx);
                         })
-                        .child("×"),
+                        .child(render_grid_close_icon(p.text_muted)),
                 ),
         )
         .child(
@@ -3938,19 +3958,18 @@ fn render_grid_toolbar(
                     d.child(
                         div()
                             .id("db-filter-clear")
-                            .px(px(5.0))
+                            .w(px(22.0))
                             .h(px(22.0))
                             .rounded(px(4.0))
                             .flex()
                             .items_center()
-                            .text_size(px(11.0))
-                            .text_color(p.text_muted)
+                            .justify_center()
                             .cursor_pointer()
-                            .hover(|s| s.bg(p.hover).text_color(p.text))
+                            .hover(|s| s.bg(p.hover))
                             .on_click(move |_, window, cx| {
                                 on_clear(DataGridAction::ClearFilter, window, cx);
                             })
-                            .child("×"),
+                            .child(render_grid_close_icon(p.text_muted)),
                     )
                 },
             )
@@ -4876,17 +4895,18 @@ fn render_value_inspector(
         .child(
             div()
                 .id("db-insp-close")
-                .px(px(6.0))
-                .py(px(2.0))
+                .w(px(22.0))
+                .h(px(22.0))
                 .rounded(px(4.0))
-                .text_size(px(12.0))
-                .text_color(p.text_muted)
+                .flex()
+                .items_center()
+                .justify_center()
                 .cursor_pointer()
-                .hover(|s| s.bg(p.hover).text_color(p.text))
+                .hover(|s| s.bg(p.hover))
                 .on_click(move |_, window, cx| {
                     on_close(DataGridAction::CloseInspector, window, cx);
                 })
-                .child("×"),
+                .child(render_grid_close_icon(p.text_muted)),
         );
 
     let mode_btn = |id: &'static str, label: &'static str, mode: InspectorMode| {
