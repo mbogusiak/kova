@@ -209,6 +209,34 @@ pub enum WorktreeUiDispatchOutcome {
     },
 }
 
+/// Snapshot returned after instantly detaching one linked worktree from in-memory state.
+#[derive(Debug, Clone)]
+pub struct DetachedWorktreeCleanup {
+    /// Owning project root.
+    pub project_root: PathBuf,
+    /// Linked worktree directory to remove on disk.
+    pub target_root: PathBuf,
+    /// Display branch name for status notices.
+    pub branch: String,
+    /// Updated active workspace context (switched back to `main BASE` if needed).
+    pub active: Option<ActiveWorkspaceContext>,
+    /// Optimistically updated worktree bar snapshot.
+    pub bar_snapshot: WorktreeBarSnapshot,
+}
+
+/// Snapshot returned after instantly detaching all linked worktrees of a project.
+#[derive(Debug, Clone)]
+pub struct DetachedAllWorktreesCleanup {
+    /// Owning project identity.
+    pub project_id: ProjectId,
+    /// Owning project root.
+    pub main_root: PathBuf,
+    /// Updated active workspace context (switched back to `main BASE` if needed).
+    pub active: Option<ActiveWorkspaceContext>,
+    /// Optimistically updated worktree bar snapshot containing only `main BASE`.
+    pub bar_snapshot: WorktreeBarSnapshot,
+}
+
 /// Headless coordinator synchronizing `WorkspaceContexts`, Git worktrees, and Herdr sessions with
 /// `kova_ui`'s top bar, blocked queue, and finish menu.
 #[derive(Debug)]
@@ -597,6 +625,10 @@ impl WorktreeUiCoordinator {
     /// # Errors
     /// Returns [`WorktreeUiError`] if context activation, Git lifecycle, or `KOVA-093` policy
     /// validation fails.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "central match dispatching every WorktreeHostCommand variant"
+    )]
     pub fn handle_command(
         &mut self,
         command: WorktreeHostCommand,
@@ -685,7 +717,177 @@ impl WorktreeUiCoordinator {
                 kind,
                 confirm_dirty,
             } => self.execute_finish(&project_id, &worktree_id, kind, confirm_dirty),
+            WorktreeHostCommand::CleanAllWorktrees { project_root } => {
+                let removed = GitRepository::discover(&project_root).and_then(|repo| {
+                    let roots = repo.list_worktree_roots()?;
+                    let linked: Vec<PathBuf> = roots.into_iter().skip(1).collect();
+                    kova_tools::git::fast_remove_worktree_dirs(&project_root, &linked)
+                })?;
+                if let Some(detached) =
+                    self.detach_all_linked_worktrees_for_async_cleanup(&project_root)
+                {
+                    let main_wt_id = detached.bar_snapshot.active_worktree_id.clone();
+                    return Ok(WorktreeUiDispatchOutcome::FinishCompleted {
+                        result: FinishOperationResult {
+                            project_id: detached.project_id,
+                            worktree_id: main_wt_id,
+                            kind: FinishActionKind::CleanupWorktree,
+                            succeeded: true,
+                            message: format!("Cleaned {removed} worktrees"),
+                        },
+                        active: detached.active,
+                        bar_snapshot: detached.bar_snapshot,
+                    });
+                }
+                Err(WorktreeUiError::FinishFailed {
+                    message: format!("Cleaned {removed} worktrees"),
+                })
+            }
         }
+    }
+
+    /// Instantly detaches a single linked worktree from in-memory coordinator state (zero Git I/O)
+    /// so the UI can switch back to `main BASE` and remove the worktree from the sidebar
+    /// immediately while disk/Git cleanup runs asynchronously off the UI thread.
+    ///
+    /// # Errors
+    /// Returns [`WorktreeUiError`] if the project/worktree is unknown or targets `main BASE`.
+    pub fn detach_worktree_for_async_cleanup(
+        &mut self,
+        project_id: &ProjectId,
+        worktree_id: &WorktreeId,
+    ) -> Result<DetachedWorktreeCleanup, WorktreeUiError> {
+        let (project_root, target_root, main_wt_id) = {
+            let project = self.contexts.projects.get(project_id).ok_or_else(|| {
+                ProjectError::InvalidWorkspaceContext {
+                    message: format!("project `{project_id}` is not registered"),
+                }
+            })?;
+            let worktree = project.worktrees.get(worktree_id).ok_or_else(|| {
+                ProjectError::InvalidWorkspaceContext {
+                    message: format!(
+                        "worktree `{worktree_id}` is not registered in project `{project_id}`"
+                    ),
+                }
+            })?;
+            if project.is_main_worktree(worktree_id) {
+                return Err(WorktreeUiError::MainBaseProtected {
+                    kind: FinishActionKind::CleanupWorktree,
+                });
+            }
+            (
+                project.root.clone(),
+                worktree.root.clone(),
+                project.main_worktree_id()?,
+            )
+        };
+
+        let branch = self
+            .worktree_branches
+            .remove(&(project_id.clone(), worktree_id.clone()))
+            .unwrap_or_else(|| {
+                target_root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("worktree")
+                    .to_owned()
+            });
+        self.contexts
+            .unregister_worktree(project_id, worktree_id, &self.paths)?;
+        self.sessions
+            .remove(&(project_id.clone(), worktree_id.clone()));
+        self.launch_configs
+            .remove(&(project_id.clone(), worktree_id.clone()));
+        if let Some(active) = self.contexts.active.clone() {
+            self.notify_herdr_switch(&active);
+        }
+
+        let active_wt_id = self
+            .contexts
+            .active
+            .as_ref()
+            .filter(|a| &a.project_id == project_id)
+            .map_or(main_wt_id, |a| a.worktree_id.clone());
+        let bar_snapshot = if let Some(cached) = self.cached_bar_snapshots.get_mut(project_id) {
+            cached.items.retain(|item| &item.worktree_id != worktree_id);
+            cached.active_worktree_id = active_wt_id;
+            cached.clone()
+        } else {
+            WorktreeBarSnapshot {
+                project_id: project_id.clone(),
+                active_worktree_id: active_wt_id,
+                items: Vec::new(),
+            }
+        };
+
+        Ok(DetachedWorktreeCleanup {
+            project_root,
+            target_root,
+            branch,
+            active: self.contexts.active.clone(),
+            bar_snapshot,
+        })
+    }
+
+    /// Instantly detaches all linked worktrees for `project_root` from in-memory coordinator state
+    /// (zero Git I/O), keeping `main BASE` intact and returning the updated snapshot if the project
+    /// is currently registered.
+    pub fn detach_all_linked_worktrees_for_async_cleanup(
+        &mut self,
+        project_root: &Path,
+    ) -> Option<DetachedAllWorktreesCleanup> {
+        let canonical =
+            std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        let (project_id, main_root, main_wt_id, linked_ids) = {
+            let (pid, project) = self.contexts.projects.iter().find(|(_, proj)| {
+                proj.root == project_root
+                    || proj.root == canonical
+                    || std::fs::canonicalize(&proj.root).ok().as_deref()
+                        == Some(canonical.as_path())
+            })?;
+            let main_id = project.main_worktree_id().ok()?;
+            let linked: Vec<WorktreeId> = project
+                .worktrees
+                .keys()
+                .filter(|wid| **wid != main_id)
+                .cloned()
+                .collect();
+            (pid.clone(), project.root.clone(), main_id, linked)
+        };
+
+        for wid in &linked_ids {
+            drop(
+                self.contexts
+                    .unregister_worktree(&project_id, wid, &self.paths),
+            );
+            self.sessions.remove(&(project_id.clone(), wid.clone()));
+            self.launch_configs
+                .remove(&(project_id.clone(), wid.clone()));
+            self.worktree_branches
+                .remove(&(project_id.clone(), wid.clone()));
+        }
+        if let Some(active) = self.contexts.active.clone() {
+            self.notify_herdr_switch(&active);
+        }
+
+        let bar_snapshot = if let Some(cached) = self.cached_bar_snapshots.get_mut(&project_id) {
+            cached.items.retain(|item| item.is_main_base);
+            cached.active_worktree_id = main_wt_id;
+            cached.clone()
+        } else {
+            WorktreeBarSnapshot {
+                project_id: project_id.clone(),
+                active_worktree_id: main_wt_id,
+                items: Vec::new(),
+            }
+        };
+
+        Some(DetachedAllWorktreesCleanup {
+            project_id,
+            main_root,
+            active: self.contexts.active.clone(),
+            bar_snapshot,
+        })
     }
 
     fn execute_finish(

@@ -12251,7 +12251,7 @@ impl WorkspaceShell {
 
     #[allow(
         clippy::too_many_lines,
-        reason = "renders Open Project, Copy Path, and Close Project items in one floating popover"
+        reason = "renders Open Project, Copy Path, Clean All Worktrees, and Close Project items in one floating popover"
     )]
     fn render_project_rail_context_menu_overlay(
         &self,
@@ -12261,26 +12261,29 @@ impl WorkspaceShell {
         let menu_state = self.project_rail_context_menu.as_ref()?;
         let root = menu_state.root.clone();
         let copy_root = root.clone();
+        let clean_all_root = root.clone();
         let close_root = root.clone();
         let is_active = menu_state.is_active;
         let menu_bounds = Rc::clone(&self.project_rail_menu_bounds);
         let left = (f32::from(menu_state.position.x) + 4.0).max(52.0);
         let top = f32::from(menu_state.position.y).max(40.0);
+        let elevated = hsla_from_rgba(cx.global::<KovaTheme>().surfaces().elevated);
 
         let mut menu = div()
             .id("project-rail-context-menu")
             .absolute()
             .left(px(left))
             .top(px(top))
-            .w(px(176.0))
-            .py(px(4.0))
-            .rounded(px(7.0))
+            .w(px(228.0))
+            .p(px(5.0))
+            .rounded(px(10.0))
             .border_1()
-            .border_color(p.border_island)
-            .bg(p.island)
-            .shadow_md()
+            .border_color(p.border_strong())
+            .bg(elevated)
+            .shadow_lg()
             .flex()
             .flex_col()
+            .gap(px(2.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(
@@ -12300,10 +12303,11 @@ impl WorkspaceShell {
                     .id("project-rail-ctx-open")
                     .px(px(10.0))
                     .py(px(6.0))
+                    .rounded(px(6.0))
                     .text_size(px(12.0))
                     .text_color(p.text_primary)
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.hover))
+                    .hover(move |s| s.bg(p.hover))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -12323,10 +12327,11 @@ impl WorkspaceShell {
                     .id("project-rail-ctx-copy-path")
                     .px(px(10.0))
                     .py(px(6.0))
+                    .rounded(px(6.0))
                     .text_size(px(12.0))
                     .text_color(p.text_primary)
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.hover))
+                    .hover(move |s| s.bg(p.hover))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
@@ -12342,16 +12347,38 @@ impl WorkspaceShell {
                     )
                     .child("Copy Path"),
             )
-            .child(div().h(px(1.0)).my(px(3.0)).bg(p.border_subtle))
+            .child(div().h(px(1.0)).my(px(2.0)).bg(p.border_subtle))
+            .child(
+                div()
+                    .id("project-rail-ctx-clean-all-worktrees")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(p.warning)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.project_rail_context_menu = None;
+                            this.project_rail_menu_bounds.set(None);
+                            this.close_and_clean_all_worktrees(&clean_all_root, cx);
+                        }),
+                    )
+                    .child("Close & Clean All Worktrees"),
+            )
             .child(
                 div()
                     .id("project-rail-ctx-close")
                     .px(px(10.0))
                     .py(px(6.0))
+                    .rounded(px(6.0))
                     .text_size(px(12.0))
                     .text_color(p.error)
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.hover))
+                    .hover(move |s| s.bg(p.hover))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -12363,6 +12390,49 @@ impl WorkspaceShell {
             );
 
         Some(menu)
+    }
+
+    /// Immediately detaches terminals and sidebar cache for all linked worktrees of `project_root`
+    /// and dispatches non-blocking bulk removal + `git worktree prune` off the UI thread.
+    fn close_and_clean_all_worktrees(&mut self, project_root: &Path, cx: &mut Context<'_, Self>) {
+        let canonical =
+            std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        let linked_roots: Vec<PathBuf> = self
+            .sidebar_worktrees_cache
+            .get(project_root)
+            .into_iter()
+            .flatten()
+            .filter(|entry| !entry.is_main_base)
+            .map(|entry| entry.root_path.clone())
+            .chain(
+                self.worktree_bar
+                    .items()
+                    .iter()
+                    .filter(|item| !item.is_main_base)
+                    .filter_map(|item| item.root_path.clone()),
+            )
+            .filter(|root| {
+                root != project_root
+                    && root != &canonical
+                    && (root.starts_with(project_root) || root.starts_with(&canonical))
+            })
+            .collect();
+        for wt_root in &linked_roots {
+            self.worktree_terminals.remove(wt_root);
+            self.worktree_terminal_owners.remove(wt_root);
+        }
+        if let Some(cached) = self.sidebar_worktrees_cache.get_mut(project_root) {
+            cached.retain(|entry| entry.is_main_base);
+        }
+        self.set_notice(
+            StatusKind::Info,
+            "Closing & cleaning all worktrees…".to_owned(),
+            cx,
+        );
+        self.emit_worktree_command(WorktreeHostCommand::CleanAllWorktrees {
+            project_root: project_root.to_path_buf(),
+        });
+        cx.notify();
     }
     fn attach_overlays(
         &self,

@@ -930,49 +930,29 @@ impl WorkspaceShell {
         let project_root = menu.project_root.clone();
         let worktree_root = menu.worktree_root.clone();
         let branch = menu.branch.clone();
+        // Optimistically remove from the sidebar cache immediately for zero-latency feedback.
+        if let Some(list) = self.sidebar_worktrees_cache.get_mut(&project_root) {
+            list.retain(|entry| entry.root_path != worktree_root);
+        }
         self.set_notice(
             StatusKind::Info,
             format!("Closing & cleaning worktree '{branch}'…"),
             cx,
         );
+        cx.notify();
         let bg = cx.background_executor().clone();
         let proj_for_bg = project_root.clone();
         let wt_for_bg = worktree_root.clone();
         let task = bg.spawn(async move {
-            let output = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&proj_for_bg)
-                .args(["worktree", "remove", "--force"])
-                .arg(&wt_for_bg)
-                .output();
-            drop(
-                std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&proj_for_bg)
-                    .args(["worktree", "prune"])
-                    .output(),
-            );
-            match output {
-                Ok(out) if out.status.success() => Ok(()),
-                Ok(out) => {
-                    let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                    Err(if msg.is_empty() {
-                        "git worktree remove failed".to_owned()
-                    } else {
-                        msg
-                    })
-                }
-                Err(err) => Err(err.to_string()),
-            }
+            kova_tools::git::fast_remove_worktree_dirs(&proj_for_bg, &[wt_for_bg])
+                .map(|_| ())
+                .map_err(|err| err.to_string())
         });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             drop(this.update(cx, |shell, cx| {
                 match res {
                     Ok(()) => {
-                        if let Some(list) = shell.sidebar_worktrees_cache.get_mut(&project_root) {
-                            list.retain(|entry| entry.root_path != worktree_root);
-                        }
                         shell.set_notice(
                             StatusKind::Info,
                             format!("Closed & cleaned worktree '{branch}'"),

@@ -47,7 +47,7 @@ pub use log::{CommitFileChange, CommitLogEntry};
 pub use repo::{ChangeKind, FileStatus, GitRepository, HeadState};
 pub use worktree::{
     WorktreeAddRequest, WorktreeBranchSpec, WorktreeEntry, WorktreeRemoveOptions,
-    WorktreeRemoveOutcome, WorktreeRole, WorktreeStatus,
+    WorktreeRemoveOutcome, WorktreeRole, WorktreeStatus, fast_remove_worktree_dirs,
 };
 
 /// Result alias for Git operations.

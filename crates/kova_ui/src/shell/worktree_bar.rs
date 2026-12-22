@@ -285,6 +285,11 @@ pub enum WorktreeHostCommand {
         /// `true` only after explicit user confirmation of dirty/destructive state.
         confirm_dirty: bool,
     },
+    /// Close and clean all linked Git worktrees of a project off the UI thread (protecting `main BASE`).
+    CleanAllWorktrees {
+        /// Owning project root path.
+        project_root: PathBuf,
+    },
 }
 
 /// Host callback receiving [`WorktreeHostCommand`] actions from [`WorkspaceShell`].

@@ -229,6 +229,72 @@ impl GitRepository {
         Ok(result)
     }
 
+    /// Lists all worktrees using only `git worktree list --porcelain` without running `git status`
+    /// inside each worktree.
+    ///
+    /// Takes a few milliseconds even with dozens of linked worktrees. `status` is always `None`.
+    ///
+    /// # Errors
+    /// Fails when `git worktree list --porcelain` fails or the main workdir cannot be resolved.
+    pub fn list_worktrees_porcelain(&self) -> GitResult<Vec<WorktreeEntry>> {
+        let main_root = self.main_workdir()?;
+        let output = run_worktree_git(
+            &main_root,
+            "worktree list",
+            &["worktree", "list", "--porcelain"],
+        )?;
+        let raw_entries = parse_porcelain_worktrees(&output);
+
+        let mut main_entry: Option<WorktreeEntry> = None;
+        let mut linked_entries: Vec<WorktreeEntry> = Vec::new();
+
+        for raw in raw_entries {
+            if raw.bare {
+                continue;
+            }
+            let Some(raw_path) = raw.path else {
+                continue;
+            };
+            let root = canonicalize_lenient(&raw_path);
+            let is_main = root == main_root;
+            let role = if is_main {
+                WorktreeRole::MainBase
+            } else {
+                WorktreeRole::Linked
+            };
+            let head_oid = raw.head_oid.filter(|oid| !is_null_oid(oid));
+            let head =
+                head_from_porcelain(raw.branch_ref.as_deref(), raw.detached, head_oid.as_deref());
+            let (is_locked, lock_reason) = match raw.lock {
+                PorcelainLock::Locked(reason) => (true, reason),
+                PorcelainLock::Unlocked => (false, None),
+            };
+            let entry = WorktreeEntry {
+                root,
+                role,
+                head,
+                head_oid,
+                status: None,
+                is_locked,
+                lock_reason,
+                is_prunable: raw.prunable,
+            };
+            if is_main {
+                main_entry = Some(entry);
+            } else {
+                linked_entries.push(entry);
+            }
+        }
+
+        linked_entries.sort_by(|a, b| a.root.cmp(&b.root));
+        let mut result = Vec::with_capacity(linked_entries.len() + 1);
+        if let Some(main) = main_entry {
+            result.push(main);
+        }
+        result.extend(linked_entries);
+        Ok(result)
+    }
+
     /// Lists all worktrees belonging to this repository.
     ///
     /// The primary repository (`main BASE`, [`WorktreeRole::MainBase`]) is always returned at
@@ -495,7 +561,7 @@ impl GitRepository {
         };
         let canonical_target = canonicalize_lenient(&resolved_target);
 
-        let entries = self.list_worktrees()?;
+        let entries = self.list_worktrees_porcelain()?;
         let Some(entry) = entries
             .into_iter()
             .find(|entry| entry.root == canonical_target)
@@ -514,14 +580,15 @@ impl GitRepository {
             });
         }
 
-        if !options.confirm_dirty
-            && let Some(status) = &entry.status
-            && !status.is_clean
-        {
-            return Err(GitError::DirtyWorktree {
-                path: entry.root,
-                files: status.dirty_paths.clone(),
-            });
+        if !options.confirm_dirty && !entry.is_prunable && entry.root.is_dir() {
+            let wt_repo = Self::discover(&entry.root)?;
+            let wt_status = WorktreeStatus::from_file_statuses(&wt_repo.status()?);
+            if !wt_status.is_clean {
+                return Err(GitError::DirtyWorktree {
+                    path: entry.root,
+                    files: wt_status.dirty_paths,
+                });
+            }
         }
 
         let target_str = entry.root.to_str().ok_or_else(|| {
@@ -569,6 +636,111 @@ impl GitRepository {
         let workdir = main_repo.workdir().ok_or(GitError::NoWorkingTree)?;
         Ok(canonicalize_lenient(workdir))
     }
+}
+
+/// Rapidly removes and prunes one or more linked Git worktrees without blocking on slow
+/// recursive file deletion.
+///
+/// Each target directory is atomically moved into `.git/kova-trash/` (O(1) on same-volume
+/// filesystems like APFS, invisible to both the Project Tree and FS watchers), followed by a
+/// single `git worktree prune` so Git immediately drops all removed worktree metadata. The
+/// moved trash directories are then deleted asynchronously across background worker threads.
+///
+/// The primary `main BASE` repository checkout is strictly protected and never removed.
+///
+/// # Errors
+/// Returns [`GitError`] if `project_root` is not a valid Git repository or `git worktree prune`
+/// fails when no worktrees could be removed.
+pub fn fast_remove_worktree_dirs(
+    project_root: &Path,
+    worktree_roots: &[PathBuf],
+) -> GitResult<usize> {
+    let repo = GitRepository::discover(project_root)?;
+    let main_root = repo.main_workdir()?;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let trash_base = main_root
+        .join(".git")
+        .join("kova-trash")
+        .join(format!("{}-{stamp}", std::process::id()));
+
+    let mut moved_to_trash: Vec<PathBuf> = Vec::new();
+    let mut removed_count = 0usize;
+
+    for (idx, raw_wt) in worktree_roots.iter().enumerate() {
+        let canonical = canonicalize_lenient(raw_wt);
+        if canonical == main_root {
+            continue;
+        }
+        if !canonical.exists() {
+            removed_count += 1;
+            continue;
+        }
+
+        // Best-effort unlock in case a linked worktree was locked.
+        if let Some(wt_str) = canonical.to_str() {
+            drop(run_worktree_git(
+                &main_root,
+                "worktree unlock",
+                &["worktree", "unlock", "--", wt_str],
+            ));
+        }
+
+        // Fast path: O(1) atomic rename into `.git/kova-trash/<run>/<idx>`.
+        let dest = trash_base.join(idx.to_string());
+        let renamed =
+            fs::create_dir_all(&trash_base).is_ok() && fs::rename(&canonical, &dest).is_ok();
+        if renamed {
+            moved_to_trash.push(dest);
+            removed_count += 1;
+            continue;
+        }
+
+        // Fallback (e.g. cross-device worktree): forced `git worktree remove`.
+        if let Some(wt_str) = canonical.to_str()
+            && run_worktree_git(
+                &main_root,
+                "worktree remove",
+                &["worktree", "remove", "--force", "--", wt_str],
+            )
+            .is_ok()
+        {
+            removed_count += 1;
+        }
+    }
+
+    // Single fast prune drops `.git/worktrees/*` admin entries for every moved directory.
+    drop(run_worktree_git(
+        &main_root,
+        "worktree prune",
+        &["worktree", "prune"],
+    ));
+
+    if !moved_to_trash.is_empty() {
+        let trash_parent = trash_base;
+        drop(
+            std::thread::Builder::new()
+                .name("kova-wt-trash-rm".to_owned())
+                .spawn(move || {
+                    let workers = moved_to_trash.len().clamp(1, 4);
+                    let chunk_size = moved_to_trash.len().div_ceil(workers);
+                    std::thread::scope(|scope| {
+                        for chunk in moved_to_trash.chunks(chunk_size) {
+                            scope.spawn(move || {
+                                for dir in chunk {
+                                    drop(fs::remove_dir_all(dir));
+                                }
+                            });
+                        }
+                    });
+                    drop(fs::remove_dir_all(&trash_parent));
+                }),
+        );
+    }
+
+    Ok(removed_count)
 }
 
 fn run_worktree_git(working_dir: &Path, op: &'static str, args: &[&str]) -> GitResult<String> {

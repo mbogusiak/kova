@@ -401,6 +401,19 @@ pub enum ProcessEvent {
         /// Fresh Git worktree entries collected on a blocking worker thread.
         entries: Vec<kova_tools::git::WorktreeEntry>,
     },
+    /// Background single or bulk worktree removal/prune completed off the UI thread.
+    WorktreeCleanupFinished {
+        /// Originating window, if any.
+        source_window: Option<WindowId>,
+        /// Owning project root.
+        project_root: PathBuf,
+        /// Optional owning project identity for refreshing the bar snapshot.
+        project_id: Option<kova_core::ProjectId>,
+        /// User-facing status notice.
+        message: String,
+        /// Whether cleanup failed.
+        is_error: bool,
+    },
 }
 
 /// One registered workspace window and its dedicated event channel (`KOVA-054`).
@@ -1430,6 +1443,10 @@ pub(crate) fn find_window_by_project_root(
     find_matching_window_id(root, entries)
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "central match dispatching every ProcessEvent variant from host workers to GPUI windows"
+)]
 fn handle_process_event(event: ProcessEvent, cx: &mut App) {
     prune_closed_windows(cx);
     let windows: Vec<WindowHandle<WorkspaceShell>> = cx
@@ -1530,6 +1547,20 @@ fn handle_process_event(event: ProcessEvent, cx: &mut App) {
             project_root,
             entries,
         } => handle_worktree_bar_refreshed(&project_id, &project_root, entries, cx),
+        ProcessEvent::WorktreeCleanupFinished {
+            source_window,
+            project_root,
+            project_id,
+            message,
+            is_error,
+        } => handle_worktree_cleanup_finished(
+            source_window,
+            &project_root,
+            project_id,
+            message,
+            is_error,
+            cx,
+        ),
     }
 }
 
@@ -1943,11 +1974,178 @@ fn handle_mini_herdr_host_command(
     }
 }
 
+fn resolve_worktree_window(
+    source_window: Option<WindowId>,
+    project_root: &Path,
+    cx: &mut App,
+) -> Option<WindowHandle<WorkspaceShell>> {
+    find_window_by_project_root(project_root, cx).or_else(|| {
+        source_window
+            .and_then(|id| {
+                cx.global::<AppHostState>()
+                    .registry
+                    .slots()
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| s.window)
+            })
+            .or_else(|| resolve_target_window(cx).map(|(w, _)| w))
+    })
+}
+
+fn dispatch_async_single_worktree_cleanup(
+    source_window: Option<WindowId>,
+    project_id: &kova_core::ProjectId,
+    worktree_id: &kova_core::WorktreeId,
+    cx: &mut App,
+) {
+    let detached = cx
+        .global_mut::<AppHostState>()
+        .worktree_coordinator
+        .detach_worktree_for_async_cleanup(project_id, worktree_id);
+    let blocked_snapshot = cx
+        .global::<AppHostState>()
+        .worktree_coordinator
+        .build_blocked_queue_snapshot();
+    match detached {
+        Ok(d) => {
+            if let Some(window) = resolve_worktree_window(source_window, &d.project_root, cx) {
+                drop(window.update(cx, |shell, window, cx| {
+                    if let Some(active) = &d.active {
+                        shell.activate_worktree_context(active, window, cx);
+                    }
+                    shell.apply_worktree_bar_snapshot(d.bar_snapshot, cx);
+                    shell.set_notice(
+                        StatusKind::Info,
+                        format!("Removing worktree '{}'…", d.branch),
+                        cx,
+                    );
+                }));
+            }
+            let (runtime, process_tx) = {
+                let host = cx.global::<AppHostState>();
+                (host.runtime.clone(), host.process_tx.clone())
+            };
+            let pid = project_id.clone();
+            let branch = d.branch;
+            let project_root = d.project_root;
+            let target_root = d.target_root;
+            drop(runtime.spawn_blocking(move || {
+                let (message, is_error) =
+                    match kova_tools::git::fast_remove_worktree_dirs(&project_root, &[target_root])
+                    {
+                        Ok(_) => (
+                            format!("Removed worktree '{branch}' and pruned Git metadata"),
+                            false,
+                        ),
+                        Err(err) => (format!("Failed to remove worktree '{branch}': {err}"), true),
+                    };
+                drop(process_tx.send(ProcessEvent::WorktreeCleanupFinished {
+                    source_window,
+                    project_root,
+                    project_id: Some(pid),
+                    message,
+                    is_error,
+                }));
+            }));
+        }
+        Err(err) => {
+            if let Some((window, _)) = resolve_target_window(cx) {
+                drop(window.update(cx, |shell, _, cx| {
+                    shell.set_notice(StatusKind::Error, err.to_string(), cx);
+                }));
+            }
+        }
+    }
+    broadcast_blocked_queue_snapshot(&blocked_snapshot, cx);
+}
+
+fn dispatch_async_clean_all_worktrees(
+    source_window: Option<WindowId>,
+    project_root: PathBuf,
+    cx: &mut App,
+) {
+    let detached = cx
+        .global_mut::<AppHostState>()
+        .worktree_coordinator
+        .detach_all_linked_worktrees_for_async_cleanup(&project_root);
+    let blocked_snapshot = cx
+        .global::<AppHostState>()
+        .worktree_coordinator
+        .build_blocked_queue_snapshot();
+    let project_id = if let Some(d) = detached {
+        if let Some(window) = resolve_worktree_window(source_window, &d.main_root, cx) {
+            drop(window.update(cx, |shell, window, cx| {
+                if let Some(active) = &d.active {
+                    shell.activate_worktree_context(active, window, cx);
+                }
+                shell.apply_worktree_bar_snapshot(d.bar_snapshot, cx);
+                shell.set_notice(StatusKind::Info, "Cleaning all worktrees…".to_owned(), cx);
+            }));
+        }
+        Some(d.project_id)
+    } else {
+        None
+    };
+    let (runtime, process_tx) = {
+        let host = cx.global::<AppHostState>();
+        (host.runtime.clone(), host.process_tx.clone())
+    };
+    drop(runtime.spawn_blocking(move || {
+        let result = kova_tools::git::GitRepository::discover(&project_root).and_then(|repo| {
+            let roots = repo.list_worktree_roots()?;
+            let linked: Vec<PathBuf> = roots.into_iter().skip(1).collect();
+            if linked.is_empty() {
+                return Ok(0);
+            }
+            kova_tools::git::fast_remove_worktree_dirs(&project_root, &linked)
+        });
+        let (message, is_error) = match result {
+            Ok(0) => ("No linked worktrees to clean".to_owned(), false),
+            Ok(1) => ("Closed & cleaned 1 worktree".to_owned(), false),
+            Ok(n) => (format!("Closed & cleaned {n} worktrees"), false),
+            Err(err) => (format!("Failed to clean worktrees: {err}"), true),
+        };
+        drop(process_tx.send(ProcessEvent::WorktreeCleanupFinished {
+            source_window,
+            project_root,
+            project_id,
+            message,
+            is_error,
+        }));
+    }));
+    broadcast_blocked_queue_snapshot(&blocked_snapshot, cx);
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "routes worktree host commands between instant async cleanup paths and synchronous coordinator dispatch"
+)]
 fn handle_worktree_host_command(
     source_window: Option<WindowId>,
     command: WorktreeHostCommand,
     cx: &mut App,
 ) {
+    if let WorktreeHostCommand::ExecuteFinish {
+        ref project_id,
+        ref worktree_id,
+        kind: kova_ui::FinishActionKind::CleanupWorktree,
+        confirm_dirty: true,
+    } = command
+    {
+        dispatch_async_single_worktree_cleanup(source_window, project_id, worktree_id, cx);
+        return;
+    }
+
+    if let WorktreeHostCommand::CleanAllWorktrees { project_root } = command {
+        dispatch_async_clean_all_worktrees(source_window, project_root, cx);
+        return;
+    }
+
+    let target_window_for = |project_root: &Path, cx: &mut App| {
+        resolve_worktree_window(source_window, project_root, cx)
+    };
+
     let outcome = cx
         .global_mut::<AppHostState>()
         .worktree_coordinator
@@ -1956,21 +2154,6 @@ fn handle_worktree_host_command(
         .global::<AppHostState>()
         .worktree_coordinator
         .build_blocked_queue_snapshot();
-
-    let target_window_for = |project_root: &Path, cx: &mut App| {
-        find_window_by_project_root(project_root, cx).or_else(|| {
-            source_window
-                .and_then(|id| {
-                    cx.global::<AppHostState>()
-                        .registry
-                        .slots()
-                        .iter()
-                        .find(|s| s.id == id)
-                        .map(|s| s.window)
-                })
-                .or_else(|| resolve_target_window(cx).map(|(w, _)| w))
-        })
-    };
 
     match outcome {
         Ok(worktree_ui::WorktreeUiDispatchOutcome::Activated {
@@ -2068,6 +2251,41 @@ fn handle_worktree_bar_refreshed(
         drop(window.update(cx, |shell, _, cx| {
             shell.apply_worktree_bar_snapshot(snapshot, cx);
         }));
+    }
+}
+
+fn handle_worktree_cleanup_finished(
+    source_window: Option<WindowId>,
+    project_root: &Path,
+    project_id: Option<kova_core::ProjectId>,
+    message: String,
+    is_error: bool,
+    cx: &mut App,
+) {
+    let target = find_window_by_project_root(project_root, cx).or_else(|| {
+        source_window
+            .and_then(|id| {
+                cx.global::<AppHostState>()
+                    .registry
+                    .slots()
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| s.window)
+            })
+            .or_else(|| resolve_target_window(cx).map(|(w, _)| w))
+    });
+    if let Some(window) = target {
+        let kind = if is_error {
+            StatusKind::Error
+        } else {
+            StatusKind::Info
+        };
+        drop(window.update(cx, |shell, _, cx| {
+            shell.set_notice(kind, message, cx);
+        }));
+    }
+    if let Some(pid) = project_id {
+        spawn_worktree_bar_refresh(pid, project_root.to_path_buf(), cx);
     }
 }
 
