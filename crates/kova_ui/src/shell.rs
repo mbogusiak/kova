@@ -55,6 +55,7 @@ mod build_tools;
 mod completion;
 mod context_menu;
 mod database;
+mod db_studio;
 mod debug;
 mod diagnostics;
 mod finish_menu;
@@ -884,6 +885,10 @@ struct ProjectSwitchCache {
     /// Open DB table tabs in the active editor: `(path, title, query_id, was_active)`.
     db_editor_tabs: Vec<(PathBuf, String, u64, bool)>,
     db_export_menu_open: bool,
+    /// Active tab selected inside dedicated Database Studio mode (`⌘6`).
+    db_studio_active_tab: Option<db_studio::DbStudioTab>,
+    /// Last non-database Code tab active before entering Database Studio, restored on `⌘1`.
+    last_code_tab_id: Option<TabId>,
 }
 
 /// Root GPUI view implementing the `IntelliJ` New UI Islands shell.
@@ -1237,6 +1242,10 @@ pub struct WorkspaceShell {
     db_grid_scroll: UniformListScrollHandle,
     /// Whether the `Export ▾` popover inside `Database Results` is open.
     db_export_menu_open: bool,
+    /// Active tab selected inside dedicated Database Studio mode (`⌘6`).
+    db_studio_active_tab: Option<db_studio::DbStudioTab>,
+    /// Last non-database Code tab active before entering Database Studio, restored on `⌘1`.
+    last_code_tab_id: Option<TabId>,
     /// Per-document Query Console state (keyed by virtual `kova-console://...` or `.sql` path) (`KOVA-068`).
     query_consoles: HashMap<PathBuf, QueryConsoleState>,
     next_query_console_id: u64,
@@ -1512,6 +1521,8 @@ impl WorkspaceShell {
             db_results: DatabaseResultsModel::new(),
             db_grid_scroll: UniformListScrollHandle::new(),
             db_export_menu_open: false,
+            db_studio_active_tab: None,
+            last_code_tab_id: None,
             query_consoles: HashMap::new(),
             next_query_console_id: 1,
             next_sql_execution_id: 1,
@@ -4535,8 +4546,16 @@ impl WorkspaceShell {
             return;
         }
         // An explicit tool window request leaves Focus Mode deterministically (FR-1.2).
+        let was_db_studio = self.is_database_studio_active();
+        if tool == DockToolId::Database && !was_db_studio {
+            self.on_enter_database_studio();
+        }
         self.focus_tiling.exit_for_explicit_tool();
         self.dock_layout.toggle_tool(tool, self.active_pane);
+        let now_db_studio = self.is_database_studio_active();
+        if was_db_studio && !now_db_studio {
+            self.on_leave_database_studio(window, cx);
+        }
         if tool == DockToolId::Commit {
             self.refresh_commit_dock(window, cx);
         }
@@ -5335,6 +5354,7 @@ impl WorkspaceShell {
         self.show_document(&path, buffer, None, window, cx);
 
         let tab_id = self.mark_active_tab_as_sql_console(&path, title);
+        self.db_studio_active_tab = Some(db_studio::DbStudioTab::Console(path));
         self.sync_tab_bar_run_widget();
         cx.notify();
         tab_id
@@ -10207,10 +10227,12 @@ impl WorkspaceShell {
     ) -> Div {
         let compact = pane.tabs.compact_titles();
         let active_tab = pane.tabs.active_tab_id();
-        let tabs =
-            pane.tabs.tabs().iter().map(|tab| {
-                self.render_tab(pane_id, tab, active_tab == Some(tab.id), compact, p, cx)
-            });
+        let tabs = pane
+            .tabs
+            .tabs()
+            .iter()
+            .filter(|tab| !self.is_database_studio_pane_tab(pane_id, tab.id, tab.path.as_deref()))
+            .map(|tab| self.render_tab(pane_id, tab, active_tab == Some(tab.id), compact, p, cx));
 
         let run_widget =
             (pane_id == self.active_pane).then(|| self.render_tab_bar_run_widget(pane_id, p, cx));
@@ -10809,6 +10831,10 @@ impl WorkspaceShell {
         )
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "composes left rail, Database Studio mode or Code split workspace, bottom dock, and right terminal"
+    )]
     fn render_workspace(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
         let gap = self.focus_tiling.density().island_gap_px();
         let stripes = !self.focus_tiling.hides_stripes();
@@ -10869,6 +10895,18 @@ impl WorkspaceShell {
         }
         let terminal_maximized = self.terminal_panel_state.mode() == TerminalPanelMode::Maximized;
         let editor_maximized = self.editor_maximized && !terminal_maximized;
+        if self.is_database_studio_active() {
+            if let Some(left) = self.render_left_dock(p, cx) {
+                row = row.child(left).child(Self::splitter(
+                    "left-splitter",
+                    true,
+                    DragTarget::LeftDock,
+                    gap,
+                    cx,
+                ));
+            }
+            return row.child(self.render_database_studio_island(p, cx));
+        }
         if !terminal_maximized
             && !editor_maximized
             && let Some(left) = self.render_left_dock(p, cx)

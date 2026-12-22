@@ -205,8 +205,18 @@ impl WorkspaceShell {
 
         self.db_results.apply_event(event);
         if let Some((source_id, tab_title, query_id)) = standalone_table_started {
-            self.open_or_update_db_result_editor_tab(&source_id, &tab_title, query_id, window, cx);
+            self.db_studio_active_tab = Some(super::db_studio::DbStudioTab::TableResult(query_id));
+            if self.is_database_studio_active() {
+                self.db_results.select_tab(query_id);
+                self.dock_layout.focused = FocusedRegion::EditorPane(self.active_pane);
+                window.focus(&self.focus_handle);
+            } else {
+                self.open_or_update_db_result_editor_tab(
+                    &source_id, &tab_title, query_id, window, cx,
+                );
+            }
         } else if should_open_panel
+            && !self.is_database_studio_active()
             && !event_query_id.is_some_and(|qid| self.is_db_query_in_editor_tab(qid))
         {
             self.dock_layout.bottom_open = Some(DockToolId::DatabaseResults);
@@ -942,12 +952,20 @@ impl WorkspaceShell {
     ) -> bool {
         let in_bottom = self.dock_layout.bottom_open == Some(DockToolId::DatabaseResults)
             && self.dock_layout.focused == FocusedRegion::BottomPanel;
-        let in_editor = self.dock_layout.focused == FocusedRegion::EditorPane(self.active_pane)
+        let studio_qid = self.active_studio_db_result_query_id();
+        let in_studio = studio_qid.is_some()
+            && self.dock_layout.focused == FocusedRegion::EditorPane(self.active_pane);
+        let in_editor = !self.is_database_studio_active()
+            && self.dock_layout.focused == FocusedRegion::EditorPane(self.active_pane)
             && self.active_db_result_tab_query_id().is_some();
-        if !in_bottom && !in_editor {
+        if !in_bottom && !in_editor && !in_studio {
             return false;
         }
-        if let Some(qid) = self.active_db_result_tab_query_id()
+        if let Some(qid) = studio_qid
+            && in_studio
+        {
+            self.db_results.select_tab(qid);
+        } else if let Some(qid) = self.active_db_result_tab_query_id()
             && in_editor
         {
             self.db_results.select_tab(qid);

@@ -948,6 +948,8 @@ impl WorkspaceShell {
                     db_results: self.db_results.clone(),
                     db_editor_tabs,
                     db_export_menu_open: self.db_export_menu_open,
+                    db_studio_active_tab: self.db_studio_active_tab.clone(),
+                    last_code_tab_id: self.last_code_tab_id,
                 },
             );
         }
@@ -976,6 +978,8 @@ impl WorkspaceShell {
             self.workspace_modules = cached.workspace_modules;
             self.db_results = cached.db_results;
             self.db_export_menu_open = cached.db_export_menu_open;
+            self.db_studio_active_tab = cached.db_studio_active_tab;
+            self.last_code_tab_id = cached.last_code_tab_id;
             if let Some(pane) = self.panes.get_mut(&self.active_pane) {
                 let mut active_db_tab = None;
                 for (path, title, query_id, was_active) in cached.db_editor_tabs {
