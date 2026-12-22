@@ -932,6 +932,10 @@ impl WorkspaceShell {
         clippy::cast_precision_loss,
         reason = "tree depth is a small u16 that converts exactly to f32"
     )]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "renders virtualized Project tree rows with indent guides, icons, repo branch pills, and context menu triggers"
+    )]
     fn render_project_tree_rows(
         &mut self,
         range: Range<usize>,
@@ -995,6 +999,41 @@ impl WorkspaceShell {
                     .child(render_tree_chevron_slot(node, &icon_palette, p))
                     .child(render_tree_node_icon(node, &icon_palette))
                     .child(render_tree_node_label(node, text_color, p));
+                if node.is_dir()
+                    && !node.is_root
+                    && let Some((repo_idx, repo_entry)) =
+                        self.workspace_git_repos.iter().enumerate().find(|(_, r)| {
+                            !r.relative_path.as_os_str().is_empty() && r.relative_path == node.path
+                        })
+                    && !repo_entry.branch.is_empty()
+                {
+                    let branch_text = repo_entry.branch.clone();
+                    inner = inner.child(
+                        div()
+                            .id(("tree-repo-branch", row))
+                            .flex_none()
+                            .max_w(px(130.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(p.input)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .text_size(px(10.0))
+                            .text_color(p.text_muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.open_branches_popup_for_repo(Some(repo_idx), window, cx);
+                            }))
+                            .child(branch_text),
+                    );
+                }
                 if node.is_read_only {
                     inner = inner.child(
                         div()

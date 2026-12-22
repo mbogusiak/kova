@@ -943,6 +943,7 @@ impl WorkspaceShell {
                     project_tree: self.project_tree.clone(),
                     build_tools: self.build_tools.clone(),
                     git_repo: self.git_repo.clone(),
+                    workspace_git_repos: self.workspace_git_repos.clone(),
                     git_branch: self.status_bar.git_branch.clone(),
                     workspace_modules: self.workspace_modules.clone(),
                     run_configs: self.run_configs.clone(),
@@ -972,7 +973,9 @@ impl WorkspaceShell {
         if let Some(cached) = self.project_switch_cache.get(&root).cloned() {
             self.project_tree = cached.project_tree;
             self.build_tools = cached.build_tools;
-            if cached.git_repo.is_some() {
+            if !cached.workspace_git_repos.is_empty() {
+                self.set_workspace_git_repos(cached.workspace_git_repos, cx);
+            } else if cached.git_repo.is_some() {
                 self.set_git_repo(cached.git_repo, Some(cached.git_branch), cx);
             } else {
                 self.status_bar.git_branch = cached.git_branch;
@@ -1045,6 +1048,7 @@ impl WorkspaceShell {
         self.session_workspace_hash = None;
         self.pending_expanded_dirs = None;
         self.workspace_modules.clear();
+        self.workspace_git_repos.clear();
         let root_pane = self.split_tree.first_pane();
         self.split_tree = SplitTree::new(root_pane);
         let mut panes = HashMap::new();

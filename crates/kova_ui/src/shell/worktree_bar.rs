@@ -1474,6 +1474,103 @@ impl WorkspaceShell {
                         ))
                         .child(db_label),
                 )
+        } else if self.workspace_git_repos.len() >= 2 {
+            let preferred_idx = self.preferred_workspace_repo_index();
+            let active_repo = self
+                .workspace_git_repos
+                .get(preferred_idx)
+                .or_else(|| self.workspace_git_repos.first());
+            let repo_count = self.workspace_git_repos.len();
+            let repo_label = active_repo.map_or_else(
+                || format!("{repo_count} repos"),
+                |r| format!("{} · {}", r.name, r.branch),
+            );
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .flex_nowrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("worktree-multi-repo-pill")
+                        .flex_none()
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(p.border_strong())
+                        .bg(p.active)
+                        .hover(move |s| s.bg(p.hover))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_branches_popup(window, cx);
+                        }))
+                        .child(render_bar_branch_icon(p.text_primary))
+                        .child(
+                            div()
+                                .max_w(px(240.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(repo_label),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(recessed_bg)
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_secondary)
+                                .child(format!("{repo_count} repos")),
+                        )
+                        .child(render_bar_chevron_down(p.text_secondary)),
+                )
+                .child(
+                    div()
+                        .id("worktree-multi-repo-pull")
+                        .flex_none()
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .bg(panel_bg)
+                        .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.0))
+                        .text_color(p.text_secondary)
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                            this.pull_main_from_status_bar(cx);
+                        }))
+                        .child("Update All")
+                        .child(
+                            div()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(9.5))
+                                .text_color(p.text_muted)
+                                .child(if cfg!(target_os = "macos") {
+                                    "⌘T"
+                                } else {
+                                    "Ctrl+T"
+                                }),
+                        ),
+                )
         } else {
             div()
                 .flex_1()

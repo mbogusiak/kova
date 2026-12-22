@@ -26,7 +26,7 @@ pub use batch_review::{
 };
 pub use branches_popup::{
     BranchesKeyOutcome, BranchesMode, BranchesPopup, BranchesPopupEvent, BranchesPopupModel,
-    BranchesRow, UnsavedFilesCheck,
+    BranchesRow, UnsavedFilesCheck, WorkspaceGitRepo,
 };
 pub use commit_panel::{
     AiCommitMessageRequest, AiCommitMessageSink, CheckState, CommitPanel, CommitPanelEvent,

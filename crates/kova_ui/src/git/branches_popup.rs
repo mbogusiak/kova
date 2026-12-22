@@ -3,6 +3,7 @@
 //! branch deletion (with force-delete option when unmerged), and background `Fetch` / `Pull`.
 
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -22,6 +23,7 @@ use crate::controls::{Button, ControlPalette, TextInputEvent, TextInputState};
 use crate::theme::{KovaTheme, hsla_from_rgba};
 
 const POPUP_WIDTH_PX: f32 = 400.0;
+const POPUP_MULTI_REPO_WIDTH_PX: f32 = 490.0;
 const POPUP_MAX_HEIGHT_PX: f32 = 460.0;
 const ROW_HEIGHT_PX: f32 = 28.0;
 const LIST_MIN_HEIGHT_PX: f32 = 112.0;
@@ -576,6 +578,19 @@ fn branch_matches(name: &str, query: &str) -> bool {
     false
 }
 
+/// A discovered Git repository within the open workspace (single-repo or multi-repo).
+#[derive(Debug, Clone)]
+pub struct WorkspaceGitRepo {
+    /// Display name shown in repo tabs and notices (e.g. `customer360-crm-api`).
+    pub name: String,
+    /// Relative path from the workspace root (empty when the workspace root itself is the repo).
+    pub relative_path: PathBuf,
+    /// Open `gix` repository handle.
+    pub repo: Arc<GitRepository>,
+    /// Current branch or detached HEAD label.
+    pub branch: String,
+}
+
 /// Events emitted by [`BranchesPopup`] to [`crate::shell::WorkspaceShell`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchesPopupEvent {
@@ -593,11 +608,15 @@ pub enum BranchesPopupEvent {
         /// Human-readable summary message.
         summary: String,
     },
+    /// User clicked `Update All ⌘T` in multi-repo mode to fetch & pull every repository.
+    UpdateAllRequested,
 }
 
 /// Floating IntelliJ-style **Git Branches** GPUI entity.
 pub struct BranchesPopup {
     repo: Option<Arc<GitRepository>>,
+    workspace_repos: Vec<WorkspaceGitRepo>,
+    active_repo_index: usize,
     model: BranchesPopupModel,
     focus_handle: FocusHandle,
     list_scroll: UniformListScrollHandle,
@@ -624,6 +643,8 @@ impl BranchesPopup {
     pub fn new(cx: &mut Context<'_, Self>) -> Self {
         Self {
             repo: None,
+            workspace_repos: Vec::new(),
+            active_repo_index: 0,
             model: BranchesPopupModel::new(),
             focus_handle: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
@@ -632,6 +653,58 @@ impl BranchesPopup {
             op_task: None,
             unsaved_files_check: None,
         }
+    }
+
+    /// Returns the index of the currently active repository in [`Self::workspace_repos`].
+    #[must_use]
+    pub const fn active_repo_index(&self) -> usize {
+        self.active_repo_index
+    }
+
+    /// Returns the display name of the currently active repository when in multi-repo mode.
+    #[must_use]
+    pub fn active_repo_name(&self) -> Option<&str> {
+        self.workspace_repos
+            .get(self.active_repo_index)
+            .map(|r| r.name.as_str())
+    }
+
+    /// Installs all discovered workspace repositories (for multi-repo switching) and selects
+    /// `preferred_index`.
+    pub fn set_workspace_repos(
+        &mut self,
+        repos: Vec<WorkspaceGitRepo>,
+        preferred_index: usize,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.workspace_repos = repos;
+        self.active_repo_index = if self.workspace_repos.is_empty() {
+            0
+        } else {
+            preferred_index.min(self.workspace_repos.len() - 1)
+        };
+        let active_repo = self
+            .workspace_repos
+            .get(self.active_repo_index)
+            .map(|entry| Arc::clone(&entry.repo));
+        self.attach_repo(active_repo, cx);
+    }
+
+    fn select_workspace_repo(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        let Some(entry) = self.workspace_repos.get(index) else {
+            return;
+        };
+        if self.active_repo_index == index && self.repo.is_some() {
+            return;
+        }
+        self.active_repo_index = index;
+        self.repo = Some(Arc::clone(&entry.repo));
+        self.refresh_epoch = self.refresh_epoch.wrapping_add(1);
+        self.refresh_task = None;
+        self.op_task = None;
+        self.model.open(true);
+        self.refresh(cx);
+        cx.notify();
     }
 
     /// Returns the popup's GPUI [`FocusHandle`].
@@ -1329,10 +1402,18 @@ impl BranchesPopup {
             .branch_list()
             .map(|list| list.head.label().to_owned());
         let busy = self.model.busy().is_some();
-        let pull_label = if cfg!(target_os = "macos") {
+        let multi_repo = self.workspace_repos.len() >= 2;
+        let pull_label = if multi_repo {
+            "Pull"
+        } else if cfg!(target_os = "macos") {
             "Pull ⌘T"
         } else {
             "Pull Ctrl+T"
+        };
+        let update_all_label = if cfg!(target_os = "macos") {
+            "Update All ⌘T"
+        } else {
+            "Update All Ctrl+T"
         };
         let badge_icon_color = p.text_secondary;
         let close_icon_color = p.text_muted;
@@ -1402,7 +1483,16 @@ impl BranchesPopup {
                     .items_center()
                     .gap(px(4.0))
                     .when(self.repo.is_some(), |bar| {
-                        bar.child(
+                        bar.when(multi_repo, |bar| {
+                            bar.child(
+                                Button::ghost(update_all_label, PluginVariant::Primary)
+                                    .render("branches-update-all", p)
+                                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                        cx.emit(BranchesPopupEvent::UpdateAllRequested);
+                                    })),
+                            )
+                        })
+                        .child(
                             Button::ghost(if busy { "…" } else { "Fetch" }, PluginVariant::Muted)
                                 .render("branches-fetch", p)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1690,6 +1780,89 @@ impl BranchesPopup {
             .child(list_el)
     }
 
+    fn render_repo_switcher(
+        &self,
+        p: &ControlPalette,
+        border_subtle: Hsla,
+        cx: &Context<'_, Self>,
+    ) -> Option<Div> {
+        if self.workspace_repos.len() < 2 {
+            return None;
+        }
+        let mut bar = div()
+            .px(px(10.0))
+            .py(px(6.0))
+            .flex()
+            .flex_wrap()
+            .flex_none()
+            .items_center()
+            .gap(px(6.0))
+            .border_b_1()
+            .border_color(border_subtle);
+        for (idx, entry) in self.workspace_repos.iter().enumerate() {
+            let is_active = idx == self.active_repo_index;
+            let live_branch = if is_active {
+                self.model
+                    .branch_list()
+                    .map_or_else(|| entry.branch.clone(), |l| l.head.label().to_owned())
+            } else {
+                entry.branch.clone()
+            };
+            let mut pill = div()
+                .id(("branches-repo-tab", idx))
+                .max_w(px(225.0))
+                .h(px(24.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.select_workspace_repo(idx, cx);
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .child(entry.name.clone()),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(10.5))
+                        .text_color(if is_active {
+                            p.primary.subtle_fg
+                        } else {
+                            p.text_muted
+                        })
+                        .child(live_branch),
+                );
+            pill = if is_active {
+                pill.bg(p.primary.subtle_bg)
+                    .border_color(p.primary.border.opacity(0.6))
+                    .text_color(p.text)
+            } else {
+                pill.bg(p.input)
+                    .border_color(border_subtle)
+                    .text_color(p.text_secondary)
+                    .hover(|s| s.bg(p.hover).text_color(p.text))
+            };
+            bar = bar.child(pill);
+        }
+        Some(bar)
+    }
+
     /// Renders the modal Git Branches overlay centered within `viewport_px`.
     pub fn render_modal(
         &self,
@@ -1703,7 +1876,12 @@ impl BranchesPopup {
         let border_strong = hsla_from_rgba(theme.borders().strong);
         let border_subtle = hsla_from_rgba(theme.borders().subtle);
 
-        let modal_w = (viewport_px.0 - 48.0).clamp(320.0, POPUP_WIDTH_PX);
+        let target_width = if self.workspace_repos.len() >= 2 {
+            POPUP_MULTI_REPO_WIDTH_PX
+        } else {
+            POPUP_WIDTH_PX
+        };
+        let modal_w = (viewport_px.0 - 48.0).clamp(320.0, target_width);
         let modal_max_h = (viewport_px.1 - 48.0).clamp(240.0, POPUP_MAX_HEIGHT_PX);
 
         let body = if self.repo.is_none() {
@@ -1745,6 +1923,7 @@ impl BranchesPopup {
                 cx.stop_propagation();
             })
             .child(self.render_header(&p, border_subtle, cx))
+            .children(self.render_repo_switcher(&p, border_subtle, cx))
             .child(body)
             .children(self.render_banner(&p, cx))
             .child(

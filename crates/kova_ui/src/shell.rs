@@ -873,6 +873,7 @@ struct ProjectSwitchCache {
     project_tree: ProjectTreeModel,
     build_tools: BuildToolsState,
     git_repo: Option<Arc<GitRepository>>,
+    workspace_git_repos: Vec<crate::git::WorkspaceGitRepo>,
     git_branch: String,
     workspace_modules: Vec<kova_core::WorkspaceModule>,
     run_configs: Vec<RunConfiguration>,
@@ -1092,6 +1093,8 @@ pub struct WorkspaceShell {
     http_executor: Option<HttpExecutor>,
     /// Discovered Git repository for the workspace (`KOVA-043`).
     git_repo: Option<Arc<GitRepository>>,
+    /// All discovered Git repositories in the open workspace (1 for single-repo, N for multi-repo).
+    workspace_git_repos: Vec<crate::git::WorkspaceGitRepo>,
     /// Host callback generating AI commit messages for staged changes (`KOVA-098`).
     ai_commit_message_sink: Option<crate::git::AiCommitMessageSink>,
     /// Background Git discovery task when opening a standalone file.
@@ -1431,6 +1434,7 @@ impl WorkspaceShell {
             http_panel: None,
             http_executor: None,
             git_repo: None,
+            workspace_git_repos: Vec::new(),
             ai_commit_message_sink: None,
             git_discover_task: None,
             pull_main_task: None,
@@ -1844,17 +1848,10 @@ impl WorkspaceShell {
             };
             let tree = scan_project(&root, &options)
                 .map(|tree| ProjectTreeModel::from_project_tree_with_root(&tree, Some(&root)));
-            let repo = GitRepository::open_worktree(&root)
-                .or_else(|_| GitRepository::discover(&root))
-                .ok()
-                .map(Arc::new);
-            let branch = repo
-                .as_ref()
-                .and_then(|r| r.head().ok())
-                .map(|h| Self::format_head_state(&h));
-            let changed_files = repo
-                .as_ref()
-                .and_then(|r| r.status().ok())
+            let workspace_git_repos = git::discover_workspace_git_repos(&root);
+            let changed_files = workspace_git_repos
+                .first()
+                .and_then(|entry| entry.repo.status().ok())
                 .unwrap_or_default();
             let configured_modules = ProjectConfigDocument::load_optional(&root)
                 .ok()
@@ -1869,8 +1866,7 @@ impl WorkspaceShell {
             (
                 root,
                 tree,
-                repo,
-                branch,
+                workspace_git_repos,
                 changed_files,
                 run_configs,
                 build_tools_state,
@@ -1881,8 +1877,7 @@ impl WorkspaceShell {
             let (
                 root,
                 tree,
-                repo,
-                branch,
+                workspace_git_repos,
                 changed_files,
                 run_configs,
                 build_tools_state,
@@ -1954,7 +1949,7 @@ impl WorkspaceShell {
                 }
                 this.workspace_modules = workspace_modules;
                 this.apply_run_configurations(run_configs);
-                this.set_git_repo(repo, branch, cx);
+                this.set_workspace_git_repos(workspace_git_repos, cx);
                 let _applied = this.pinned_changed_files.apply_status(
                     active_worktree_id.as_ref(),
                     pinned_epoch,
@@ -2750,7 +2745,12 @@ impl WorkspaceShell {
     }
 
     /// Updates the current branch (`⌘T` / status bar Pull): fetches remote refs, fast-forwards
-    /// the checked-out branch, and refreshes open editors, Git gutter, Commit panel, and tree.
+    /// the checked-out branch (across ALL repositories in multi-repo workspaces), and refreshes
+    /// open editors, Git gutter, Commit panel, and project tree.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "handles both single-repo and parallel multi-repo Cmd+T Update Project workflows"
+    )]
     pub fn pull_main_from_status_bar(&mut self, cx: &mut Context<'_, Self>) {
         if matches!(self.status_bar.pull_main_state, PullMainState::Pulling) {
             return;
@@ -2765,6 +2765,95 @@ impl WorkspaceShell {
             return;
         };
         let expected_context = self.active_worktree.clone();
+
+        if self.workspace_git_repos.len() >= 2 {
+            let repos: Vec<(String, Arc<GitRepository>)> = self
+                .workspace_git_repos
+                .iter()
+                .map(|r| (r.name.clone(), Arc::clone(&r.repo)))
+                .collect();
+            let repo_count = repos.len();
+            self.status_bar.pull_main_state = PullMainState::Pulling;
+            self.set_notice(
+                StatusKind::Info,
+                format!("Updating {repo_count} repositories (⌘T)…"),
+                cx,
+            );
+            cx.notify();
+
+            let job = cx.background_executor().spawn(async move {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = repos
+                        .into_iter()
+                        .map(|(name, repo)| {
+                            scope.spawn(move || (name, repo.update_project_branch()))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect::<Vec<_>>()
+                })
+            });
+            self.pull_main_task = Some(cx.spawn(async move |this, cx| {
+                let outcomes = job.await;
+                let _ignored = this.update(cx, |shell, cx| {
+                    shell.pull_main_task = None;
+                    if shell.active_worktree != expected_context {
+                        return;
+                    }
+                    let mut any_changed = false;
+                    let mut failures = Vec::new();
+                    let mut summaries = Vec::new();
+                    for (name, outcome) in outcomes {
+                        match outcome {
+                            Ok(summary) => {
+                                let formatted = Self::format_head_state(&summary.head);
+                                if let Some(entry) = shell
+                                    .workspace_git_repos
+                                    .iter_mut()
+                                    .find(|r| r.name == name)
+                                {
+                                    entry.branch = formatted;
+                                }
+                                any_changed |= summary.changed;
+                                summaries.push(format!("{name}: {}", summary.message));
+                            }
+                            Err(err) => {
+                                let msg = kova_config::redact_sensitive_text(&err.to_string());
+                                failures.push(format!("{name}: {msg}"));
+                            }
+                        }
+                    }
+                    let preferred_idx = shell.preferred_workspace_repo_index();
+                    if let Some(branch_summary) =
+                        shell.format_workspace_branch_summary(preferred_idx)
+                    {
+                        shell.status_bar.git_branch = branch_summary;
+                    }
+                    shell.refresh_open_editors_git(cx);
+                    if let Some((panel, _)) = &shell.commit_panel {
+                        panel.update(cx, CommitPanel::refresh);
+                    }
+                    if any_changed {
+                        shell.reload_clean_open_files_from_disk(cx);
+                        shell.refresh_worktree_in_background(cx);
+                    }
+                    if failures.is_empty() {
+                        let msg = format!("Updated {repo_count} repos — {}", summaries.join(" · "));
+                        shell.status_bar.pull_main_state = PullMainState::Succeeded(msg.clone());
+                        shell.set_notice(StatusKind::Info, msg, cx);
+                    } else {
+                        let msg = failures.join(" · ");
+                        shell.status_bar.pull_main_state = PullMainState::Failed(msg.clone());
+                        shell.set_notice(StatusKind::Warning, format!("Update failed: {msg}"), cx);
+                    }
+                    cx.notify();
+                });
+            }));
+            return;
+        }
+
         let branch_label = if self.status_bar.git_branch.is_empty() {
             "current branch".to_owned()
         } else {

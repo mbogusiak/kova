@@ -25,10 +25,101 @@ use crate::document::{DocumentState, StatusKind};
 use crate::editor::{EditorView, SharedBuffer};
 use crate::git::{
     AiCommitMessageSink, BranchesPopup, BranchesPopupEvent, CheckState, CommitPanel,
-    CommitPanelEvent, ToggleBranchesPopup, ToggleCommitPanel,
+    CommitPanelEvent, ToggleBranchesPopup, ToggleCommitPanel, WorkspaceGitRepo,
 };
 use crate::markdown_preview::MarkdownPreviewView;
 use crate::theme::KovaTheme;
+
+/// Discovers Git repositories inside `root`:
+/// 1. If `root` itself has a `.git` file/directory, returns that single repository.
+/// 2. Otherwise scans immediate non-hidden subdirectories (`depth == 1`) containing `.git`
+///    (supporting multi-repo workspaces such as `customer360-crm-api` + `customer360-crm-frontend`).
+/// 3. Falls back to `GitRepository::discover(root)` when opening a subdirectory inside a larger repo.
+pub(super) fn discover_workspace_git_repos(root: &Path) -> Vec<WorkspaceGitRepo> {
+    if root.join(".git").exists()
+        && let Ok(repo) = GitRepository::open_worktree(root)
+    {
+        let branch = repo
+            .head()
+            .ok()
+            .map_or_else(String::new, |h| WorkspaceShell::format_head_state(&h));
+        let name = root
+            .file_name()
+            .map_or_else(|| "repo".to_owned(), |n| n.to_string_lossy().into_owned());
+        return vec![WorkspaceGitRepo {
+            name,
+            relative_path: PathBuf::new(),
+            repo: Arc::new(repo),
+            branch,
+        }];
+    }
+
+    let mut nested = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        let mut subdirs: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let ft = entry.file_type().ok()?;
+                if !ft.is_dir() {
+                    return None;
+                }
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with('.')
+                    || matches!(
+                        name_str.as_ref(),
+                        "node_modules" | "target" | "build" | "dist" | "vendor"
+                    )
+                {
+                    return None;
+                }
+                let path = entry.path();
+                path.join(".git").exists().then_some(path)
+            })
+            .collect();
+        subdirs.sort();
+        for subdir in subdirs {
+            if let Ok(repo) = GitRepository::open_worktree(&subdir) {
+                let branch = repo
+                    .head()
+                    .ok()
+                    .map_or_else(String::new, |h| WorkspaceShell::format_head_state(&h));
+                let name = subdir
+                    .file_name()
+                    .map_or_else(|| "repo".to_owned(), |n| n.to_string_lossy().into_owned());
+                let relative_path = subdir
+                    .strip_prefix(root)
+                    .map_or_else(|_| PathBuf::from(&name), Path::to_path_buf);
+                nested.push(WorkspaceGitRepo {
+                    name,
+                    relative_path,
+                    repo: Arc::new(repo),
+                    branch,
+                });
+            }
+        }
+    }
+    if !nested.is_empty() {
+        return nested;
+    }
+
+    if let Ok(repo) = GitRepository::discover(root) {
+        let branch = repo
+            .head()
+            .ok()
+            .map_or_else(String::new, |h| WorkspaceShell::format_head_state(&h));
+        let name = root
+            .file_name()
+            .map_or_else(|| "repo".to_owned(), |n| n.to_string_lossy().into_owned());
+        return vec![WorkspaceGitRepo {
+            name,
+            relative_path: PathBuf::new(),
+            repo: Arc::new(repo),
+            branch,
+        }];
+    }
+    Vec::new()
+}
 
 impl WorkspaceShell {
     /// Returns the discovered `gix` repository for the workspace, if any.
@@ -82,6 +173,7 @@ impl WorkspaceShell {
         self.git_discover_task = None;
         self.branch_reload_task = None;
         self.git_repo = None;
+        self.workspace_git_repos.clear();
         if !restored_from_snapshot {
             self.status_bar.git_branch.clear();
         }
@@ -177,14 +269,92 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    /// Ensures `self.git_repo` is populated when a Git project/worktree root is open,
-    /// falling back to fast synchronous discovery if the background project scan hasn't attached
-    /// the repository yet.
+    /// Installs all discovered workspace repositories (single-repo or multi-repo) and selects
+    /// the preferred active repository for status bar, Commit dock, and editor gutters.
+    pub(super) fn set_workspace_git_repos(
+        &mut self,
+        repos: Vec<WorkspaceGitRepo>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.workspace_git_repos = repos;
+        let preferred_idx = self.preferred_workspace_repo_index();
+        let active_repo = self
+            .workspace_git_repos
+            .get(preferred_idx)
+            .map(|r| Arc::clone(&r.repo));
+        let branch_label = self.format_workspace_branch_summary(preferred_idx);
+        self.set_git_repo(active_repo, branch_label, cx);
+        if let Some((popup, _)) = &self.branches_popup {
+            let repos_clone = self.workspace_git_repos.clone();
+            popup.update(cx, |popup, cx| {
+                popup.set_workspace_repos(repos_clone, preferred_idx, cx);
+            });
+        }
+    }
+
+    /// Formats the status bar branch label across single-repo and multi-repo workspaces.
+    pub(super) fn format_workspace_branch_summary(&self, active_idx: usize) -> Option<String> {
+        match self.workspace_git_repos.len() {
+            0 => None,
+            1 => self
+                .workspace_git_repos
+                .first()
+                .map(|entry| entry.branch.clone()),
+            count => self
+                .workspace_git_repos
+                .get(active_idx)
+                .or_else(|| self.workspace_git_repos.first())
+                .map(|entry| format!("{}: {} ({count} repos)", entry.name, entry.branch)),
+        }
+    }
+
+    /// Returns the index in `self.workspace_git_repos` matching the currently open file or
+    /// selected Project tree row, defaulting to `0`.
+    pub(super) fn preferred_workspace_repo_index(&self) -> usize {
+        if self.workspace_git_repos.len() <= 1 {
+            return 0;
+        }
+        let candidate_path = self.active_document_key().or_else(|| {
+            self.project_tree
+                .visible_row(self.project_tree.selected_index())
+                .map(|node| node.path.clone())
+        });
+        if let Some(path) = candidate_path {
+            let rel_path = self
+                .project
+                .root()
+                .and_then(|root| path.strip_prefix(root).ok().map(Path::to_path_buf))
+                .unwrap_or(path);
+            if let Some(idx) = self.workspace_git_repos.iter().position(|entry| {
+                !entry.relative_path.as_os_str().is_empty()
+                    && rel_path.starts_with(&entry.relative_path)
+            }) {
+                return idx;
+            }
+        }
+        0
+    }
+
+    /// Ensures `self.git_repo` (and `self.workspace_git_repos`) are populated when a Git
+    /// project/worktree or multi-repo workspace root is open, falling back to fast synchronous
+    /// discovery if the background project scan hasn't attached them yet.
     pub(super) fn ensure_git_repo_attached(
         &mut self,
         cx: &mut Context<'_, Self>,
     ) -> Option<Arc<GitRepository>> {
         if let Some(repo) = self.git_repo.clone() {
+            if self.workspace_git_repos.is_empty()
+                && let Some(root) = self
+                    .project
+                    .root()
+                    .map(Path::to_path_buf)
+                    .or_else(|| self.active_project_root.clone())
+            {
+                let discovered = discover_workspace_git_repos(&root);
+                if !discovered.is_empty() {
+                    self.workspace_git_repos = discovered;
+                }
+            }
             return Some(repo);
         }
         let root = self
@@ -192,13 +362,12 @@ impl WorkspaceShell {
             .root()
             .map(Path::to_path_buf)
             .or_else(|| self.active_project_root.clone())?;
-        let repo = GitRepository::open_worktree(&root)
-            .or_else(|_| GitRepository::discover(&root))
-            .ok()
-            .map(Arc::new)?;
-        let branch = repo.head().ok().map(|h| Self::format_head_state(&h));
-        self.set_git_repo(Some(repo.clone()), branch, cx);
-        Some(repo)
+        let discovered = discover_workspace_git_repos(&root);
+        if discovered.is_empty() {
+            return None;
+        }
+        self.set_workspace_git_repos(discovered, cx);
+        self.git_repo.clone()
     }
 
     /// Lazily discovers a Git repository when a single file is opened without a project root.
@@ -234,23 +403,34 @@ impl WorkspaceShell {
         self.project.root().map(|root| root.join(key))
     }
 
-    /// Attaches Git gutter diff & inline blame to `editor` if `key` resides in `self.git_repo`.
+    /// Attaches Git gutter diff & inline blame to `editor` if `key` resides in any workspace repo.
     pub(super) fn attach_editor_git(
         &self,
         key: &Path,
         editor: &Entity<EditorView>,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(repo) = self.git_repo.as_ref() else {
-            return;
-        };
         let Some(disk_path) = self.disk_path_for_key(key) else {
             return;
         };
-        let Ok(rel_path) = repo.relative_path(&disk_path) else {
+        let matched = self
+            .workspace_git_repos
+            .iter()
+            .find_map(|entry| {
+                entry
+                    .repo
+                    .relative_path(&disk_path)
+                    .ok()
+                    .map(|rel| (Arc::clone(&entry.repo), rel))
+            })
+            .or_else(|| {
+                let repo = self.git_repo.as_ref()?;
+                let rel = repo.relative_path(&disk_path).ok()?;
+                Some((Arc::clone(repo), rel))
+            });
+        let Some((repo, rel_path)) = matched else {
             return;
         };
-        let repo = Arc::clone(repo);
         editor.update(cx, |editor, cx| editor.attach_git(repo, rel_path, cx));
     }
 
@@ -527,6 +707,10 @@ impl WorkspaceShell {
             BranchesPopupEvent::RemoteUpdated { summary } => {
                 self.set_notice(StatusKind::Info, summary.clone(), cx);
             }
+            BranchesPopupEvent::UpdateAllRequested => {
+                self.close_branches_popup(window, cx);
+                self.pull_main_from_status_bar(cx);
+            }
         }
     }
 
@@ -552,7 +736,20 @@ impl WorkspaceShell {
     /// Opens the *Git Branches* popup, focuses the filter input, and refreshes branches in the
     /// background.
     pub fn open_branches_popup(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.open_branches_popup_for_repo(None, window, cx);
+    }
+
+    /// Opens the *Git Branches* popup focused on a specific repository index in multi-repo
+    /// workspaces (or auto-selects the repository matching the active file when `None`).
+    pub fn open_branches_popup_for_repo(
+        &mut self,
+        repo_index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         let repo = self.ensure_git_repo_attached(cx);
+        let preferred_idx = repo_index.unwrap_or_else(|| self.preferred_workspace_repo_index());
+        let repos_snapshot = self.workspace_git_repos.clone();
         let popup = self.ensure_branches_popup(window, cx);
         self.close_completion_popup(cx);
         self.close_parameter_info(cx);
@@ -562,7 +759,11 @@ impl WorkspaceShell {
         self.keymap.reset();
         self.chord_hint = None;
         popup.update(cx, |popup, cx| {
-            popup.attach_repo(repo, cx);
+            if repos_snapshot.is_empty() {
+                popup.attach_repo(repo, cx);
+            } else {
+                popup.set_workspace_repos(repos_snapshot, preferred_idx, cx);
+            }
             popup.open(window, cx);
         });
         cx.notify();
@@ -632,9 +833,27 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        let changed_idx = self
+            .branches_popup
+            .as_ref()
+            .map_or(0, |(popup, _)| popup.read(cx).active_repo_index());
+        let changed_repo_name = self
+            .branches_popup
+            .as_ref()
+            .and_then(|(popup, _)| popup.read(cx).active_repo_name().map(str::to_owned));
         self.close_branches_popup(window, cx);
-        self.status_bar.git_branch = Self::format_head_state(head);
-        self.worktree_bar.set_active_branch(head.label());
+        let formatted_head = Self::format_head_state(head);
+        if let Some(entry) = self.workspace_git_repos.get_mut(changed_idx) {
+            entry.branch.clone_from(&formatted_head);
+        }
+        if self.workspace_git_repos.len() >= 2 {
+            if let Some(summary) = self.format_workspace_branch_summary(changed_idx) {
+                self.status_bar.git_branch = summary;
+            }
+        } else {
+            self.status_bar.git_branch = formatted_head;
+            self.worktree_bar.set_active_branch(head.label());
+        }
         self.refresh_open_editors_git(cx);
         if let Some((panel, _)) = &self.commit_panel {
             panel.update(cx, CommitPanel::refresh);
@@ -643,11 +862,14 @@ impl WorkspaceShell {
             self.reload_clean_open_files_from_disk(cx);
             self.load_project(cx);
         }
-        self.set_notice(
-            StatusKind::Info,
-            format!("Switched to branch {}", head.label()),
-            cx,
-        );
+        let notice = if self.workspace_git_repos.len() >= 2
+            && let Some(repo_name) = changed_repo_name
+        {
+            format!("{repo_name}: switched to branch {}", head.label())
+        } else {
+            format!("Switched to branch {}", head.label())
+        };
+        self.set_notice(StatusKind::Info, notice, cx);
     }
 
     /// Asynchronously reads all unmodified (`!is_dirty`) path-backed open documents from disk
