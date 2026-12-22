@@ -14,9 +14,7 @@ use gpui::{
 use kova_core::{BuildSystemKind, RecentProject};
 
 use crate::dock::layout::DockToolId;
-use crate::dock::project_icons::{
-    paint_outlined_rounded_rect, paint_rounded_rect, pt, stroke_segments, vector_icon,
-};
+use crate::dock::project_icons::{pt, stroke_segments, vector_icon};
 use crate::theme::{KovaTheme, hsla_from_rgba};
 
 /// Fixed width of the collapsed vertical Project Rail on the far left of the workspace.
@@ -660,6 +658,10 @@ pub fn render_project_tile(
 /// monogram) and top-right status badge (amber count pill when `blocked_count > 0`, blue dot for
 /// working, green dot for ready).
 #[must_use]
+#[allow(
+    clippy::too_many_lines,
+    reason = "renders the native SDF squircle tile, stack icon/monogram, and cutout status badge"
+)]
 pub fn render_project_tile_with_blocked(
     entry: &ProjectRailEntry,
     is_hovered: bool,
@@ -693,16 +695,6 @@ pub fn render_project_tile_with_blocked(
         PROJECT_TILE_SIZE_PX,
         PROJECT_TILE_SIZE_PX,
         move |ox, oy, window| {
-            let inner = PROJECT_TILE_SIZE_PX - 1.0;
-            paint_rounded_rect(window, (ox, oy), (0.5, 0.5, inner, inner), 10.0, tile_bg);
-            paint_outlined_rounded_rect(
-                window,
-                (ox, oy),
-                (0.5, 0.5, inner, inner),
-                10.0,
-                1.0,
-                border_color,
-            );
             paint_stack_symbol(ox, oy, window, visual_stack, icon_color);
         },
     );
@@ -712,34 +704,45 @@ pub fn render_project_tile_with_blocked(
         let count_text = blocked_count.max(1).to_string();
         div()
             .absolute()
-            .right(px(-3.0))
-            .top(px(-3.0))
-            .min_w(px(15.0))
-            .h(px(15.0))
-            .px(px(3.5))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(7.5))
-            .bg(hsla_from_rgba(theme.status().blocked_staging))
-            .border_1()
-            .border_color(dock_bg)
-            .text_size(px(9.0))
-            .font_weight(FontWeight::BOLD)
-            .text_color(dock_bg)
-            .child(count_text)
+            .right(px(-4.0))
+            .top(px(-4.0))
+            .p(px(1.5))
+            .rounded_full()
+            .bg(dock_bg)
+            .child(
+                div()
+                    .min_w(px(14.0))
+                    .h(px(14.0))
+                    .px(px(3.5))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(hsla_from_rgba(theme.status().blocked_staging))
+                    .text_size(px(9.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(dock_bg)
+                    .child(count_text),
+            )
             .into_any_element()
     } else {
         let badge_color = entry.status.badge_color(theme);
         div()
             .absolute()
-            .right(px(-2.0))
-            .top(px(-2.0))
-            .size(px(PROJECT_BADGE_SIZE_PX))
-            .rounded(px(PROJECT_BADGE_SIZE_PX / 2.0))
-            .bg(badge_color)
-            .border_1()
-            .border_color(dock_bg)
+            .right(px(-3.0))
+            .top(px(-3.0))
+            .size(px(PROJECT_BADGE_SIZE_PX + 4.0))
+            .rounded_full()
+            .bg(dock_bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .size(px(PROJECT_BADGE_SIZE_PX))
+                    .rounded_full()
+                    .bg(badge_color),
+            )
             .into_any_element()
     };
 
@@ -747,6 +750,9 @@ pub fn render_project_tile_with_blocked(
         .relative()
         .size(px(PROJECT_TILE_SIZE_PX))
         .rounded(px(10.0))
+        .bg(tile_bg)
+        .border_1()
+        .border_color(border_color)
         .flex()
         .items_center()
         .justify_center()
