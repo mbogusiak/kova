@@ -500,6 +500,60 @@ impl GitRepository {
         })
     }
 
+    /// Updates the active branch like `IntelliJ`'s *Update Project* (`⌘T`): fetches pruned remote
+    /// refs, then fast-forwards the checked-out branch (`git pull --ff-only`, with automatic
+    /// `origin <branch>` fallback when tracking upstream is not yet configured).
+    ///
+    /// # Errors
+    /// Returns [`GitError::RemoteCommandFailed`] when pulling fails (for example diverged history,
+    /// detached `HEAD` without upstream, or network/auth error).
+    pub fn update_project_branch(&self) -> GitResult<PullSummary> {
+        let before_id = self
+            .local()
+            .head()
+            .ok()
+            .and_then(|h| h.id().map(gix::Id::detach));
+        // Fetch remote refs first (best-effort) so branch list and tracking refs stay fresh.
+        drop(self.run_git_command("fetch", &["fetch", "--prune"]));
+
+        let pull_res = self.run_git_command("pull", &["pull", "--ff-only"]);
+        let output = match pull_res {
+            Ok(out) => out,
+            Err(first_err) => {
+                let err_lower = first_err.to_string().to_ascii_lowercase();
+                let missing_upstream = err_lower.contains("no tracking information")
+                    || err_lower.contains("no upstream")
+                    || err_lower.contains("specify which branch");
+                if missing_upstream && let Ok(HeadState::Branch(branch)) = self.head() {
+                    self.run_git_command("pull", &["pull", "--ff-only", "origin", &branch])?
+                } else {
+                    return Err(first_err);
+                }
+            }
+        };
+
+        let after_id = self
+            .local()
+            .head()
+            .ok()
+            .and_then(|h| h.id().map(gix::Id::detach));
+        let changed = before_id != after_id;
+        let head = self.head()?;
+        let label = head.label();
+        let message = if changed {
+            format!("Updated '{label}' to latest")
+        } else if output.is_empty() || output.to_ascii_lowercase().contains("up to date") {
+            format!("'{label}' is already up to date")
+        } else {
+            output
+        };
+        Ok(PullSummary {
+            head,
+            changed,
+            message,
+        })
+    }
+
     fn snapshot_remote_oids(&self) -> GitResult<BTreeMap<String, Option<gix::ObjectId>>> {
         let repo = self.local();
         let refs = repo.references().map_err(GitError::gix)?;

@@ -877,6 +877,7 @@ struct ProjectRailContextMenu {
 struct ProjectSwitchCache {
     project_tree: ProjectTreeModel,
     build_tools: BuildToolsState,
+    git_repo: Option<Arc<GitRepository>>,
     git_branch: String,
     workspace_modules: Vec<kova_core::WorkspaceModule>,
     db_results: DatabaseResultsModel,
@@ -1796,6 +1797,7 @@ impl WorkspaceShell {
             return;
         };
         if silent
+            && self.project_task.is_some()
             && matches!(
                 self.project.phase(),
                 kova_core::project::ProjectPhase::Loading
@@ -1873,6 +1875,7 @@ impl WorkspaceShell {
                 workspace_modules,
             ) = scan.await;
             this.update(cx, |this, cx| {
+                this.project_task = None;
                 let outcome = tree.as_ref().map(|_| ()).map_err(ToString::to_string);
                 if !this.project.finish_load(generation, outcome) {
                     // The user switched project while this scan ran: drop the stale result.
@@ -2729,26 +2732,38 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    /// Runs `git pull --ff-only` for the active worktree from the status bar `Pull main` action
-    /// (`KOVA-113`), guarding against stale updates if the user switches worktrees while pulling.
+    /// Updates the current branch (`⌘T` / status bar Pull): fetches remote refs, fast-forwards
+    /// the checked-out branch, and refreshes open editors, Git gutter, Commit panel, and tree.
     pub fn pull_main_from_status_bar(&mut self, cx: &mut Context<'_, Self>) {
         if matches!(self.status_bar.pull_main_state, PullMainState::Pulling) {
             return;
         }
-        let Some(repo) = self.git_repo.clone() else {
+        let Some(repo) = self.ensure_git_repo_attached(cx) else {
             self.status_bar.pull_main_state = PullMainState::Failed("No Git repository".to_owned());
             self.set_notice(
                 StatusKind::Warning,
-                "Pull main unavailable: no Git repository".to_owned(),
+                "Update Project unavailable: no Git repository".to_owned(),
                 cx,
             );
             return;
         };
         let expected_context = self.active_worktree.clone();
+        let branch_label = if self.status_bar.git_branch.is_empty() {
+            "current branch".to_owned()
+        } else {
+            self.status_bar.git_branch.clone()
+        };
         self.status_bar.pull_main_state = PullMainState::Pulling;
+        self.set_notice(
+            StatusKind::Info,
+            format!("Updating '{branch_label}' (⌘T)…"),
+            cx,
+        );
         cx.notify();
 
-        let job = cx.background_executor().spawn(async move { repo.pull() });
+        let job = cx
+            .background_executor()
+            .spawn(async move { repo.update_project_branch() });
         self.pull_main_task = Some(cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ignored = this.update(cx, |shell, cx| {
@@ -2759,18 +2774,23 @@ impl WorkspaceShell {
                 match result {
                     Ok(summary) => {
                         shell.status_bar.git_branch = Self::format_head_state(&summary.head);
+                        shell.worktree_bar.set_active_branch(summary.head.label());
                         shell.status_bar.pull_main_state =
                             PullMainState::Succeeded(summary.message.clone());
+                        shell.refresh_open_editors_git(cx);
+                        if let Some((panel, _)) = &shell.commit_panel {
+                            panel.update(cx, CommitPanel::refresh);
+                        }
+                        if summary.changed {
+                            shell.reload_clean_open_files_from_disk(cx);
+                            shell.refresh_worktree_in_background(cx);
+                        }
                         shell.set_notice(StatusKind::Info, summary.message, cx);
                     }
                     Err(err) => {
                         let msg = kova_config::redact_sensitive_text(&err.to_string());
                         shell.status_bar.pull_main_state = PullMainState::Failed(msg.clone());
-                        shell.set_notice(
-                            StatusKind::Warning,
-                            format!("Pull main failed: {msg}"),
-                            cx,
-                        );
+                        shell.set_notice(StatusKind::Warning, format!("Update failed: {msg}"), cx);
                     }
                 }
                 cx.notify();

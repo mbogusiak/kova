@@ -942,6 +942,7 @@ impl WorkspaceShell {
                 super::ProjectSwitchCache {
                     project_tree: self.project_tree.clone(),
                     build_tools: self.build_tools.clone(),
+                    git_repo: self.git_repo.clone(),
                     git_branch: self.status_bar.git_branch.clone(),
                     workspace_modules: self.workspace_modules.clone(),
                     db_results: self.db_results.clone(),
@@ -967,7 +968,11 @@ impl WorkspaceShell {
         if let Some(cached) = self.project_switch_cache.get(&root).cloned() {
             self.project_tree = cached.project_tree;
             self.build_tools = cached.build_tools;
-            self.status_bar.git_branch = cached.git_branch;
+            if cached.git_repo.is_some() {
+                self.set_git_repo(cached.git_repo, Some(cached.git_branch), cx);
+            } else {
+                self.status_bar.git_branch = cached.git_branch;
+            }
             self.workspace_modules = cached.workspace_modules;
             self.db_results = cached.db_results;
             self.db_export_menu_open = cached.db_export_menu_open;

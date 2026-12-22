@@ -177,6 +177,30 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    /// Ensures `self.git_repo` is populated when a Git project/worktree root is open,
+    /// falling back to fast synchronous discovery if the background project scan hasn't attached
+    /// the repository yet.
+    pub(super) fn ensure_git_repo_attached(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<Arc<GitRepository>> {
+        if let Some(repo) = self.git_repo.clone() {
+            return Some(repo);
+        }
+        let root = self
+            .project
+            .root()
+            .map(Path::to_path_buf)
+            .or_else(|| self.active_project_root.clone())?;
+        let repo = GitRepository::open_worktree(&root)
+            .or_else(|_| GitRepository::discover(&root))
+            .ok()
+            .map(Arc::new)?;
+        let branch = repo.head().ok().map(|h| Self::format_head_state(&h));
+        self.set_git_repo(Some(repo.clone()), branch, cx);
+        Some(repo)
+    }
+
     /// Lazily discovers a Git repository when a single file is opened without a project root.
     pub(super) fn discover_git_for_path(&mut self, path: &Path, cx: &mut Context<'_, Self>) {
         if self.git_repo.is_some() || self.git_discover_task.is_some() {
@@ -528,6 +552,7 @@ impl WorkspaceShell {
     /// Opens the *Git Branches* popup, focuses the filter input, and refreshes branches in the
     /// background.
     pub fn open_branches_popup(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let repo = self.ensure_git_repo_attached(cx);
         let popup = self.ensure_branches_popup(window, cx);
         self.close_completion_popup(cx);
         self.close_parameter_info(cx);
@@ -536,7 +561,10 @@ impl WorkspaceShell {
         self.ex_line = None;
         self.keymap.reset();
         self.chord_hint = None;
-        popup.update(cx, |popup, cx| popup.open(window, cx));
+        popup.update(cx, |popup, cx| {
+            popup.attach_repo(repo, cx);
+            popup.open(window, cx);
+        });
         cx.notify();
     }
 
