@@ -20,16 +20,16 @@ use crate::dock::project_icons::{
 use crate::theme::{KovaTheme, hsla_from_rgba};
 
 /// Fixed width of the collapsed vertical Project Rail on the far left of the workspace.
-pub const PROJECT_RAIL_WIDTH_PX: f32 = 48.0;
+pub const PROJECT_RAIL_WIDTH_PX: f32 = 64.0;
 
 /// Width of the expanded Project & Worktree sidebar on the far left of the workspace.
-pub const PROJECT_SIDEBAR_EXPANDED_WIDTH_PX: f32 = 204.0;
+pub const PROJECT_SIDEBAR_EXPANDED_WIDTH_PX: f32 = 248.0;
 
 /// Fixed square size of each vector project tile inside the Project Rail.
-pub const PROJECT_TILE_SIZE_PX: f32 = 28.0;
+pub const PROJECT_TILE_SIZE_PX: f32 = 38.0;
 
 /// Diameter of the project health status badge dot anchored to each tile.
-pub const PROJECT_BADGE_SIZE_PX: f32 = 7.0;
+pub const PROJECT_BADGE_SIZE_PX: f32 = 8.0;
 
 /// Mutually exclusive mode of the single 256 px left panel (`KOVA-096`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -606,16 +606,33 @@ impl ProjectStackVisual {
         }
     }
 
-    fn brand_color(self, theme: &KovaTheme) -> Hsla {
+    fn brand_color(self, project_name: &str, theme: &KovaTheme) -> Hsla {
         match self {
             Self::Jvm => rgb_hex(0xF8_98_20),
             Self::ReactTs => rgb_hex(0x61_DA_FB),
             Self::NodeJs => hsla_from_rgba(theme.status().ready_running_connected_add),
             Self::FlutterDart => rgb_hex(0x42_A5_F5),
             Self::Rust => rgb_hex(0xDE_A5_84),
-            Self::Neutral => hsla_from_rgba(theme.text().secondary),
+            Self::Neutral => neutral_project_accent(project_name),
         }
     }
+}
+
+/// Deterministic tasteful dark-UI accent color for projects without a specific stack brand icon.
+#[must_use]
+pub fn neutral_project_accent(name: &str) -> Hsla {
+    const PALETTE: [u32; 6] = [
+        0x60_A5_FA, // Sky
+        0xA7_8B_FA, // Violet
+        0x34_D3_99, // Emerald
+        0xFB_71_85, // Rose
+        0x2D_D4_BF, // Teal
+        0xFB_BF_24, // Amber
+    ];
+    let hash = name.bytes().fold(0usize, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(usize::from(b))
+    });
+    rgb_hex(PALETTE[hash % PALETTE.len()])
 }
 
 fn rgb_hex(hex: u32) -> Hsla {
@@ -639,8 +656,9 @@ pub fn render_project_tile(
     render_project_tile_with_blocked(entry, is_hovered, 0, theme)
 }
 
-/// Renders a crisp `28×28 px` project tile with a tech-stack brand icon and top-right status
-/// badge (amber count pill when `blocked_count > 0`, blue dot for working, green dot for ready).
+/// Renders a crisp `38×38 px` squircle project tile with a tech-stack brand icon (or accented
+/// monogram) and top-right status badge (amber count pill when `blocked_count > 0`, blue dot for
+/// working, green dot for ready).
 #[must_use]
 pub fn render_project_tile_with_blocked(
     entry: &ProjectRailEntry,
@@ -649,35 +667,39 @@ pub fn render_project_tile_with_blocked(
     theme: &KovaTheme,
 ) -> AnyElement {
     let dock_bg = hsla_from_rgba(theme.surfaces().canvas);
-    let tile_bg = if entry.is_active {
-        rgb_hex(0x2B_2D_30)
-    } else if is_hovered {
-        hsla_from_rgba(theme.surfaces().hover)
-    } else {
-        rgb_hex(0x1A_1C_20)
-    };
-    let border_color = if entry.is_active {
-        rgb_hex(0x3E_42_49)
-    } else {
-        rgb_hex(0x2D_30_36)
-    };
     let visual_stack = ProjectStackVisual::detect(entry);
-    let mut icon_color = visual_stack.brand_color(theme);
+    let accent = visual_stack.brand_color(&entry.name, theme);
+    let mut icon_color = accent;
     if entry.hibernated {
         icon_color.a *= 0.55;
     }
+    let tile_bg = if entry.is_active {
+        accent.opacity(0.16)
+    } else if is_hovered {
+        hsla_from_rgba(theme.surfaces().hover)
+    } else {
+        hsla_from_rgba(theme.surfaces().island)
+    };
+    let border_color = if entry.is_active {
+        accent.opacity(0.55)
+    } else if is_hovered {
+        hsla_from_rgba(theme.borders().strong)
+    } else {
+        hsla_from_rgba(theme.borders().island)
+    };
     let monogram = entry.monogram();
 
     let tile_canvas = vector_icon(
         PROJECT_TILE_SIZE_PX,
         PROJECT_TILE_SIZE_PX,
         move |ox, oy, window| {
-            paint_rounded_rect(window, (ox, oy), (0.5, 0.5, 27.0, 27.0), 7.0, tile_bg);
+            let inner = PROJECT_TILE_SIZE_PX - 1.0;
+            paint_rounded_rect(window, (ox, oy), (0.5, 0.5, inner, inner), 10.0, tile_bg);
             paint_outlined_rounded_rect(
                 window,
                 (ox, oy),
-                (0.5, 0.5, 27.0, 27.0),
-                7.0,
+                (0.5, 0.5, inner, inner),
+                10.0,
                 1.0,
                 border_color,
             );
@@ -692,17 +714,17 @@ pub fn render_project_tile_with_blocked(
             .absolute()
             .right(px(-3.0))
             .top(px(-3.0))
-            .min_w(px(13.0))
-            .h(px(13.0))
-            .px(px(3.0))
+            .min_w(px(15.0))
+            .h(px(15.0))
+            .px(px(3.5))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(6.5))
+            .rounded(px(7.5))
             .bg(hsla_from_rgba(theme.status().blocked_staging))
             .border_1()
             .border_color(dock_bg)
-            .text_size(px(8.5))
+            .text_size(px(9.0))
             .font_weight(FontWeight::BOLD)
             .text_color(dock_bg)
             .child(count_text)
@@ -724,7 +746,7 @@ pub fn render_project_tile_with_blocked(
     let mut tile = div()
         .relative()
         .size(px(PROJECT_TILE_SIZE_PX))
-        .rounded(px(7.0))
+        .rounded(px(10.0))
         .flex()
         .items_center()
         .justify_center()
@@ -738,8 +760,8 @@ pub fn render_project_tile_with_blocked(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(10.0))
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::BOLD)
                 .text_color(icon_color)
                 .child(monogram),
         );
@@ -770,80 +792,85 @@ fn paint_stack_symbol(
     stack: ProjectStackVisual,
     color: Hsla,
 ) {
-    let mut builder = PathBuilder::stroke(px(1.5));
+    // Scale 28px-authored geometry by 1.28x and center inside the 38px tile.
+    let s = |x: f32, y: f32| {
+        let cx = PROJECT_TILE_SIZE_PX * 0.5;
+        pt(ox, oy, cx + (x - 14.0) * 1.28, cx + (y - 14.0) * 1.28)
+    };
+    let mut builder = PathBuilder::stroke(px(1.65));
     match stack {
         ProjectStackVisual::Jvm => {
             // Crisp Java coffee cup + steam strokes in #f89820.
-            builder.move_to(pt(ox, oy, 9.0, 13.0));
-            builder.line_to(pt(ox, oy, 9.0, 19.0));
-            builder.line_to(pt(ox, oy, 17.5, 19.0));
-            builder.line_to(pt(ox, oy, 17.5, 13.0));
-            builder.line_to(pt(ox, oy, 9.0, 13.0));
+            builder.move_to(s(9.0, 13.0));
+            builder.line_to(s(9.0, 19.0));
+            builder.line_to(s(17.5, 19.0));
+            builder.line_to(s(17.5, 13.0));
+            builder.line_to(s(9.0, 13.0));
             // Cup handle
-            builder.move_to(pt(ox, oy, 17.5, 14.0));
-            builder.line_to(pt(ox, oy, 20.0, 14.0));
-            builder.line_to(pt(ox, oy, 20.0, 17.5));
-            builder.line_to(pt(ox, oy, 17.5, 17.5));
+            builder.move_to(s(17.5, 14.0));
+            builder.line_to(s(20.0, 14.0));
+            builder.line_to(s(20.0, 17.5));
+            builder.line_to(s(17.5, 17.5));
             // Saucer
-            builder.move_to(pt(ox, oy, 7.5, 21.0));
-            builder.line_to(pt(ox, oy, 19.5, 21.0));
+            builder.move_to(s(7.5, 21.0));
+            builder.line_to(s(19.5, 21.0));
             // Steam lines
-            builder.move_to(pt(ox, oy, 11.5, 10.5));
-            builder.line_to(pt(ox, oy, 12.5, 7.5));
-            builder.move_to(pt(ox, oy, 15.0, 10.5));
-            builder.line_to(pt(ox, oy, 16.0, 7.5));
+            builder.move_to(s(11.5, 10.5));
+            builder.line_to(s(12.5, 7.5));
+            builder.move_to(s(15.0, 10.5));
+            builder.line_to(s(16.0, 7.5));
         }
         ProjectStackVisual::ReactTs => {
             // Crisp React-style atom diamond + nucleus in #61dafb.
-            builder.move_to(pt(ox, oy, 14.0, 7.5));
-            builder.line_to(pt(ox, oy, 20.5, 14.0));
-            builder.line_to(pt(ox, oy, 14.0, 20.5));
-            builder.line_to(pt(ox, oy, 7.5, 14.0));
-            builder.line_to(pt(ox, oy, 14.0, 7.5));
+            builder.move_to(s(14.0, 7.5));
+            builder.line_to(s(20.5, 14.0));
+            builder.line_to(s(14.0, 20.5));
+            builder.line_to(s(7.5, 14.0));
+            builder.line_to(s(14.0, 7.5));
             // Inner cross orbit
-            builder.move_to(pt(ox, oy, 9.5, 9.5));
-            builder.line_to(pt(ox, oy, 18.5, 18.5));
-            builder.move_to(pt(ox, oy, 18.5, 9.5));
-            builder.line_to(pt(ox, oy, 9.5, 18.5));
+            builder.move_to(s(9.5, 9.5));
+            builder.line_to(s(18.5, 18.5));
+            builder.move_to(s(18.5, 9.5));
+            builder.line_to(s(9.5, 18.5));
         }
         ProjectStackVisual::NodeJs => {
             // Crisp Node.js hexagon emblem in #3fb950.
-            builder.move_to(pt(ox, oy, 14.0, 7.5));
-            builder.line_to(pt(ox, oy, 20.0, 11.0));
-            builder.line_to(pt(ox, oy, 20.0, 17.5));
-            builder.line_to(pt(ox, oy, 14.0, 21.0));
-            builder.line_to(pt(ox, oy, 8.0, 17.5));
-            builder.line_to(pt(ox, oy, 8.0, 11.0));
-            builder.line_to(pt(ox, oy, 14.0, 7.5));
+            builder.move_to(s(14.0, 7.5));
+            builder.line_to(s(20.0, 11.0));
+            builder.line_to(s(20.0, 17.5));
+            builder.line_to(s(14.0, 21.0));
+            builder.line_to(s(8.0, 17.5));
+            builder.line_to(s(8.0, 11.0));
+            builder.line_to(s(14.0, 7.5));
             // Inner "N" stroke
-            builder.move_to(pt(ox, oy, 11.5, 17.0));
-            builder.line_to(pt(ox, oy, 11.5, 11.5));
-            builder.line_to(pt(ox, oy, 16.5, 17.0));
-            builder.line_to(pt(ox, oy, 16.5, 11.5));
+            builder.move_to(s(11.5, 17.0));
+            builder.line_to(s(11.5, 11.5));
+            builder.line_to(s(16.5, 17.0));
+            builder.line_to(s(16.5, 11.5));
         }
         ProjectStackVisual::FlutterDart => {
             // Crisp Flutter double chevron in #42a5f5.
-            builder.move_to(pt(ox, oy, 16.5, 7.0));
-            builder.line_to(pt(ox, oy, 9.5, 14.0));
-            builder.line_to(pt(ox, oy, 12.5, 17.0));
-            builder.move_to(pt(ox, oy, 18.5, 13.0));
-            builder.line_to(pt(ox, oy, 13.0, 18.5));
-            builder.line_to(pt(ox, oy, 16.5, 22.0));
+            builder.move_to(s(16.5, 7.0));
+            builder.line_to(s(9.5, 14.0));
+            builder.line_to(s(12.5, 17.0));
+            builder.move_to(s(18.5, 13.0));
+            builder.line_to(s(13.0, 18.5));
+            builder.line_to(s(16.5, 22.0));
         }
         ProjectStackVisual::Rust => {
             // Crisp Cargo crate / hexagonal emblem in #dea584.
-            builder.move_to(pt(ox, oy, 14.0, 7.5));
-            builder.line_to(pt(ox, oy, 20.0, 11.0));
-            builder.line_to(pt(ox, oy, 20.0, 17.5));
-            builder.line_to(pt(ox, oy, 14.0, 21.0));
-            builder.line_to(pt(ox, oy, 8.0, 17.5));
-            builder.line_to(pt(ox, oy, 8.0, 11.0));
-            builder.line_to(pt(ox, oy, 14.0, 7.5));
-            builder.move_to(pt(ox, oy, 8.0, 11.0));
-            builder.line_to(pt(ox, oy, 14.0, 14.5));
-            builder.line_to(pt(ox, oy, 20.0, 11.0));
-            builder.move_to(pt(ox, oy, 14.0, 14.5));
-            builder.line_to(pt(ox, oy, 14.0, 21.0));
+            builder.move_to(s(14.0, 7.5));
+            builder.line_to(s(20.0, 11.0));
+            builder.line_to(s(20.0, 17.5));
+            builder.line_to(s(14.0, 21.0));
+            builder.line_to(s(8.0, 17.5));
+            builder.line_to(s(8.0, 11.0));
+            builder.line_to(s(14.0, 7.5));
+            builder.move_to(s(8.0, 11.0));
+            builder.line_to(s(14.0, 14.5));
+            builder.line_to(s(20.0, 11.0));
+            builder.move_to(s(14.0, 14.5));
+            builder.line_to(s(14.0, 21.0));
         }
         ProjectStackVisual::Neutral => return,
     }

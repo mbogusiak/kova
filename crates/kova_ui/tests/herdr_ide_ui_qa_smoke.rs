@@ -142,8 +142,8 @@ fn ui_smoke_small_and_large_windows_verify_layout_tokens_and_startup_defaults() 
     assert!((TITLEBAR_HEIGHT_PX - 44.0).abs() < f32::EPSILON);
     assert!((WORKTREE_BAR_HEIGHT_PX - 44.0).abs() < f32::EPSILON);
     assert!((STATUSBAR_HEIGHT_PX - 26.0).abs() < f32::EPSILON);
-    assert!((PROJECT_RAIL_WIDTH_PX - 48.0).abs() < f32::EPSILON);
-    assert!((LEFT_STRIPE_WIDTH_PX - 48.0).abs() < f32::EPSILON);
+    assert!((PROJECT_RAIL_WIDTH_PX - 64.0).abs() < f32::EPSILON);
+    assert!((LEFT_STRIPE_WIDTH_PX - 64.0).abs() < f32::EPSILON);
     assert!((RIGHT_STRIPE_WIDTH_PX - 0.0).abs() < f32::EPSILON);
 
     // Startup default: bottom drawer MUST be closed, Files left panel open, right dock closed.

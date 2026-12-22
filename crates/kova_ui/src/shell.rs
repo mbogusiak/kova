@@ -8367,10 +8367,10 @@ impl WorkspaceShell {
     fn render_project_rail(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
         let theme = cx.global::<KovaTheme>();
         let dock_bg = hsla_from_rgba(theme.surfaces().canvas);
-        let island_bg = rgb_hex(0x1A_1C_20);
-        let island_border = rgb_hex(0x2D_30_36);
-        let stripe_active_bg = rgb_hex(0x2C_32_42);
-        let stripe_active_bar = rgb_hex(0x60_A5_FA);
+        let island_bg = p.island;
+        let island_border = p.border_island;
+        let stripe_active_bg = p.active;
+        let stripe_active_bar = p.tab_indicator;
         let status_green = hsla_from_rgba(theme.status().ready_running_connected_add);
         let status_red = hsla_from_rgba(theme.status().error_breakpoint_destruction_prod);
         let status_blue = hsla_from_rgba(theme.status().working_modified_active_tool);
@@ -8449,11 +8449,11 @@ impl WorkspaceShell {
                         div()
                             .absolute()
                             .left(px(0.0))
-                            .top(px(6.0))
-                            .w(px(2.0))
-                            .h(px(20.0))
-                            .rounded_r(px(1.0))
-                            .bg(rgb_hex(0xFF_FF_FF)),
+                            .top(px(10.0))
+                            .w(px(3.0))
+                            .h(px(22.0))
+                            .rounded_r(px(2.0))
+                            .bg(p.tab_indicator),
                     );
                 }
                 btn.child(render_project_tile_with_blocked(
@@ -8464,11 +8464,18 @@ impl WorkspaceShell {
                 ))
                 .child(
                     div()
-                        .max_w(px(44.0))
+                        .w(px(56.0))
+                        .px(px(2.0))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_size(px(9.5))
+                        .text_center()
+                        .text_size(px(10.0))
+                        .font_weight(if is_active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
                         .text_color(label_color)
                         .child(entry.name.clone()),
                 )
@@ -8476,15 +8483,16 @@ impl WorkspaceShell {
 
         let add_project_btn = div()
             .id("project-rail-add-project")
-            .size(px(28.0))
+            .size(px(38.0))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(7.0))
+            .rounded(px(10.0))
+            .bg(island_bg)
             .border_1()
             .border_color(island_border)
             .cursor_pointer()
-            .hover(|s| s.bg(p.hover).border_color(p.text_muted))
+            .hover(move |s| s.bg(p.hover).border_color(p.border_strong()))
             .on_click(cx.listener(|_this, _: &ClickEvent, window, cx| {
                 window.defer(cx, |window, cx| {
                     window.dispatch_action(Box::new(crate::app_menu::OpenProject), cx);
@@ -8756,27 +8764,39 @@ impl WorkspaceShell {
             return self.render_expanded_project_sidebar(p, horizontal_tool_stripe, cx);
         }
 
+        let expand_icon =
+            crate::dock::project_icons::vector_icon(14.0, 14.0, move |ox, oy, window| {
+                crate::dock::project_icons::stroke_segments(
+                    window,
+                    1.35,
+                    p.text_muted,
+                    &[
+                        &[(4.5, 3.5), (8.0, 7.0), (4.5, 10.5)],
+                        &[(8.5, 3.5), (12.0, 7.0), (8.5, 10.5)],
+                    ],
+                    ox,
+                    oy,
+                );
+            });
         let expand_sidebar_btn = div()
             .id("project-rail-expand-sidebar")
-            .w(px(28.0))
-            .h(px(20.0))
-            .rounded(px(4.0))
+            .w(px(34.0))
+            .h(px(24.0))
+            .rounded(px(6.0))
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(12.0))
-            .text_color(p.text_muted)
             .cursor_pointer()
-            .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
+            .hover(move |s| s.bg(p.hover))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.project_rail.toggle_sidebar_collapsed();
                 cx.notify();
             }))
-            .child("»");
+            .child(expand_icon);
 
         let tool_stripe_island = div()
-            .w(px(38.0))
-            .p(px(4.0))
+            .w(px(44.0))
+            .p(px(5.0))
             .rounded(px(10.0))
             .bg(island_bg)
             .border_1()
@@ -8784,10 +8804,10 @@ impl WorkspaceShell {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(2.0))
+            .gap(px(3.0))
             .children(left_mode_buttons)
             .children(build_tool_button)
-            .child(div().w(px(22.0)).h(px(1.0)).my(px(3.0)).bg(island_border))
+            .child(div().w(px(24.0)).h(px(1.0)).my(px(3.0)).bg(island_border))
             .children(bottom_drawer_buttons);
 
         div()
@@ -8798,7 +8818,7 @@ impl WorkspaceShell {
             .flex_col()
             .items_center()
             .justify_between()
-            .py(px(8.0))
+            .py(px(10.0))
             .bg(dock_bg)
             .child(
                 div()
@@ -8806,7 +8826,7 @@ impl WorkspaceShell {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(10.0))
                     .child(expand_sidebar_btn)
                     .children(project_tiles)
                     .child(add_project_btn),

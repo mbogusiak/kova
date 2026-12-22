@@ -163,6 +163,7 @@ impl WorkspaceShell {
             .w(px(self.project_sidebar_width_px))
             .h_full()
             .flex_none()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(dock_bg)
@@ -175,19 +176,19 @@ impl WorkspaceShell {
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scroll()
-                    .px(px(6.0))
-                    .py(px(4.0))
+                    .px(px(8.0))
+                    .py(px(8.0))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .children(project_sections),
             )
             .child(
                 div()
                     .flex_none()
                     .w_full()
-                    .px(px(6.0))
-                    .py(px(6.0))
+                    .px(px(8.0))
+                    .py(px(8.0))
                     .border_t_1()
                     .border_color(p.border_subtle)
                     .child(horizontal_tool_stripe),
@@ -195,11 +196,22 @@ impl WorkspaceShell {
     }
 
     fn render_sidebar_header(p: Palette, cx: &Context<'_, Self>) -> Div {
+        let plus_icon =
+            crate::dock::project_icons::vector_icon(12.0, 12.0, move |ox, oy, window| {
+                crate::dock::project_icons::stroke_segments(
+                    window,
+                    1.4,
+                    p.text_muted,
+                    &[&[(6.0, 2.2), (6.0, 9.8)], &[(2.2, 6.0), (9.8, 6.0)]],
+                    ox,
+                    oy,
+                );
+            });
         div()
             .flex_none()
-            .h(px(30.0))
+            .h(px(34.0))
             .w_full()
-            .px(px(8.0))
+            .px(px(10.0))
             .border_b_1()
             .border_color(p.border_subtle)
             .flex()
@@ -207,7 +219,7 @@ impl WorkspaceShell {
             .justify_between()
             .child(
                 div()
-                    .text_size(px(10.0))
+                    .text_size(px(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_muted)
                     .child("PROJECTS"),
@@ -216,20 +228,18 @@ impl WorkspaceShell {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(2.0))
+                    .gap(px(3.0))
                     .child(
                         div()
                             .id("project-sidebar-add-project")
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .rounded(px(4.0))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(6.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(14.0))
-                            .text_color(p.text_muted)
                             .cursor_pointer()
-                            .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
+                            .hover(move |s| s.bg(p.hover))
                             .on_click(cx.listener(|_this, _: &ClickEvent, window, cx| {
                                 window.defer(cx, |window, cx| {
                                     window.dispatch_action(
@@ -238,21 +248,19 @@ impl WorkspaceShell {
                                     );
                                 });
                             }))
-                            .child("+"),
+                            .child(plus_icon),
                     )
                     .child(
                         div()
                             .id("project-sidebar-collapse")
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .rounded(px(4.0))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(6.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(12.0))
-                            .text_color(p.text_muted)
                             .cursor_pointer()
-                            .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
+                            .hover(move |s| s.bg(p.hover))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.project_rail.toggle_sidebar_collapsed();
                                 cx.notify();
@@ -289,7 +297,7 @@ impl WorkspaceShell {
         } else {
             entry.status.badge_color(theme)
         };
-        let stack_icon = render_sidebar_stack_icon(entry.stack, theme);
+        let stack_icon = render_sidebar_stack_icon(entry.stack, &entry.name, theme);
         let tooltip_entry = entry.clone();
         let root_for_chevron = entry.root.clone();
         let root_for_click = entry.root.clone();
@@ -297,8 +305,8 @@ impl WorkspaceShell {
 
         let chevron = div()
             .id(("project-sidebar-chevron", idx))
-            .w(px(16.0))
-            .h(px(20.0))
+            .w(px(18.0))
+            .h(px(22.0))
             .flex_none()
             .rounded(px(4.0))
             .flex()
@@ -325,9 +333,9 @@ impl WorkspaceShell {
             .id(("project-sidebar-row", idx))
             .relative()
             .w_full()
-            .h(px(28.0))
-            .px(px(5.0))
-            .rounded(px(6.0))
+            .h(px(34.0))
+            .px(px(6.0))
+            .rounded(px(7.0))
             .bg(if is_active {
                 p.active
             } else {
@@ -336,7 +344,7 @@ impl WorkspaceShell {
             .hover(move |s| s.bg(p.hover))
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(7.0))
             .cursor_pointer()
             .tooltip(move |_window, cx| {
                 let tip = ProjectRailTooltip::new(&tooltip_entry, cx.global::<KovaTheme>());
@@ -369,10 +377,10 @@ impl WorkspaceShell {
                     div()
                         .absolute()
                         .left(px(0.0))
-                        .top(px(6.0))
-                        .w(px(2.0))
-                        .h(px(16.0))
-                        .rounded_r(px(1.0))
+                        .top(px(7.0))
+                        .w(px(2.5))
+                        .h(px(20.0))
+                        .rounded_r(px(2.0))
                         .bg(p.tab_indicator),
                 )
             })
@@ -386,7 +394,7 @@ impl WorkspaceShell {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_size(px(12.0))
+                    .text_size(px(12.5))
                     .font_weight(if is_active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -441,6 +449,10 @@ impl WorkspaceShell {
         group.into_any_element()
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "renders active/cached worktree rows, loading placeholder, and New Worktree button inside indented guide container"
+    )]
     fn render_sidebar_worktree_children(
         &self,
         project_idx: usize,
@@ -449,14 +461,14 @@ impl WorkspaceShell {
         cx: &Context<'_, Self>,
     ) -> Div {
         let mut list = div()
-            .w_full()
-            .ml(px(11.0))
-            .pl(px(7.0))
+            .flex_1()
+            .min_w(px(0.0))
+            .pl(px(8.0))
             .border_l_1()
             .border_color(p.border_subtle)
             .flex()
             .flex_col()
-            .gap(px(2.0));
+            .gap(px(3.0));
 
         if entry.is_active {
             let items = self.worktree_bar.items();
@@ -478,17 +490,28 @@ impl WorkspaceShell {
                     ));
                 }
             }
+            let add_icon =
+                crate::dock::project_icons::vector_icon(10.0, 10.0, move |ox, oy, window| {
+                    crate::dock::project_icons::stroke_segments(
+                        window,
+                        1.3,
+                        p.text_muted,
+                        &[&[(5.0, 2.0), (5.0, 8.0)], &[(2.0, 5.0), (8.0, 5.0)]],
+                        ox,
+                        oy,
+                    );
+                });
             list = list.child(
                 div()
                     .id(("project-sidebar-add-wt", project_idx))
                     .w_full()
-                    .h(px(22.0))
-                    .px(px(6.0))
-                    .rounded(px(4.0))
+                    .h(px(26.0))
+                    .px(px(7.0))
+                    .rounded(px(6.0))
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .text_size(px(11.0))
+                    .gap(px(6.0))
+                    .text_size(px(11.5))
                     .text_color(p.text_muted)
                     .cursor_pointer()
                     .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
@@ -502,7 +525,8 @@ impl WorkspaceShell {
                             }
                         }),
                     )
-                    .child("+ Worktree"),
+                    .child(add_icon)
+                    .child("New Worktree"),
             );
         } else if let Some(cached) = self.sidebar_worktrees_cache.get(&entry.root) {
             if cached.is_empty() {
@@ -546,7 +570,13 @@ impl WorkspaceShell {
                     .child(loading_label),
             );
         }
-        list
+        div()
+            .w_full()
+            .pl(px(14.0))
+            .pt(px(2.0))
+            .pb(px(2.0))
+            .flex()
+            .child(list)
     }
 
     fn render_sidebar_fallback_base_row(
@@ -560,13 +590,13 @@ impl WorkspaceShell {
         div()
             .id(("sidebar-wt-fallback", project_idx))
             .w_full()
-            .h(px(24.0))
-            .px(px(6.0))
-            .rounded(px(4.0))
-            .bg(p.active)
+            .h(px(28.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .bg(p.island)
             .flex()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(6.0))
             .cursor_pointer()
             .hover(move |s| s.bg(p.hover))
             .on_mouse_down(
@@ -576,12 +606,7 @@ impl WorkspaceShell {
                     this.toggle_branches_popup(window, cx);
                 }),
             )
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(p.text_primary)
-                    .child("⌂"),
-            )
+            .child(render_sidebar_branch_icon(p.text_secondary))
             .child(
                 div()
                     .flex_1()
@@ -590,16 +615,19 @@ impl WorkspaceShell {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(p.text_primary)
                     .child(branch.to_owned()),
             )
             .child(
                 div()
-                    .px(px(3.0))
-                    .rounded(px(3.0))
-                    .bg(p.island)
-                    .text_size(px(8.0))
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(p.hover)
+                    .text_size(px(9.0))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_muted)
                     .child("BASE"),
             )
@@ -642,19 +670,19 @@ impl WorkspaceShell {
         let mut row = div()
             .id(("sidebar-active-wt", project_idx * 1000 + wt_idx))
             .w_full()
-            .h(px(24.0))
-            .px(px(6.0))
-            .rounded(px(4.0))
+            .h(px(28.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
             .bg(if is_active {
-                p.active
+                p.island
             } else {
-                hsla_from_rgba(theme.surfaces().canvas)
+                gpui::transparent_black()
             })
             .when(is_active, |el| el.border_l_2().border_color(accent_color))
             .hover(move |s| s.bg(p.hover))
             .flex()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(6.0))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
@@ -699,17 +727,11 @@ impl WorkspaceShell {
             );
 
         if is_main_base {
-            row = row.child(
-                div()
-                    .flex_none()
-                    .text_size(px(10.5))
-                    .text_color(if is_active {
-                        p.text_primary
-                    } else {
-                        p.text_muted
-                    })
-                    .child("⌂"),
-            );
+            row = row.child(render_sidebar_branch_icon(if is_active {
+                p.text_primary
+            } else {
+                p.text_muted
+            }));
         } else {
             row = row.child(div().flex_none().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(
                 if terminal_attention > 0 {
@@ -729,7 +751,7 @@ impl WorkspaceShell {
                 .text_ellipsis()
                 .text_size(px(11.5))
                 .font_weight(if is_active {
-                    FontWeight::SEMIBOLD
+                    FontWeight::MEDIUM
                 } else {
                     FontWeight::NORMAL
                 })
@@ -745,10 +767,11 @@ impl WorkspaceShell {
             row = row.child(
                 div()
                     .flex_none()
-                    .px(px(3.0))
-                    .rounded(px(3.0))
-                    .bg(p.island)
-                    .text_size(px(8.0))
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(p.hover)
+                    .text_size(px(9.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_muted)
                     .child(if is_active { "BASE ▾" } else { "BASE" }),
@@ -759,25 +782,27 @@ impl WorkspaceShell {
             row = row.child(
                 div()
                     .flex_none()
-                    .px(px(4.0))
-                    .h(px(14.0))
-                    .rounded(px(7.0))
+                    .px(px(5.0))
+                    .h(px(16.0))
+                    .rounded(px(8.0))
                     .bg(attention_amber)
                     .flex()
                     .items_center()
-                    .text_size(px(8.5))
+                    .text_size(px(9.0))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb_hex(0x11_12_15))
+                    .text_color(rgb_hex(0x0E_10_14))
                     .child(terminal_attention.to_string()),
             );
         } else if item.changed_count > 0 {
             row = row.child(
                 div()
                     .flex_none()
-                    .px(px(4.0))
-                    .rounded(px(3.0))
-                    .bg(p.island)
-                    .text_size(px(9.5))
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(p.hover)
+                    .font_family("JetBrains Mono")
+                    .text_size(px(10.0))
                     .text_color(p.text_muted)
                     .child(item.changed_count.to_string()),
             );
@@ -808,13 +833,13 @@ impl WorkspaceShell {
         let mut row = div()
             .id(("sidebar-inactive-wt", project_idx * 1000 + wt_idx))
             .w_full()
-            .h(px(23.0))
-            .px(px(6.0))
-            .rounded(px(4.0))
+            .h(px(28.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
             .hover(move |s| s.bg(p.hover))
             .flex()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(6.0))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
@@ -851,13 +876,7 @@ impl WorkspaceShell {
             );
 
         if is_main_base {
-            row = row.child(
-                div()
-                    .flex_none()
-                    .text_size(px(10.0))
-                    .text_color(p.text_muted)
-                    .child("⌂"),
-            );
+            row = row.child(render_sidebar_branch_icon(p.text_muted));
         } else {
             row = row.child(div().flex_none().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(
                 if terminal_attention > 0 {
@@ -1144,81 +1163,103 @@ fn render_sidebar_collapse_icon(color: gpui::Hsla) -> AnyElement {
     })
 }
 
-/// Renders a sleek 18×18 soft-tinted vector stack icon for each project in the sidebar.
-fn render_sidebar_stack_icon(stack: BuildSystemKind, theme: &KovaTheme) -> Div {
+fn render_sidebar_branch_icon(color: gpui::Hsla) -> AnyElement {
+    crate::dock::project_icons::vector_icon(12.0, 12.0, move |ox, oy, window| {
+        crate::dock::project_icons::stroke_segments(
+            window,
+            1.25,
+            color,
+            &[
+                &[(3.5, 2.2), (3.5, 9.8)],
+                &[(8.5, 3.2), (8.5, 5.8), (3.5, 8.0)],
+            ],
+            ox,
+            oy,
+        );
+    })
+}
+
+/// Renders a sleek 22×22 soft-tinted vector stack icon for each project in the expanded sidebar.
+fn render_sidebar_stack_icon(stack: BuildSystemKind, project_name: &str, theme: &KovaTheme) -> Div {
     let color = match stack {
         BuildSystemKind::Gradle | BuildSystemKind::Maven | BuildSystemKind::Mixed => {
-            hsla_from_rgba(theme.status().blocked_staging)
+            rgb_hex(0xF8_98_20)
         }
         BuildSystemKind::React => hsla_from_rgba(RgbaColor::rgb(0x61, 0xDA, 0xFB)),
         BuildSystemKind::Node => hsla_from_rgba(theme.status().ready_running_connected_add),
         BuildSystemKind::Flutter | BuildSystemKind::Dart => hsla_from_rgba(theme.worktree().wt4),
-        BuildSystemKind::Cargo => hsla_from_rgba(theme.worktree().wt1),
-        BuildSystemKind::Unknown => hsla_from_rgba(theme.text().secondary),
+        BuildSystemKind::Cargo => rgb_hex(0xDE_A5_84),
+        BuildSystemKind::Unknown => crate::dock::project_rail::neutral_project_accent(project_name),
     };
-    let glyph = crate::dock::project_icons::vector_icon(11.0, 11.0, move |ox, oy, window| {
+    let glyph = crate::dock::project_icons::vector_icon(13.0, 13.0, move |ox, oy, window| {
         let segs: &[&[(f32, f32)]] = match stack {
             // Coffee cup / JVM glyph
             BuildSystemKind::Gradle | BuildSystemKind::Maven | BuildSystemKind::Mixed => &[
                 &[
-                    (2.2, 4.2),
-                    (7.6, 4.2),
-                    (7.6, 7.8),
-                    (6.4, 9.2),
-                    (3.4, 9.2),
-                    (2.2, 7.8),
-                    (2.2, 4.2),
+                    (2.6, 5.0),
+                    (8.8, 5.0),
+                    (8.8, 9.2),
+                    (7.4, 10.8),
+                    (4.0, 10.8),
+                    (2.6, 9.2),
+                    (2.6, 5.0),
                 ],
-                &[(7.6, 5.0), (9.2, 5.0), (9.2, 7.0), (7.6, 7.0)],
-                &[(4.0, 2.0), (4.0, 3.0)],
-                &[(5.8, 1.8), (5.8, 3.0)],
+                &[(8.8, 6.0), (10.8, 6.0), (10.8, 8.2), (8.8, 8.2)],
+                &[(4.8, 2.2), (4.8, 3.6)],
+                &[(6.8, 2.0), (6.8, 3.6)],
             ],
             // Angle brackets </> for React / TS
             BuildSystemKind::React => &[
-                &[(3.6, 3.0), (1.4, 5.5), (3.6, 8.0)],
-                &[(7.4, 3.0), (9.6, 5.5), (7.4, 8.0)],
-                &[(6.2, 2.4), (4.8, 8.6)],
+                &[(4.2, 3.5), (1.8, 6.5), (4.2, 9.5)],
+                &[(8.8, 3.5), (11.2, 6.5), (8.8, 9.5)],
+                &[(7.4, 2.8), (5.6, 10.2)],
             ],
             // Hexagon for Node / JS
             BuildSystemKind::Node => &[&[
-                (5.5, 1.4),
-                (9.0, 3.4),
-                (9.0, 7.6),
-                (5.5, 9.6),
-                (2.0, 7.6),
-                (2.0, 3.4),
-                (5.5, 1.4),
+                (6.5, 1.8),
+                (10.6, 4.1),
+                (10.6, 8.9),
+                (6.5, 11.2),
+                (2.4, 8.9),
+                (2.4, 4.1),
+                (6.5, 1.8),
             ]],
             // Flutter wing chevrons
             BuildSystemKind::Flutter | BuildSystemKind::Dart => &[
-                &[(6.4, 1.6), (2.4, 5.6), (4.2, 7.4)],
-                &[(8.6, 4.4), (4.6, 8.4), (7.8, 9.6)],
+                &[(7.6, 2.0), (3.0, 6.6), (5.0, 8.6)],
+                &[(10.0, 5.2), (5.4, 9.8), (9.2, 11.2)],
             ],
             // Rust / Cargo crate diamond
             BuildSystemKind::Cargo => &[
-                &[(5.5, 1.6), (9.4, 3.8), (5.5, 6.0), (1.6, 3.8), (5.5, 1.6)],
-                &[(1.6, 3.8), (1.6, 7.4), (5.5, 9.6), (9.4, 7.4), (9.4, 3.8)],
-                &[(5.5, 6.0), (5.5, 9.6)],
+                &[(6.5, 2.0), (11.0, 4.5), (6.5, 7.0), (2.0, 4.5), (6.5, 2.0)],
+                &[
+                    (2.0, 4.5),
+                    (2.0, 8.7),
+                    (6.5, 11.2),
+                    (11.0, 8.7),
+                    (11.0, 4.5),
+                ],
+                &[(6.5, 7.0), (6.5, 11.2)],
             ],
-            // Generic folder glyph
+            // Crisp folder glyph for generic projects
             BuildSystemKind::Unknown => &[&[
-                (1.6, 3.0),
-                (4.4, 3.0),
-                (5.4, 4.2),
-                (9.4, 4.2),
-                (9.4, 8.6),
-                (1.6, 8.6),
-                (1.6, 3.0),
+                (2.0, 3.6),
+                (5.2, 3.6),
+                (6.4, 5.0),
+                (11.0, 5.0),
+                (11.0, 10.0),
+                (2.0, 10.0),
+                (2.0, 3.6),
             ]],
         };
-        crate::dock::project_icons::stroke_segments(window, 1.2, color, segs, ox, oy);
+        crate::dock::project_icons::stroke_segments(window, 1.3, color, segs, ox, oy);
     });
     div()
-        .w(px(18.0))
-        .h(px(18.0))
+        .w(px(22.0))
+        .h(px(22.0))
         .flex_none()
-        .rounded(px(5.0))
-        .bg(color.opacity(0.14))
+        .rounded(px(6.0))
+        .bg(color.opacity(0.15))
         .flex()
         .items_center()
         .justify_center()

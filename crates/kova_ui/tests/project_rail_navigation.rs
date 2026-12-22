@@ -30,9 +30,9 @@ use kova_ui::{KovaTheme, hsla_from_rgba};
 
 #[test]
 fn project_rail_dimensions_tiles_badges_tooltips_and_bottom_modes() {
-    assert!((PROJECT_RAIL_WIDTH_PX - 48.0).abs() < f32::EPSILON);
-    assert!((PROJECT_TILE_SIZE_PX - 28.0).abs() < f32::EPSILON);
-    assert!((LEFT_STRIPE_WIDTH_PX - 48.0).abs() < f32::EPSILON);
+    assert!((PROJECT_RAIL_WIDTH_PX - 64.0).abs() < f32::EPSILON);
+    assert!((PROJECT_TILE_SIZE_PX - 38.0).abs() < f32::EPSILON);
+    assert!((LEFT_STRIPE_WIDTH_PX - 64.0).abs() < f32::EPSILON);
     assert!((RIGHT_STRIPE_WIDTH_PX - 0.0).abs() < f32::EPSILON);
     assert!((LEFT_DOCK_DEFAULT_WIDTH_PX - 256.0).abs() < f32::EPSILON);
 
@@ -292,8 +292,8 @@ fn no_fifth_database_column_or_right_stripe_reserved() {
         .map(|(_, rect)| *rect)
         .expect("editor rect");
 
-    // Left dock starts right after outer margin (10) + 48 px rail + 8 px gap = 66 px.
-    assert!((left_rect.x - 66.0).abs() < 0.01);
+    // Left dock starts right after outer margin (10) + 64 px rail + 8 px gap = 82 px.
+    assert!((left_rect.x - 82.0).abs() < 0.01);
     assert!((left_rect.width - 256.0).abs() < 0.01);
     // Editor extends all the way to the right outer margin (1440 - 10 = 1430) with no right stripe.
     assert!(((editor_rect.x + editor_rect.width) - 1430.0).abs() < 0.01);
