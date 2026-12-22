@@ -205,6 +205,7 @@ impl WorkspaceShell {
 
         self.db_results.apply_event(event);
         if let Some((source_id, tab_title, query_id)) = standalone_table_started {
+            self.db_studio_active_source = Some(source_id.clone());
             self.db_studio_active_tab = Some(super::db_studio::DbStudioTab::TableResult(query_id));
             if self.is_database_studio_active() {
                 self.db_results.select_tab(query_id);

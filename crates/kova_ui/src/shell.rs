@@ -885,6 +885,8 @@ struct ProjectSwitchCache {
     /// Open DB table tabs in the active editor: `(path, title, query_id, was_active)`.
     db_editor_tabs: Vec<(PathBuf, String, u64, bool)>,
     db_export_menu_open: bool,
+    /// Active connection entered inside Database Studio (`None` = full-screen Connections Launcher).
+    db_studio_active_source: Option<DataSourceId>,
     /// Active tab selected inside dedicated Database Studio mode (`⌘6`).
     db_studio_active_tab: Option<db_studio::DbStudioTab>,
     /// Last non-database Code tab active before entering Database Studio, restored on `⌘1`.
@@ -1242,6 +1244,8 @@ pub struct WorkspaceShell {
     db_grid_scroll: UniformListScrollHandle,
     /// Whether the `Export ▾` popover inside `Database Results` is open.
     db_export_menu_open: bool,
+    /// Active connection entered inside Database Studio (`None` = full-screen Connections Launcher).
+    db_studio_active_source: Option<DataSourceId>,
     /// Active tab selected inside dedicated Database Studio mode (`⌘6`).
     db_studio_active_tab: Option<db_studio::DbStudioTab>,
     /// Last non-database Code tab active before entering Database Studio, restored on `⌘1`.
@@ -1521,6 +1525,7 @@ impl WorkspaceShell {
             db_results: DatabaseResultsModel::new(),
             db_grid_scroll: UniformListScrollHandle::new(),
             db_export_menu_open: false,
+            db_studio_active_source: None,
             db_studio_active_tab: None,
             last_code_tab_id: None,
             query_consoles: HashMap::new(),
@@ -10896,7 +10901,9 @@ impl WorkspaceShell {
         let terminal_maximized = self.terminal_panel_state.mode() == TerminalPanelMode::Maximized;
         let editor_maximized = self.editor_maximized && !terminal_maximized;
         if self.is_database_studio_active() {
-            if let Some(left) = self.render_left_dock(p, cx) {
+            if self.db_studio_active_source.is_some()
+                && let Some(left) = self.render_left_dock(p, cx)
+            {
                 row = row.child(left).child(Self::splitter(
                     "left-splitter",
                     true,

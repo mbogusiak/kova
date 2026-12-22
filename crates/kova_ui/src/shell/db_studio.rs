@@ -21,7 +21,7 @@ use super::{ISLAND_RADIUS_PX, Palette, WorkspaceShell, render_small_close_icon};
 use crate::controls::ControlPalette;
 use crate::database::console::{render_console_header, render_env_badge};
 use crate::database::explorer::{render_engine_icon, render_header_database_icon};
-use crate::database::{ConnectionStatus, DataSourceId, DatabaseCommand, RefreshScope};
+use crate::database::{ConnectionStatus, DataSourceId, DatabaseCommand, LoadState, RefreshScope};
 use crate::dock::{DockToolId, FocusedRegion, PaneId, TabId};
 use crate::document::StatusKind;
 use crate::theme::{KovaTheme, hsla_from_rgba};
@@ -269,7 +269,49 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    /// Enters a specific data source inside Database Studio, automatically connecting if needed.
+    pub(super) fn enter_db_studio_source(
+        &mut self,
+        source_id: DataSourceId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let already_connected = self.db_explorer.source_entry(&source_id).is_some_and(|e| {
+            matches!(
+                e.summary.status,
+                ConnectionStatus::Connected { .. } | ConnectionStatus::Connecting
+            )
+        });
+        self.db_studio_active_source = Some(source_id.clone());
+        if !already_connected {
+            self.dispatch_database_command(
+                DatabaseCommand::Refresh {
+                    source_id,
+                    scope: RefreshScope::Source,
+                },
+                window,
+                cx,
+            );
+            self.set_notice(
+                StatusKind::Info,
+                "Connecting to data source…".to_owned(),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Leaves the active connection and returns to the full-screen Connections Launcher.
+    pub(super) fn leave_db_studio_source(&mut self, cx: &mut Context<'_, Self>) {
+        self.db_studio_active_source = None;
+        cx.notify();
+    }
+
     fn open_new_studio_console(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if let Some(source_id) = self.db_studio_active_source.clone() {
+            let _ = self.open_query_console(source_id, None, window, cx);
+            return;
+        }
         if let Some(cmd) = self.db_explorer.open_console_command() {
             self.dispatch_database_command(cmd, window, cx);
             return;
@@ -281,14 +323,19 @@ impl WorkspaceShell {
             .next()
             .map(|entry| entry.summary.config.id.clone());
         if let Some(source_id) = first_source {
+            self.db_studio_active_source = Some(source_id.clone());
             let _ = self.open_query_console(source_id, None, window, cx);
         } else {
             self.open_add_data_source_modal(None, window, cx);
         }
     }
 
-    /// Renders the dedicated full-focus **Database Studio** main island occupying the entire
-    /// workspace to the right of Database Explorer.
+    /// Renders the dedicated full-focus **Database Studio** main island.
+    ///
+    /// - When no connection has been entered yet (`db_studio_active_source == None`): renders the
+    ///   full-screen **Connections Launcher** (no redundant left sidebar; double-click to enter).
+    /// - Once a connection is entered: renders the Studio tab bar (with `← Connections`), active
+    ///   table Data Grid or SQL Console split, or the connection's Quick-Start view.
     pub(super) fn render_database_studio_island(
         &self,
         p: Palette,
@@ -296,6 +343,25 @@ impl WorkspaceShell {
     ) -> Stateful<Div> {
         let theme = cx.global::<KovaTheme>();
         let editor_bg = hsla_from_rgba(theme.surfaces().editor);
+
+        if self.db_studio_active_source.is_none() {
+            return div()
+                .id("database-studio-island")
+                .flex_1()
+                .size_full()
+                .min_w(px(320.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .rounded(px(ISLAND_RADIUS_PX))
+                .bg(editor_bg)
+                .border_1()
+                .border_color(p.border_island)
+                .flex()
+                .flex_col()
+                .child(self.render_database_launcher_top_bar(p, cx))
+                .child(self.render_database_studio_home(p, cx));
+        }
+
         let active_tab = self.resolved_db_studio_active_tab();
         let tab_bar = self.render_database_studio_tab_bar(active_tab.as_ref(), p, cx);
         let body: AnyElement = match active_tab {
@@ -305,7 +371,9 @@ impl WorkspaceShell {
             Some(DbStudioTab::Console(console_path)) => {
                 self.render_database_studio_console(&console_path, p, cx)
             }
-            None => self.render_database_studio_home(p, cx).into_any_element(),
+            None => self
+                .render_active_connection_quickstart(p, cx)
+                .into_any_element(),
         };
 
         div()
@@ -323,6 +391,87 @@ impl WorkspaceShell {
             .flex_col()
             .child(tab_bar)
             .child(body)
+    }
+
+    fn render_database_launcher_top_bar(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
+        let _ = self;
+        div()
+            .h(px(38.0))
+            .w_full()
+            .flex_none()
+            .px(px(14.0))
+            .bg(p.island)
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(render_header_database_icon(p.tab_indicator))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("Database Studio"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("db-launcher-add-source")
+                            .h(px(24.0))
+                            .px(px(10.0))
+                            .rounded(px(5.0))
+                            .bg(p.hover)
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.active))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.open_add_data_source_modal(None, window, cx);
+                            }))
+                            .child("+ Add Connection"),
+                    )
+                    .child(
+                        div()
+                            .id("db-launcher-back-to-code")
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.0))
+                            .text_color(p.text_secondary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.return_to_code_workspace(window, cx);
+                            }))
+                            .child("← Code")
+                            .child(
+                                div()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_muted)
+                                    .child("⌘1"),
+                            ),
+                    ),
+            )
     }
 
     #[allow(
@@ -545,6 +694,33 @@ impl WorkspaceShell {
                     ),
             );
 
+        let back_to_connections = div()
+            .flex_none()
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .border_r_1()
+            .border_color(p.border_subtle)
+            .child(
+                div()
+                    .id("db-studio-back-connections")
+                    .h(px(24.0))
+                    .px(px(7.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(p.text_secondary)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.leave_db_studio_source(cx);
+                    }))
+                    .child("← Connections"),
+            );
+
         div()
             .h(px(36.0))
             .w_full()
@@ -555,6 +731,7 @@ impl WorkspaceShell {
             .flex()
             .items_center()
             .justify_between()
+            .child(back_to_connections)
             .child(tabs_strip)
             .child(controls)
     }
@@ -647,11 +824,10 @@ impl WorkspaceShell {
         let cp = ControlPalette::from_theme(theme);
         let sources = self.db_explorer.visible_sources();
 
-        let mut source_cards = div().w(px(560.0)).flex().flex_col().gap(px(8.0));
+        let mut source_cards = div().w(px(640.0)).flex().flex_col().gap(px(10.0));
         for (idx, entry) in sources.iter().enumerate() {
             let cfg = &entry.summary.config;
             let status = &entry.summary.status;
-            let is_connected = matches!(status, ConnectionStatus::Connected { .. });
             let is_connecting = matches!(status, ConnectionStatus::Connecting);
             let dot_color = match status {
                 ConnectionStatus::Connected { .. } => p.run_icon,
@@ -663,7 +839,7 @@ impl WorkspaceShell {
                 ConnectionStatus::Connected { .. } => "Connected",
                 ConnectionStatus::Connecting => "Connecting…",
                 ConnectionStatus::Error(_) => "Error",
-                ConnectionStatus::Disconnected => "Disconnected",
+                ConnectionStatus::Disconnected => "Saved",
             };
             let subtitle = cfg.file_path.as_ref().map_or_else(
                 || {
@@ -679,81 +855,63 @@ impl WorkspaceShell {
                 },
                 |fp| fp.display().to_string(),
             );
-            let source_id_connect = cfg.id.clone();
-            let source_id_sql = cfg.id.clone();
+            let source_id_open = cfg.id.clone();
+            let source_id_edit = cfg.id.clone();
             let env_badge = render_env_badge(cfg.environment, &cp);
 
-            let action_btn = if is_connected {
-                div()
-                    .id(("db-home-new-sql", idx))
-                    .h(px(26.0))
-                    .px(px(10.0))
-                    .rounded(px(6.0))
-                    .bg(p.active)
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text_primary)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(p.hover))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let _ = this.open_query_console(source_id_sql.clone(), None, window, cx);
-                    }))
-                    .child("New SQL")
-            } else {
-                div()
-                    .id(("db-home-connect", idx))
-                    .h(px(26.0))
-                    .px(px(12.0))
-                    .rounded(px(6.0))
-                    .bg(cp.primary.subtle_bg)
-                    .border_1()
-                    .border_color(cp.primary.border.opacity(0.5))
-                    .flex()
-                    .items_center()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(cp.primary.subtle_fg)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(p.active).text_color(p.text_primary))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.dispatch_database_command(
-                            DatabaseCommand::Refresh {
-                                source_id: source_id_connect.clone(),
-                                scope: RefreshScope::Source,
-                            },
-                            window,
-                            cx,
-                        );
-                        this.set_notice(
-                            StatusKind::Info,
-                            "Connecting to data source…".to_owned(),
-                            cx,
-                        );
-                        cx.notify();
-                    }))
-                    .child(if is_connecting {
-                        "Connecting…"
-                    } else {
-                        "Connect"
-                    })
-            };
+            let edit_btn = div()
+                .id(("db-home-edit", idx))
+                .h(px(28.0))
+                .px(px(9.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .text_size(px(11.5))
+                .text_color(p.text_muted)
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.open_add_data_source_modal(Some(&source_id_edit), window, cx);
+                }))
+                .child("Edit");
 
-            let card_connect_id = cfg.id.clone();
+            let open_btn = div()
+                .id(("db-home-open", idx))
+                .h(px(28.0))
+                .px(px(12.0))
+                .rounded(px(6.0))
+                .bg(cp.primary.subtle_bg)
+                .border_1()
+                .border_color(cp.primary.border.opacity(0.45))
+                .flex()
+                .items_center()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(cp.primary.subtle_fg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.active).text_color(p.text_primary))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.enter_db_studio_source(source_id_open.clone(), window, cx);
+                }))
+                .child(if is_connecting {
+                    "Opening…"
+                } else {
+                    "Open →"
+                });
+
+            let card_enter_id = cfg.id.clone();
             let card = div()
                 .id(("db-studio-source-card", idx))
                 .w_full()
-                .px(px(14.0))
-                .py(px(11.0))
+                .px(px(16.0))
+                .py(px(13.0))
                 .rounded(px(10.0))
                 .bg(p.island)
                 .border_1()
                 .border_color(p.border_island)
-                .hover(move |s| s.border_color(p.border_strong()))
+                .hover(move |s| s.bg(p.hover).border_color(p.border_strong()))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -762,16 +920,8 @@ impl WorkspaceShell {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        if event.click_count >= 2 && !is_connected {
-                            this.dispatch_database_command(
-                                DatabaseCommand::Refresh {
-                                    source_id: card_connect_id.clone(),
-                                    scope: RefreshScope::Source,
-                                },
-                                window,
-                                cx,
-                            );
-                            cx.notify();
+                        if event.click_count >= 2 {
+                            this.enter_db_studio_source(card_enter_id.clone(), window, cx);
                         }
                     }),
                 )
@@ -781,7 +931,7 @@ impl WorkspaceShell {
                         .min_w(px(0.0))
                         .flex()
                         .items_center()
-                        .gap(px(10.0))
+                        .gap(px(12.0))
                         .child(render_engine_icon(cfg.engine, theme))
                         .child(
                             div()
@@ -797,7 +947,7 @@ impl WorkspaceShell {
                                         .gap(px(6.0))
                                         .child(
                                             div()
-                                                .text_size(px(13.0))
+                                                .text_size(px(13.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(p.text_primary)
                                                 .child(cfg.effective_name()),
@@ -821,9 +971,10 @@ impl WorkspaceShell {
                         .flex_none()
                         .flex()
                         .items_center()
-                        .gap(px(10.0))
+                        .gap(px(8.0))
                         .child(
                             div()
+                                .pr(px(4.0))
                                 .flex()
                                 .items_center()
                                 .gap(px(5.0))
@@ -835,7 +986,8 @@ impl WorkspaceShell {
                                         .child(status_text),
                                 ),
                         )
-                        .child(action_btn),
+                        .child(edit_btn)
+                        .child(open_btn),
                 );
             source_cards = source_cards.child(card);
         }
@@ -922,7 +1074,7 @@ impl WorkspaceShell {
                             .child("Database Studio"),
                     )
                     .child(div().text_size(px(12.5)).text_color(p.text_muted).child(
-                        "Connect to a data source, open tables on the left, or run SQL queries.",
+                        "Double-click a saved connection to enter it, or add a new data source.",
                     )),
             );
 
@@ -939,6 +1091,127 @@ impl WorkspaceShell {
                 .child(shortcut_hint("Back to Code", "⌘1"))
                 .child(shortcut_hint("Run SQL", "⌘↵"))
                 .child(shortcut_hint("Toggle Studio", "⌘6")),
+        )
+    }
+
+    /// Empty-tab quick-start view shown after entering a connection before opening a table/SQL tab.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "renders the entered connection title, discovered table quick-open chips, and New SQL Console button"
+    )]
+    fn render_active_connection_quickstart(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
+        let Some(source_id) = self.db_studio_active_source.clone() else {
+            return self.render_database_studio_home(p, cx);
+        };
+        let source_name = self.db_explorer.source_entry(&source_id).map_or_else(
+            || source_id.0.clone(),
+            |e| e.summary.config.effective_name(),
+        );
+
+        let mut tables_row = div()
+            .max_w(px(620.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0));
+        let mut table_count = 0usize;
+        for schema in self.db_explorer.schemas_for(&source_id) {
+            if let LoadState::Loaded(objects) = &schema.objects_state {
+                for tbl in objects.tables.iter().take(12) {
+                    let sid = source_id.clone();
+                    let schema_name = schema.name.clone();
+                    let tbl_name = tbl.name.clone();
+                    let label = format!("{schema_name}.{tbl_name}");
+                    let idx = table_count;
+                    table_count += 1;
+                    tables_row = tables_row.child(
+                        div()
+                            .id(("db-studio-quick-table", idx))
+                            .h(px(30.0))
+                            .px(px(11.0))
+                            .rounded(px(7.0))
+                            .bg(p.island)
+                            .border_1()
+                            .border_color(p.border_island)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(12.0))
+                            .text_color(p.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.hover).border_color(p.border_strong()))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.dispatch_database_command(
+                                    DatabaseCommand::JumpToData {
+                                        source_id: sid.clone(),
+                                        schema: Some(schema_name.clone()),
+                                        table: tbl_name.clone(),
+                                        limit: 100,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(render_studio_table_icon(p.tab_indicator))
+                            .child(label),
+                    );
+                }
+            }
+        }
+
+        let sql_source = source_id;
+        let mut quick = div()
+            .flex_1()
+            .size_full()
+            .px(px(32.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(16.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(15.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(source_name),
+                    )
+                    .child(div().text_size(px(12.0)).text_color(p.text_muted).child(
+                        "Pick a table below or from the left explorer, or open a SQL Console.",
+                    )),
+            );
+        if table_count > 0 {
+            quick = quick.child(tables_row);
+        }
+        quick.child(
+            div()
+                .id("db-studio-quick-new-sql")
+                .h(px(32.0))
+                .px(px(14.0))
+                .rounded(px(7.0))
+                .bg(p.active)
+                .border_1()
+                .border_color(p.border_strong())
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_primary)
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.hover))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    let _ = this.open_query_console(sql_source.clone(), None, window, cx);
+                }))
+                .child(render_studio_console_icon(p.run_icon))
+                .child("New SQL Console"),
         )
     }
 }

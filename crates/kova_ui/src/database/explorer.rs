@@ -2300,6 +2300,19 @@ fn render_send_ddl_icon(color: Hsla) -> AnyElement {
     })
 }
 
+/// Compacts verbose database server version banners (e.g. `"PostgreSQL 16.16 on aarch64-unknown…"`)
+/// into a short version token (`"16.16"`) so connection names stay readable in narrow trees.
+fn compact_server_version(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(tok) = trimmed
+        .split_whitespace()
+        .find(|part| part.chars().next().is_some_and(|c| c.is_ascii_digit()))
+    {
+        return tok.trim_end_matches([',', ';']).to_owned();
+    }
+    trimmed.chars().take(12).collect()
+}
+
 /// Compacts verbose SQL type names so column names always remain readable in narrow trees.
 fn compact_sql_type(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -3007,13 +3020,16 @@ fn render_db_row_content(
                     colors.subtle_fg,
                 ));
             } else if let Some(ver) = server_version {
-                inner = inner.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(10.5))
-                        .text_color(p.text_muted)
-                        .child(ver.clone()),
-                );
+                let short_ver = compact_server_version(ver);
+                if !short_ver.is_empty() {
+                    inner = inner.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.0))
+                            .text_color(p.text_muted)
+                            .child(short_ver),
+                    );
+                }
             }
             inner
         }
