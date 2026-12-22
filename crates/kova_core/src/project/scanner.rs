@@ -35,9 +35,32 @@ const HEAVY_IGNORED_DIRS: &[&str] = &[
     ".cache",
     "__pycache__",
     ".venv",
+    "venv",
     ".dart_tool",
     "Pods",
+    ".idea",
+    "out",
+    "logs",
+    "tmp",
+    ".mvn",
+    "coverage",
+    ".nyc_output",
+    "DerivedData",
+    "vendor",
+    "bower_components",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".parcel-cache",
+    ".vite",
+    ".svelte-kit",
+    ".angular",
+    ".kova",
 ];
+
+/// Hard cap on entries collected under any single top-level gitignored directory so an
+/// unexpectedly large ignored folder can never stall project opening.
+const MAX_ENTRIES_PER_IGNORED_ROOT: usize = 2_000;
 
 /// Options controlling `.gitignore` handling, symlink traversal, and safety limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -431,8 +454,9 @@ struct IgnoreTracker {
     project_root: PathBuf,
     dir_rules: HashMap<PathBuf, Vec<Gitignore>>,
     exclude_rule: Option<Gitignore>,
-    /// Maps ignored directory paths to `(depth_inside_ignored, optional_depth_inside_heavy_dir)`.
-    ignored_dirs: HashMap<PathBuf, (usize, Option<usize>)>,
+    /// Maps ignored directory paths to `(depth_inside_ignored, optional_depth_inside_heavy_dir, root_id)`.
+    ignored_dirs: HashMap<PathBuf, (usize, Option<usize>, usize)>,
+    ignored_root_counts: Vec<usize>,
     ignored_paths: HashSet<PathBuf>,
 }
 
@@ -454,6 +478,7 @@ impl IgnoreTracker {
             dir_rules: HashMap::new(),
             exclude_rule,
             ignored_dirs: HashMap::new(),
+            ignored_root_counts: Vec::new(),
             ignored_paths: HashSet::new(),
         }
     }
@@ -533,17 +558,19 @@ impl IgnoreTracker {
         let parent_entry = abs_path
             .parent()
             .and_then(|parent| self.ignored_dirs.get(parent).copied());
-        let ignored_depth = if let Some((depth, _)) = parent_entry {
-            Some(depth + 1)
+        let ignored_state = if let Some((depth, heavy_depth, root_id)) = parent_entry {
+            Some((depth + 1, heavy_depth.map(|hd| hd + 1), root_id))
         } else if self.is_ignored(abs_path, is_dir) {
-            Some(0)
+            let root_id = self.ignored_root_counts.len();
+            self.ignored_root_counts.push(0);
+            Some((0, None, root_id))
         } else {
             None
         };
 
-        if let Some(depth) = ignored_depth {
-            let heavy_depth = match parent_entry.and_then(|(_, hd)| hd) {
-                Some(hd) => Some(hd + 1),
+        if let Some((depth, inherited_heavy, root_id)) = ignored_state {
+            let heavy_depth = match inherited_heavy {
+                Some(hd) => Some(hd),
                 None if is_dir && is_heavy_ignored_dir_name(abs_path) => Some(0),
                 None => None,
             };
@@ -552,10 +579,16 @@ impl IgnoreTracker {
             {
                 return false;
             }
+            if let Some(count) = self.ignored_root_counts.get_mut(root_id) {
+                if *count >= MAX_ENTRIES_PER_IGNORED_ROOT {
+                    return false;
+                }
+                *count += 1;
+            }
             self.ignored_paths.insert(abs_path.to_path_buf());
             if is_dir {
                 self.ignored_dirs
-                    .insert(abs_path.to_path_buf(), (depth, heavy_depth));
+                    .insert(abs_path.to_path_buf(), (depth, heavy_depth, root_id));
             }
         }
         true
@@ -566,6 +599,33 @@ fn is_heavy_ignored_dir_name(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| HEAVY_IGNORED_DIRS.contains(&name))
+}
+
+/// Returns `true` for entries located *inside* nested Git worktree containers
+/// (`.worktrees/*`, `.claude/worktrees/*`, `.kova/worktrees/*`).
+///
+/// The container folder itself stays visible in the tree, while recursing into dozens of
+/// full repository checkouts is skipped so project opening stays instantaneous.
+fn is_inside_nested_worktree_container(rel_path: &Path) -> bool {
+    let mut prev: Option<&str> = None;
+    let mut comps = rel_path.components().peekable();
+    while let Some(comp) = comps.next() {
+        let has_more = comps.peek().is_some();
+        if !has_more {
+            break;
+        }
+        let Some(name) = comp.as_os_str().to_str() else {
+            prev = None;
+            continue;
+        };
+        if name == ".worktrees"
+            || (name == "worktrees" && matches!(prev, Some(".claude" | ".kova")))
+        {
+            return true;
+        }
+        prev = Some(name);
+    }
+    false
 }
 
 fn collect_walk_entries(
@@ -592,6 +652,10 @@ fn build_walk_builder(scan_root: &Path, options: &ProjectScanOptions) -> WalkBui
     builder
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "single directory walker configuring ignore tracking, symlink bounds, and worktree container pruning"
+)]
 fn collect_walk_entries_with_seed(
     project_root: &Path,
     scan_root: &Path,
@@ -613,9 +677,11 @@ fn collect_walk_entries_with_seed(
         let mut tracker = IgnoreTracker::new(project_root);
         if let Some(depth) = seed_ignored_depth {
             let heavy_seed = is_heavy_ignored_dir_name(scan_root).then_some(0);
+            let root_id = tracker.ignored_root_counts.len();
+            tracker.ignored_root_counts.push(0);
             tracker
                 .ignored_dirs
-                .insert(scan_root.to_path_buf(), (depth, heavy_seed));
+                .insert(scan_root.to_path_buf(), (depth, heavy_seed, root_id));
         }
         Some(Arc::new(Mutex::new(tracker)))
     } else {
@@ -631,16 +697,19 @@ fn collect_walk_entries_with_seed(
         if skip_git_dir && file_name == ".git" {
             return false;
         }
+        let rel_path = entry.path().strip_prefix(&filter_root).ok();
+        if rel_path.is_some_and(is_inside_nested_worktree_container) {
+            return false;
+        }
         if symlink_following
             && !symlink_entry_is_allowed(entry.path(), &filter_root, &allowed_symlink_roots)
         {
             return false;
         }
-        if !extra_excludes.is_empty() {
-            let rel_path = entry.path().strip_prefix(&filter_root).ok();
-            if matches_extra_excludes(file_name, rel_path, &extra_excludes) {
-                return false;
-            }
+        if !extra_excludes.is_empty()
+            && matches_extra_excludes(file_name, rel_path, &extra_excludes)
+        {
+            return false;
         }
         if let Some(tracker) = &filter_tracker {
             let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
@@ -1264,6 +1333,55 @@ mod tests {
                 "raw/CX-Desk-Demo/repo/node_modules/pkg/a/b/deep.js"
             ))
             .is_none()
+        );
+    }
+
+    #[test]
+    fn nested_worktree_containers_do_not_recurse_into_duplicate_checkouts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join(".worktrees/feat-a/src")).expect("worktrees");
+        std::fs::write(
+            dir.path().join(".worktrees/feat-a/src/Dup.java"),
+            "class Dup {}",
+        )
+        .expect("dup");
+        std::fs::create_dir_all(dir.path().join(".claude/worktrees/wt-1/src"))
+            .expect("claude worktrees");
+        std::fs::write(
+            dir.path().join(".claude/worktrees/wt-1/src/Dup2.java"),
+            "class Dup2 {}",
+        )
+        .expect("dup2");
+        std::fs::create_dir_all(dir.path().join(".claude/skills/my-skill")).expect("skills");
+        std::fs::write(
+            dir.path().join(".claude/skills/my-skill/SKILL.md"),
+            "# skill",
+        )
+        .expect("skill");
+
+        let opts = ProjectScanOptions {
+            include_git_ignored: true,
+            ignored_max_depth: 16,
+            ..ProjectScanOptions::default()
+        };
+        let tree = scan_project(dir.path(), &opts).expect("scan");
+
+        assert!(tree.find_by_rel_path(Path::new(".worktrees")).is_some());
+        assert!(
+            tree.find_by_rel_path(Path::new(".worktrees/feat-a"))
+                .is_none()
+        );
+        assert!(
+            tree.find_by_rel_path(Path::new(".claude/worktrees"))
+                .is_some()
+        );
+        assert!(
+            tree.find_by_rel_path(Path::new(".claude/worktrees/wt-1"))
+                .is_none()
+        );
+        assert!(
+            tree.find_by_rel_path(Path::new(".claude/skills/my-skill/SKILL.md"))
+                .is_some()
         );
     }
 }

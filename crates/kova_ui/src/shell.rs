@@ -1795,6 +1795,14 @@ impl WorkspaceShell {
         let Some(root) = self.project.root_owned() else {
             return;
         };
+        if silent
+            && matches!(
+                self.project.phase(),
+                kova_core::project::ProjectPhase::Loading
+            )
+        {
+            return;
+        }
         self.ensure_project_fs_watcher(&root, cx);
         let generation = if silent {
             self.project.generation()
