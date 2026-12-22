@@ -48,7 +48,7 @@ fn rejects_incomplete_unknown_and_invalid_toml_themes() {
     ));
 
     // Malformed hex value
-    let bad_hex = dark_toml.replace("#111215", "#ZZZZZZ");
+    let bad_hex = dark_toml.replace("#0E1014", "#ZZZZZZ");
     assert!(matches!(
         AetherTheme::from_toml_str(&bad_hex),
         Err(ThemeLoadError::Parse(_))
@@ -72,19 +72,19 @@ fn darcula_islands_tokens_match_the_product_contract() {
     assert_eq!(WORKTREE_ID_LINE_WIDTH_PX, 2);
     let hex = |color: kova_theme::RgbaColor| color.to_hex_string();
 
-    assert_eq!(hex(t.surfaces.canvas), "#111215");
-    assert_eq!(hex(t.surfaces.input), "#16171A");
-    assert_eq!(hex(t.surfaces.editor), "#1E1F22");
-    assert_eq!(hex(t.surfaces.island), "#232529");
-    assert_eq!(hex(t.surfaces.elevated), "#2B2D30");
-    assert_eq!(hex(t.borders.island), "#2D3036");
-    assert_eq!(hex(t.borders.strong), "#393B40");
-    assert_eq!(hex(t.text.primary), "#DFE1E5");
-    assert_eq!(hex(t.text.secondary), "#9DA0A8");
-    assert_eq!(hex(t.text.muted), "#6F737A");
-    assert_eq!(hex(t.text.informational), "#9DA0A8");
-    assert_eq!(hex(t.borders.input), "#393B40");
-    assert_eq!(hex(t.borders.accessible_control), "#6F737A");
+    assert_eq!(hex(t.surfaces.canvas), "#0E1014");
+    assert_eq!(hex(t.surfaces.input), "#121418");
+    assert_eq!(hex(t.surfaces.editor), "#1A1C22");
+    assert_eq!(hex(t.surfaces.island), "#16181D");
+    assert_eq!(hex(t.surfaces.elevated), "#22252D");
+    assert_eq!(hex(t.borders.island), "#252830");
+    assert_eq!(hex(t.borders.strong), "#343844");
+    assert_eq!(hex(t.text.primary), "#E4E6EB");
+    assert_eq!(hex(t.text.secondary), "#A0A6B2");
+    assert_eq!(hex(t.text.muted), "#707784");
+    assert_eq!(hex(t.text.informational), "#9AA2B0");
+    assert_eq!(hex(t.borders.input), "#313540");
+    assert_eq!(hex(t.borders.accessible_control), "#707784");
 
     assert_eq!(hex(t.worktree.main), "#64748B");
     assert_eq!(hex(t.worktree.wt1), "#6366F1");
@@ -171,8 +171,8 @@ fn status_tokens_drive_error_breakpoint_and_change_markers_in_every_preset() {
 fn themes_without_new_optional_semantic_tables_remain_loadable() {
     let legacy_source = BuiltinTheme::KovaIslandsDark
         .toml_source()
-        .replace("informational = \"#9DA0A8\"\n", "")
-        .replace("accessible_control = \"#6F737A\"\n", "");
+        .replace("informational = \"#9AA2B0\"\n", "")
+        .replace("accessible_control = \"#707784\"\n", "");
     let legacy = legacy_source
         .split("\n[status]")
         .next()

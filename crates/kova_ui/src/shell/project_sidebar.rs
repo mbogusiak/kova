@@ -257,7 +257,7 @@ impl WorkspaceShell {
                                 this.project_rail.toggle_sidebar_collapsed();
                                 cx.notify();
                             }))
-                            .child("«"),
+                            .child(render_sidebar_collapse_icon(p.text_muted)),
                     ),
             )
     }
@@ -289,7 +289,7 @@ impl WorkspaceShell {
         } else {
             entry.status.badge_color(theme)
         };
-        let (stack_badge, stack_color) = sidebar_stack_badge(entry.stack, theme);
+        let stack_icon = render_sidebar_stack_icon(entry.stack, theme);
         let tooltip_entry = entry.clone();
         let root_for_chevron = entry.root.clone();
         let root_for_click = entry.root.clone();
@@ -300,13 +300,11 @@ impl WorkspaceShell {
             .w(px(16.0))
             .h(px(20.0))
             .flex_none()
-            .rounded(px(3.0))
+            .rounded(px(4.0))
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(10.0))
-            .text_color(p.text_muted)
-            .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
+            .hover(move |s| s.bg(p.hover))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -321,24 +319,24 @@ impl WorkspaceShell {
                     cx.notify();
                 }),
             )
-            .child(if is_expanded { "▾" } else { "▸" });
+            .child(render_sidebar_chevron_icon(is_expanded, p.text_muted));
 
         let mut header_row = div()
             .id(("project-sidebar-row", idx))
             .relative()
             .w_full()
             .h(px(28.0))
-            .px(px(4.0))
-            .rounded(px(5.0))
+            .px(px(5.0))
+            .rounded(px(6.0))
             .bg(if is_active {
                 p.active
             } else {
-                hsla_from_rgba(theme.surfaces().canvas)
+                gpui::transparent_black()
             })
             .hover(move |s| s.bg(p.hover))
             .flex()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(6.0))
             .cursor_pointer()
             .tooltip(move |_window, cx| {
                 let tip = ProjectRailTooltip::new(&tooltip_entry, cx.global::<KovaTheme>());
@@ -371,32 +369,20 @@ impl WorkspaceShell {
                     div()
                         .absolute()
                         .left(px(0.0))
-                        .top(px(5.0))
+                        .top(px(6.0))
                         .w(px(2.0))
-                        .h(px(18.0))
+                        .h(px(16.0))
                         .rounded_r(px(1.0))
-                        .bg(rgb_hex(0xFF_FF_FF)),
+                        .bg(p.tab_indicator),
                 )
             })
             .child(chevron)
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(4.0))
-                    .py(px(1.0))
-                    .rounded(px(3.0))
-                    .bg(rgb_hex(0x1A_1C_20))
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .text_size(px(9.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(stack_color)
-                    .child(stack_badge),
-            )
+            .child(stack_icon)
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
+                    .pr(px(6.0))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
@@ -418,6 +404,7 @@ impl WorkspaceShell {
             header_row = header_row.child(
                 div()
                     .flex_none()
+                    .mr(px(2.0))
                     .px(px(4.0))
                     .h(px(15.0))
                     .rounded(px(7.0))
@@ -427,13 +414,14 @@ impl WorkspaceShell {
                     .justify_center()
                     .text_size(px(9.0))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb_hex(0x11_12_15))
+                    .text_color(rgb_hex(0x0E_10_14))
                     .child(blocked_count.to_string()),
             );
         } else {
             header_row = header_row.child(
                 div()
                     .flex_none()
+                    .mr(px(2.0))
                     .w(px(6.0))
                     .h(px(6.0))
                     .rounded(px(3.0))
@@ -1044,17 +1032,18 @@ impl WorkspaceShell {
                 .child(label)
         };
 
+        let elevated = hsla_from_rgba(cx.global::<KovaTheme>().surfaces().elevated);
         let mut popup = div()
             .id("sidebar-worktree-context-menu")
             .absolute()
             .left(px(left))
             .top(px(top))
-            .min_w(px(192.0))
-            .p(px(4.0))
-            .rounded(px(6.0))
-            .bg(p.island)
+            .min_w(px(196.0))
+            .p(px(5.0))
+            .rounded(px(10.0))
+            .bg(elevated)
             .border_1()
-            .border_color(p.border_island)
+            .border_color(p.border_strong())
             .shadow_lg()
             .flex()
             .flex_col()
@@ -1148,20 +1137,110 @@ impl WorkspaceShell {
     }
 }
 
-fn sidebar_stack_badge(stack: BuildSystemKind, theme: &KovaTheme) -> (&'static str, gpui::Hsla) {
-    match stack {
+fn render_sidebar_chevron_icon(expanded: bool, color: gpui::Hsla) -> AnyElement {
+    crate::dock::project_icons::vector_icon(10.0, 10.0, move |ox, oy, window| {
+        let pts: &[(f32, f32)] = if expanded {
+            &[(2.2, 3.6), (5.0, 6.6), (7.8, 3.6)]
+        } else {
+            &[(3.6, 2.2), (6.6, 5.0), (3.6, 7.8)]
+        };
+        crate::dock::project_icons::stroke_segments(window, 1.3, color, &[pts], ox, oy);
+    })
+}
+
+fn render_sidebar_collapse_icon(color: gpui::Hsla) -> AnyElement {
+    crate::dock::project_icons::vector_icon(12.0, 12.0, move |ox, oy, window| {
+        crate::dock::project_icons::stroke_segments(
+            window,
+            1.3,
+            color,
+            &[
+                &[(6.0, 3.0), (3.2, 6.0), (6.0, 9.0)],
+                &[(9.2, 3.0), (6.4, 6.0), (9.2, 9.0)],
+            ],
+            ox,
+            oy,
+        );
+    })
+}
+
+/// Renders a sleek 18×18 soft-tinted vector stack icon for each project in the sidebar.
+fn render_sidebar_stack_icon(stack: BuildSystemKind, theme: &KovaTheme) -> Div {
+    let color = match stack {
         BuildSystemKind::Gradle | BuildSystemKind::Maven | BuildSystemKind::Mixed => {
-            ("JVM", hsla_from_rgba(theme.status().blocked_staging))
+            hsla_from_rgba(theme.status().blocked_staging)
         }
-        BuildSystemKind::React => ("TS", hsla_from_rgba(RgbaColor::rgb(0x61, 0xDA, 0xFB))),
-        BuildSystemKind::Node => (
-            "JS",
-            hsla_from_rgba(theme.status().ready_running_connected_add),
-        ),
-        BuildSystemKind::Flutter | BuildSystemKind::Dart => {
-            ("FLT", hsla_from_rgba(theme.worktree().wt4))
-        }
-        BuildSystemKind::Cargo => ("RS", hsla_from_rgba(theme.worktree().wt1)),
-        BuildSystemKind::Unknown => ("PRJ", hsla_from_rgba(theme.text().secondary)),
-    }
+        BuildSystemKind::React => hsla_from_rgba(RgbaColor::rgb(0x61, 0xDA, 0xFB)),
+        BuildSystemKind::Node => hsla_from_rgba(theme.status().ready_running_connected_add),
+        BuildSystemKind::Flutter | BuildSystemKind::Dart => hsla_from_rgba(theme.worktree().wt4),
+        BuildSystemKind::Cargo => hsla_from_rgba(theme.worktree().wt1),
+        BuildSystemKind::Unknown => hsla_from_rgba(theme.text().secondary),
+    };
+    let glyph = crate::dock::project_icons::vector_icon(11.0, 11.0, move |ox, oy, window| {
+        let segs: &[&[(f32, f32)]] = match stack {
+            // Coffee cup / JVM glyph
+            BuildSystemKind::Gradle | BuildSystemKind::Maven | BuildSystemKind::Mixed => &[
+                &[
+                    (2.2, 4.2),
+                    (7.6, 4.2),
+                    (7.6, 7.8),
+                    (6.4, 9.2),
+                    (3.4, 9.2),
+                    (2.2, 7.8),
+                    (2.2, 4.2),
+                ],
+                &[(7.6, 5.0), (9.2, 5.0), (9.2, 7.0), (7.6, 7.0)],
+                &[(4.0, 2.0), (4.0, 3.0)],
+                &[(5.8, 1.8), (5.8, 3.0)],
+            ],
+            // Angle brackets </> for React / TS
+            BuildSystemKind::React => &[
+                &[(3.6, 3.0), (1.4, 5.5), (3.6, 8.0)],
+                &[(7.4, 3.0), (9.6, 5.5), (7.4, 8.0)],
+                &[(6.2, 2.4), (4.8, 8.6)],
+            ],
+            // Hexagon for Node / JS
+            BuildSystemKind::Node => &[&[
+                (5.5, 1.4),
+                (9.0, 3.4),
+                (9.0, 7.6),
+                (5.5, 9.6),
+                (2.0, 7.6),
+                (2.0, 3.4),
+                (5.5, 1.4),
+            ]],
+            // Flutter wing chevrons
+            BuildSystemKind::Flutter | BuildSystemKind::Dart => &[
+                &[(6.4, 1.6), (2.4, 5.6), (4.2, 7.4)],
+                &[(8.6, 4.4), (4.6, 8.4), (7.8, 9.6)],
+            ],
+            // Rust / Cargo crate diamond
+            BuildSystemKind::Cargo => &[
+                &[(5.5, 1.6), (9.4, 3.8), (5.5, 6.0), (1.6, 3.8), (5.5, 1.6)],
+                &[(1.6, 3.8), (1.6, 7.4), (5.5, 9.6), (9.4, 7.4), (9.4, 3.8)],
+                &[(5.5, 6.0), (5.5, 9.6)],
+            ],
+            // Generic folder glyph
+            BuildSystemKind::Unknown => &[&[
+                (1.6, 3.0),
+                (4.4, 3.0),
+                (5.4, 4.2),
+                (9.4, 4.2),
+                (9.4, 8.6),
+                (1.6, 8.6),
+                (1.6, 3.0),
+            ]],
+        };
+        crate::dock::project_icons::stroke_segments(window, 1.2, color, segs, ox, oy);
+    });
+    div()
+        .w(px(18.0))
+        .h(px(18.0))
+        .flex_none()
+        .rounded(px(5.0))
+        .bg(color.opacity(0.14))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(glyph)
 }

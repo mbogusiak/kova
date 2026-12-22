@@ -3791,18 +3791,22 @@ fn render_grid_toolbar(
     let has_prev = cur_page > 1;
     let has_next = grid.page.has_more || total_pages.is_some_and(|tp| cur_page < tp);
 
-    let page_btn = |id: &'static str, label: &'static str, enabled: bool, target: usize| {
+    let page_btn = |id: &'static str, kind: GridNavIcon, enabled: bool, target: usize| {
         let on_act = Rc::clone(on_action);
+        let color = if enabled {
+            p.text_secondary
+        } else {
+            p.text_muted
+        };
         let mut btn = div()
             .id(id)
             .w(px(22.0))
             .h(px(22.0))
-            .rounded(px(4.0))
+            .rounded(px(5.0))
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(11.5))
-            .text_color(if enabled { p.text } else { p.text_muted });
+            .child(render_grid_nav_icon(kind, color));
         if enabled {
             btn = btn
                 .cursor_pointer()
@@ -3811,9 +3815,9 @@ fn render_grid_toolbar(
                     on_act(DataGridAction::GoToPage(target), window, cx);
                 });
         } else {
-            btn = btn.opacity(0.45);
+            btn = btn.opacity(0.38);
         }
-        btn.child(label)
+        btn
     };
 
     let page_field = {
@@ -3824,7 +3828,7 @@ fn render_grid_toolbar(
             TextInput::new(cur_page.to_string())
         };
         input
-            .render("db-page-input", 46.0, p)
+            .render("db-page-input", 44.0, p)
             .on_click(move |_, window, cx| {
                 on_focus(DataGridAction::FocusPageInput, window, cx);
             })
@@ -3832,31 +3836,42 @@ fn render_grid_toolbar(
 
     let page_label = total_pages.map_or_else(String::new, |tp| format!("of {tp}"));
 
-    let mut page_size_row = div().flex().items_center().gap(px(2.0));
+    let mut page_size_row = div()
+        .h(px(24.0))
+        .p(px(2.0))
+        .rounded(px(6.0))
+        .bg(p.input)
+        .border_1()
+        .border_color(border_subtle)
+        .flex()
+        .items_center()
+        .gap(px(1.0));
     for size in PAGE_SIZE_OPTIONS {
         let selected = grid.page.page_size == size;
         let on_ps = Rc::clone(on_action);
         page_size_row = page_size_row.child(
             div()
                 .id(("db-page-size", size))
-                .px(px(5.0))
-                .h(px(20.0))
+                .px(px(6.0))
+                .h_full()
                 .rounded(px(4.0))
                 .flex()
                 .items_center()
+                .font_family("JetBrains Mono")
                 .text_size(px(10.5))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
                 .cursor_pointer()
                 .bg(if selected {
-                    p.primary.subtle_bg
+                    p.elevated
                 } else {
                     gpui::transparent_black()
                 })
-                .text_color(if selected {
-                    p.primary.subtle_fg
-                } else {
-                    p.text_muted
-                })
-                .hover(|s| s.bg(p.hover))
+                .text_color(if selected { p.text } else { p.text_muted })
+                .hover(|s| s.bg(p.hover).text_color(p.text))
                 .on_click(move |_, window, cx| {
                     on_ps(DataGridAction::ChangePageSize(size), window, cx);
                 })
@@ -3951,32 +3966,65 @@ fn render_grid_toolbar(
     let on_insp = Rc::clone(on_action);
     let on_exp = Rc::clone(on_action);
 
-    let mut dml_group = div().flex().items_center().gap(px(4.0));
+    let toolbar_btn = |id: &'static str, label: &'static str, accent: bool| {
+        div()
+            .id(id)
+            .h(px(24.0))
+            .px(px(8.0))
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(if accent {
+                p.primary.border.opacity(0.45)
+            } else {
+                gpui::transparent_black()
+            })
+            .bg(if accent {
+                p.primary.subtle_bg
+            } else {
+                gpui::transparent_black()
+            })
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(px(11.5))
+            .font_weight(if accent {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if accent {
+                p.primary.subtle_fg
+            } else {
+                p.text_secondary
+            })
+            .cursor_pointer()
+            .hover(move |s| {
+                s.bg(if accent { p.primary.subtle_bg } else { p.hover })
+                    .text_color(p.text)
+            })
+            .child(label)
+    };
+
+    let mut dml_group = div().flex().items_center().gap(px(2.0));
     if editable {
         dml_group = dml_group
             .child(
-                Button::ghost("+ Add", PluginVariant::Muted)
-                    .render("db-add-row", p)
-                    .on_click(move |_, window, cx| {
-                        on_add(DataGridAction::AddRow, window, cx);
-                    }),
+                toolbar_btn("db-add-row", "+ Add", false).on_click(move |_, window, cx| {
+                    on_add(DataGridAction::AddRow, window, cx);
+                }),
             )
             .child(
-                Button::ghost("- Del", PluginVariant::Muted)
-                    .render("db-del-row", p)
-                    .on_click(move |_, window, cx| {
-                        on_del(DataGridAction::DeleteSelectedRows, window, cx);
-                    }),
+                toolbar_btn("db-del-row", "− Del", false).on_click(move |_, window, cx| {
+                    on_del(DataGridAction::DeleteSelectedRows, window, cx);
+                }),
             );
         if pending_count > 0 {
             dml_group = dml_group
-                .child(
-                    Button::new("Preview SQL", PluginVariant::Muted)
-                        .render("db-preview-sql-btn", p)
-                        .on_click(move |_, window, cx| {
-                            on_prev_sql(DataGridAction::TogglePreviewSql, window, cx);
-                        }),
-                )
+                .child(toolbar_btn("db-preview-sql-btn", "SQL", false).on_click(
+                    move |_, window, cx| {
+                        on_prev_sql(DataGridAction::TogglePreviewSql, window, cx);
+                    },
+                ))
                 .child(
                     Button::ghost("Revert", PluginVariant::Warning)
                         .render("db-revert-btn", p)
@@ -3997,8 +4045,8 @@ fn render_grid_toolbar(
     }
 
     let mut export_wrap = div().relative().flex_none().child(
-        Button::new("Export ▾", PluginVariant::Muted)
-            .render("db-export-btn", p)
+        toolbar_btn("db-export-btn", "Export", false)
+            .child(render_grid_nav_icon(GridNavIcon::ChevronDown, p.text_muted))
             .on_click(move |_, window, cx| {
                 on_exp(DataGridAction::ToggleExportMenu, window, cx);
             }),
@@ -4009,10 +4057,10 @@ fn render_grid_toolbar(
 
     div()
         .w_full()
-        .min_h(px(32.0))
+        .min_h(px(34.0))
         .flex_none()
-        .px(px(8.0))
-        .py(px(4.0))
+        .px(px(10.0))
+        .py(px(5.0))
         .bg(surface_island)
         .border_b_1()
         .border_color(border_subtle)
@@ -4028,7 +4076,8 @@ fn render_grid_toolbar(
                 .gap(px(8.0))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .font_family("JetBrains Mono")
+                        .text_size(px(10.5))
                         .text_color(p.text_muted)
                         .child(timing),
                 )
@@ -4044,26 +4093,31 @@ fn render_grid_toolbar(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(3.0))
-                        .child(page_btn("db-page-first", "⟪", has_prev, 1))
+                        .gap(px(2.0))
+                        .child(page_btn("db-page-first", GridNavIcon::First, has_prev, 1))
                         .child(page_btn(
                             "db-page-prev",
-                            "‹",
+                            GridNavIcon::Prev,
                             has_prev,
                             cur_page.saturating_sub(1).max(1),
                         ))
                         .child(page_field)
                         .children((!page_label.is_empty()).then(|| {
                             div()
+                                .px(px(2.0))
                                 .text_size(px(11.0))
                                 .text_color(p.text_muted)
                                 .child(page_label)
                         }))
-                        .child(page_btn("db-page-next", "›", has_next, cur_page + 1))
-                        .children(
-                            total_pages
-                                .map(|last| page_btn("db-page-last", "⟫", cur_page < last, last)),
-                        ),
+                        .child(page_btn(
+                            "db-page-next",
+                            GridNavIcon::Next,
+                            has_next,
+                            cur_page + 1,
+                        ))
+                        .children(total_pages.map(|last| {
+                            page_btn("db-page-last", GridNavIcon::Last, cur_page < last, last)
+                        })),
                 )
                 .child(page_size_row),
         )
@@ -4071,17 +4125,15 @@ fn render_grid_toolbar(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(4.0))
                 .child(filter_box)
-                .child(div().w(px(1.0)).h(px(14.0)).bg(border_subtle))
+                .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(border_subtle))
                 .child(dml_group)
-                .child(
-                    Button::new("Inspect", PluginVariant::Muted)
-                        .render("db-inspect-btn", p)
-                        .on_click(move |_, window, cx| {
-                            on_insp(DataGridAction::ToggleInspector, window, cx);
-                        }),
-                )
+                .child(toolbar_btn("db-inspect-btn", "Inspect", false).on_click(
+                    move |_, window, cx| {
+                        on_insp(DataGridAction::ToggleInspector, window, cx);
+                    },
+                ))
                 .child({
                     let on_send_agent = Rc::clone(on_action);
                     let label = if is_explain {
@@ -4089,14 +4141,40 @@ fn render_grid_toolbar(
                     } else {
                         "Send to Agent"
                     };
-                    Button::new(label, PluginVariant::Accent)
-                        .render("db-send-agent-btn", p)
-                        .on_click(move |_, window, cx| {
-                            on_send_agent(DataGridAction::SendResultToAgent, window, cx);
-                        })
+                    toolbar_btn("db-send-agent-btn", label, true).on_click(move |_, window, cx| {
+                        on_send_agent(DataGridAction::SendResultToAgent, window, cx);
+                    })
                 })
                 .child(export_wrap),
         )
+}
+
+#[derive(Clone, Copy)]
+enum GridNavIcon {
+    First,
+    Prev,
+    Next,
+    Last,
+    ChevronDown,
+}
+
+fn render_grid_nav_icon(kind: GridNavIcon, color: gpui::Hsla) -> AnyElement {
+    crate::dock::project_icons::vector_icon(11.0, 11.0, move |ox, oy, window| {
+        let segs: &[&[(f32, f32)]] = match kind {
+            GridNavIcon::First => &[
+                &[(3.0, 2.5), (3.0, 8.5)],
+                &[(8.0, 2.5), (5.0, 5.5), (8.0, 8.5)],
+            ],
+            GridNavIcon::Prev => &[&[(7.2, 2.5), (4.0, 5.5), (7.2, 8.5)]],
+            GridNavIcon::Next => &[&[(3.8, 2.5), (7.0, 5.5), (3.8, 8.5)]],
+            GridNavIcon::Last => &[
+                &[(3.0, 2.5), (6.0, 5.5), (3.0, 8.5)],
+                &[(8.0, 2.5), (8.0, 8.5)],
+            ],
+            GridNavIcon::ChevronDown => &[&[(2.6, 4.0), (5.5, 7.0), (8.4, 4.0)]],
+        };
+        crate::dock::project_icons::stroke_segments(window, 1.3, color, segs, ox, oy);
+    })
 }
 
 fn render_export_popover(
@@ -4443,7 +4521,6 @@ pub fn render_grid_row(
     let syn_num = hsla_from_rgba(theme.tokens().syntax.number.fg);
     let syn_bool = hsla_from_rgba(theme.tokens().syntax.boolean.fg);
     let syn_prop = hsla_from_rgba(theme.tokens().syntax.property.fg);
-    let syn_const = hsla_from_rgba(theme.tokens().syntax.constant.fg);
 
     let Some(&row_ref) = grid.visible_rows.get(vis_row) else {
         return div().h(px(GRID_ROW_HEIGHT_PX)).into_any_element();
@@ -4454,7 +4531,7 @@ pub fn render_grid_row(
     let row_bg = if is_deleted {
         p.danger.subtle_bg
     } else if vis_row % 2 == 1 {
-        island_bg
+        island_bg.opacity(0.45)
     } else {
         editor_bg
     };
@@ -4549,7 +4626,7 @@ pub fn render_grid_row(
                 DbValue::Bool(_) => (syn_bool, true),
                 DbValue::Int(_) | DbValue::Float(_) | DbValue::Decimal(_) => (syn_num, true),
                 DbValue::Json(_) => (syn_prop, true),
-                DbValue::Timestamp(_) | DbValue::Uuid(_) => (syn_const, true),
+                DbValue::Timestamp(_) | DbValue::Uuid(_) => (p.text_secondary, true),
                 DbValue::Text(_) => (p.text, false),
             };
             (text, fg, mono)

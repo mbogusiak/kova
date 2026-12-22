@@ -1460,7 +1460,20 @@ impl WorkspaceShell {
                         });
                         this.close_add_data_source_modal(cancel_id.copied(), window, cx);
                     }))
-                    .child("✕"),
+                    .child(crate::dock::project_icons::vector_icon(
+                        12.0,
+                        12.0,
+                        move |ox, oy, window| {
+                            crate::dock::project_icons::stroke_segments(
+                                window,
+                                1.35,
+                                cp.text_muted,
+                                &[&[(2.8, 2.8), (9.2, 9.2)], &[(9.2, 2.8), (2.8, 9.2)]],
+                                ox,
+                                oy,
+                            );
+                        },
+                    )),
             );
 
         let mut engine_bar = div()
@@ -1666,7 +1679,7 @@ impl WorkspaceShell {
             .max_h(px(MODAL_MAX_HEIGHT_PX))
             .flex()
             .flex_col()
-            .rounded(px(10.0))
+            .rounded(px(12.0))
             .bg(elevated)
             .border_1()
             .border_color(border_strong)
@@ -1824,45 +1837,66 @@ impl WorkspaceShell {
             .active_project_id
             .clone()
             .or_else(|| modal.scope.project_id().map(str::to_owned));
-        let mut scope_row = div().flex().items_center().gap(px(6.0)).child(
-            Button::new(
-                "Global",
-                if is_global {
-                    PluginVariant::Primary
+        let seg_item = |id: &'static str, label: &'static str, selected: bool| {
+            div()
+                .id(id)
+                .h(px(22.0))
+                .px(px(10.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.5))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
                 } else {
-                    PluginVariant::Muted
-                },
-            )
-            .render("db-scope-global", cp)
-            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                if let Some(m) = this.add_source_modal.as_mut() {
-                    m.set_scope(ConnectionScope::Global);
-                    cx.notify();
-                }
-            })),
-        );
+                    FontWeight::NORMAL
+                })
+                .bg(if selected {
+                    cp.elevated
+                } else {
+                    gpui::transparent_black()
+                })
+                .text_color(if selected { cp.text } else { cp.text_muted })
+                .cursor_pointer()
+                .hover(|s| s.text_color(cp.text))
+                .child(label)
+        };
+        let mut scope_row = div()
+            .h(px(28.0))
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .bg(cp.input)
+            .border_1()
+            .border_color(border_strong)
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .child(
+                seg_item("db-scope-global", "Global", is_global).on_click(cx.listener(
+                    |this, _: &ClickEvent, _window, cx| {
+                        if let Some(m) = this.add_source_modal.as_mut() {
+                            m.set_scope(ConnectionScope::Global);
+                            cx.notify();
+                        }
+                    },
+                )),
+            );
         if let Some(pid) = project_scope_target {
             scope_row = scope_row.child(
-                Button::new(
-                    "Project",
-                    if is_global {
-                        PluginVariant::Muted
-                    } else {
-                        PluginVariant::Primary
+                seg_item("db-scope-project", "Project", !is_global).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _window, cx| {
+                        if let Some(m) = this.add_source_modal.as_mut() {
+                            m.set_scope(ConnectionScope::Project {
+                                project_id: pid.clone(),
+                            });
+                            cx.notify();
+                        }
                     },
-                )
-                .render("db-scope-project", cp)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    if let Some(m) = this.add_source_modal.as_mut() {
-                        m.set_scope(ConnectionScope::Project {
-                            project_id: pid.clone(),
-                        });
-                        cx.notify();
-                    }
-                })),
+                )),
             );
         }
-        form = form.child(field_column("Scope", scope_row, cp));
+        form = form.child(field_column("Scope", div().flex().child(scope_row), cp));
 
         if modal.engine().is_file_based() {
             let file_input = render_text_field_widget(

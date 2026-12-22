@@ -2276,6 +2276,52 @@ fn render_plus_icon(color: Hsla) -> AnyElement {
     })
 }
 
+/// Crisp spark/send-to-agent icon for the narrow Database Explorer header.
+fn render_send_ddl_icon(color: Hsla) -> AnyElement {
+    vector_icon(14.0, 14.0, move |ox, oy, window| {
+        stroke_segments(
+            window,
+            1.3,
+            color,
+            &[&[
+                (7.0, 1.8),
+                (8.4, 5.6),
+                (12.2, 7.0),
+                (8.4, 8.4),
+                (7.0, 12.2),
+                (5.6, 8.4),
+                (1.8, 7.0),
+                (5.6, 5.6),
+                (7.0, 1.8),
+            ]],
+            ox,
+            oy,
+        );
+    })
+}
+
+/// Compacts verbose SQL type names so column names always remain readable in narrow trees.
+fn compact_sql_type(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "timestamp with time zone" => "timestamptz".to_owned(),
+        "timestamp without time zone" => "timestamp".to_owned(),
+        "time with time zone" => "timetz".to_owned(),
+        "time without time zone" => "time".to_owned(),
+        "character varying" => "varchar".to_owned(),
+        "double precision" => "float8".to_owned(),
+        "integer" => "int4".to_owned(),
+        "bigint" => "int8".to_owned(),
+        "smallint" => "int2".to_owned(),
+        "boolean" => "bool".to_owned(),
+        _ if lower.starts_with("character varying(") => {
+            format!("varchar{}", &trimmed["character varying".len()..])
+        }
+        _ => trimmed.to_owned(),
+    }
+}
+
 fn render_refresh_icon(color: Hsla) -> AnyElement {
     vector_icon(14.0, 14.0, move |ox, oy, window| {
         let mut builder = PathBuilder::stroke(px(1.35));
@@ -2642,24 +2688,26 @@ impl WorkspaceShell {
                 .child(render_plus_icon(p.text_secondary)),
         );
         if can_send_ddl {
+            let ddl_color = p.border_focus;
             actions = actions.child(
-                div()
-                    .id("db-btn-send-ddl-agent")
-                    .h(px(20.0))
-                    .px(px(5.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .text_size(px(10.0))
-                    .text_color(p.text_secondary)
-                    .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
+                action_btn("db-btn-send-ddl-agent")
+                    .tooltip(move |_window, cx| {
+                        let theme = cx.global::<KovaTheme>();
+                        let bg = hsla_from_rgba(theme.surfaces().elevated);
+                        let border = hsla_from_rgba(theme.borders().strong);
+                        let fg = hsla_from_rgba(theme.text().primary);
+                        cx.new(|_| FkTooltipView {
+                            bg,
+                            border,
+                            fg,
+                            text: "Send DDL to Agent".to_owned(),
+                        })
+                        .into()
+                    })
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.trigger_send_selected_ddl_to_agent(window, cx);
                     }))
-                    .child("DDL→Agent"),
+                    .child(render_send_ddl_icon(ddl_color)),
             );
         }
         actions
@@ -3052,9 +3100,11 @@ fn render_db_row_content(
         } => {
             inner = inner.child(render_column_icon(icons.column)).child(
                 div()
-                    .min_w(px(0.0))
+                    .flex_1()
+                    .min_w(px(56.0))
                     .overflow_hidden()
                     .whitespace_nowrap()
+                    .text_ellipsis()
                     .font_family(SharedString::from("JetBrains Mono"))
                     .text_color(p.text_primary)
                     .child(node.label.clone()),
@@ -3092,17 +3142,21 @@ fn render_db_row_content(
                 });
                 inner = inner.child(pill);
             }
+            let short_type = compact_sql_type(data_type);
             let type_label = if *nullable {
-                data_type.clone()
+                format!("{short_type}?")
             } else {
-                format!("{data_type} · NN")
+                short_type
             };
             inner.child(
                 div()
-                    .ml_auto()
-                    .flex_none()
+                    .flex_shrink()
+                    .max_w(px(108.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .font_family(SharedString::from("JetBrains Mono"))
-                    .text_size(px(11.0))
+                    .text_size(px(10.5))
                     .text_color(p.text_muted)
                     .child(type_label),
             )

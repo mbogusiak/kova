@@ -501,12 +501,17 @@ pub(crate) struct Palette {
     pub(crate) run_icon: Hsla,
     pub(crate) warning: Hsla,
     pub(crate) error: Hsla,
+    border_strong_rgba: RgbaColor,
     badge_groovy: RgbaColor,
     badge_xml: RgbaColor,
     badge_yaml: RgbaColor,
 }
 
 impl Palette {
+    pub(crate) fn border_strong(self) -> Hsla {
+        hsla_from_rgba(self.border_strong_rgba)
+    }
+
     pub(crate) fn from_theme(theme: &KovaTheme) -> Self {
         Self {
             island: hsla_from_rgba(theme.surfaces().island),
@@ -524,6 +529,7 @@ impl Palette {
             run_icon: hsla_from_rgba(theme.gutter().run_icon),
             warning: hsla_from_rgba(theme.editor().diagnostic_warning),
             error: hsla_from_rgba(theme.editor().diagnostic_error),
+            border_strong_rgba: theme.borders().strong,
             badge_groovy: theme.tokens().syntax.string.fg,
             badge_xml: theme.tokens().syntax.annotation.fg,
             badge_yaml: theme.tokens().syntax.property.fg,
@@ -540,6 +546,35 @@ fn rgb_hex(hex: u32) -> Hsla {
         a: 1.0,
     }
     .into()
+}
+
+fn render_small_close_icon(color: Hsla) -> AnyElement {
+    crate::dock::project_icons::vector_icon(10.0, 10.0, move |ox, oy, window| {
+        crate::dock::project_icons::stroke_segments(
+            window,
+            1.3,
+            color,
+            &[&[(2.2, 2.2), (7.8, 7.8)], &[(7.8, 2.2), (2.2, 7.8)]],
+            ox,
+            oy,
+        );
+    })
+}
+
+fn render_status_branch_icon(color: Hsla) -> AnyElement {
+    crate::dock::project_icons::vector_icon(11.0, 11.0, move |ox, oy, window| {
+        crate::dock::project_icons::stroke_segments(
+            window,
+            1.2,
+            color,
+            &[
+                &[(3.0, 2.2), (3.0, 8.8)],
+                &[(8.0, 3.2), (8.0, 5.4), (3.0, 7.2)],
+            ],
+            ox,
+            oy,
+        );
+    })
 }
 
 struct MarkdownPreviewEntry {
@@ -8753,18 +8788,18 @@ impl WorkspaceShell {
 
     fn island(&self, region: FocusedRegion, p: Palette) -> Div {
         let focused = self.dock_layout.focused == region;
-        let focus_border = self.focus_tiling.density().focus_border_px();
-        let base = div()
+        div()
             .flex()
             .flex_col()
             .overflow_hidden()
             .rounded(px(ISLAND_RADIUS_PX))
-            .bg(p.island);
-        if focused {
-            base.border(px(focus_border)).border_color(p.border_focus)
-        } else {
-            base.border_1().border_color(p.border_island)
-        }
+            .bg(p.island)
+            .border_1()
+            .border_color(if focused {
+                p.border_strong()
+            } else {
+                p.border_island
+            })
     }
 
     fn dock_header(title: &str, detail: String, p: Palette) -> Div {
@@ -9705,13 +9740,13 @@ impl WorkspaceShell {
             .flex_col()
             .overflow_hidden()
             .rounded(px(ISLAND_RADIUS_PX))
-            .bg(editor_bg);
-        let base = if is_active && editor_focused {
-            base.border(px(self.focus_tiling.density().focus_border_px()))
-                .border_color(p.border_focus)
-        } else {
-            base.border_1().border_color(p.border_island)
-        };
+            .bg(editor_bg)
+            .border_1()
+            .border_color(if is_active && editor_focused {
+                p.border_strong()
+            } else {
+                p.border_island
+            });
 
         let Some(pane) = self.panes.get(&pane_id) else {
             return base;
@@ -9815,17 +9850,113 @@ impl WorkspaceShell {
                         .min_h(px(0.0))
                         .child(editor.clone())
                         .into_any_element(),
-                    (None, _, _) => {
-                        placeholder("No open files — pick one in the Project dock (Alt+1).", p)
-                            .into_any_element()
-                    }
+                    (None, _, _) => Self::render_empty_editor_state(p).into_any_element(),
                 }
             };
 
         base.child(tab_bar).children(row2_header).child(content)
     }
 
+    /// Renders a centered, minimalist modern empty canvas with macOS shortcut keycaps.
+    fn render_empty_editor_state(p: Palette) -> Div {
+        let mark_color = p.text_muted.opacity(0.45);
+        let emblem = crate::dock::project_icons::vector_icon(44.0, 44.0, move |ox, oy, window| {
+            crate::dock::project_icons::paint_outlined_rounded_rect(
+                window,
+                (ox, oy),
+                (4.0, 4.0, 36.0, 36.0),
+                10.0,
+                1.5,
+                mark_color,
+            );
+            crate::dock::project_icons::stroke_segments(
+                window,
+                1.8,
+                mark_color,
+                &[
+                    &[(16.0, 14.0), (16.0, 30.0)],
+                    &[(27.5, 14.0), (18.0, 22.0), (27.5, 30.0)],
+                ],
+                ox,
+                oy,
+            );
+        });
+        let shortcut_row = |label: &'static str, keys: &'static [&'static str]| {
+            let mut keycaps = div().flex().items_center().gap(px(4.0));
+            for key in keys {
+                keycaps = keycaps.child(
+                    div()
+                        .min_w(px(20.0))
+                        .h(px(20.0))
+                        .px(px(5.0))
+                        .rounded(px(4.0))
+                        .bg(p.island)
+                        .border_1()
+                        .border_color(p.border_strong())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_family("JetBrains Mono")
+                        .text_size(px(10.5))
+                        .text_color(p.text_secondary)
+                        .child(*key),
+                );
+            }
+            div()
+                .w(px(260.0))
+                .h(px(26.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(p.text_muted)
+                        .child(label),
+                )
+                .child(keycaps)
+        };
+        div()
+            .flex_1()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(18.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(emblem)
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_muted)
+                            .child("Open a file or run a command to start"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(shortcut_row("Search Everywhere", &["⇧", "⇧"]))
+                    .child(shortcut_row("Command Palette", &["⌘", "K"]))
+                    .child(shortcut_row("Project Explorer", &["⌘", "1"]))
+                    .child(shortcut_row("Database Explorer", &["⌘", "6"]))
+                    .child(shortcut_row("New Worktree", &["⌘", "N"])),
+            )
+    }
+
     /// Renders one editor tab: language glyph, title, optional env badge and dirty `●` / close `×` badge.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "renders editor tab icon, env/RO badges, and hover-revealed vector close control"
+    )]
     fn render_tab(
         &self,
         pane_id: PaneId,
@@ -9841,24 +9972,27 @@ impl WorkspaceShell {
                 "tab-{}-{}",
                 pane_id.0, tab_id.0
             )))
+            .group("editor-tab")
             .h_full()
             .flex_none()
-            .px(px(12.0))
+            .px(px(11.0))
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(7.0))
             .text_size(px(12.0))
+            .cursor_pointer()
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.select_tab(pane_id, tab_id, window, cx);
             }));
         el = if is_tab_active {
             el.bg(hsla_from_rgba(cx.global::<KovaTheme>().surfaces().editor))
                 .text_color(p.text_primary)
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .border_b_2()
                 .border_color(p.tab_indicator)
         } else {
-            el.text_color(p.text_muted).hover(|s| s.bg(p.hover))
+            el.text_color(p.text_muted)
+                .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
         };
         if let Some(color) = tab
             .path
@@ -9867,24 +10001,32 @@ impl WorkspaceShell {
         {
             el = el.text_color(color);
         }
-        let badge = div()
+        let close_vector = render_small_close_icon(p.text_muted);
+        let mut badge = div()
             .id(SharedString::from(format!(
                 "tab-close-{}-{}",
                 pane_id.0, tab_id.0
             )))
-            .w(px(12.0))
+            .w(px(16.0))
+            .h(px(16.0))
             .flex()
+            .items_center()
             .justify_center()
-            .rounded(px(3.0))
-            .hover(|s| s.bg(p.hover))
+            .rounded(px(4.0))
+            .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 this.close_tab(pane_id, tab_id, window, cx);
             }));
-        let badge = if tab.is_dirty {
-            badge.text_color(p.tab_indicator).child("●")
+        badge = if tab.is_dirty {
+            badge.child(div().size(px(6.0)).rounded(px(3.0)).bg(p.tab_indicator))
+        } else if is_tab_active {
+            badge.child(close_vector)
         } else {
-            badge.text_color(p.text_muted).child("×")
+            badge
+                .opacity(0.0)
+                .group_hover("editor-tab", |s| s.opacity(1.0))
+                .child(close_vector)
         };
         let ro_badge = tab.is_read_only.then(|| {
             div()
@@ -10324,44 +10466,44 @@ impl WorkspaceShell {
             .child(after.to_owned())
     }
 
-    /// Layout label: `Focus` / `Zen` while Focus Mode hides docks, otherwise the density.
-    fn layout_label(&self) -> &'static str {
+    /// Active focus mode badge (`Focus` / `Zen`), omitted during normal layout.
+    fn active_focus_mode_label(&self) -> Option<&'static str> {
         match self.focus_tiling.focus_variant() {
-            Some(FocusModeVariant::HideDocks) => "Focus",
-            Some(FocusModeVariant::Zen) => "Zen",
-            None => self.focus_tiling.density().label(),
+            Some(FocusModeVariant::HideDocks) => Some("Focus"),
+            Some(FocusModeVariant::Zen) => Some("Zen"),
+            None => None,
         }
     }
 
-    /// Renders the Vim mode pill (`NORMAL` / `INSERT` / `VISUAL` / `COMMAND`, `EDIT` when off).
-    fn vim_pill(status: &StatusBarState) -> Div {
+    /// Renders the Vim mode pill only when Vim mode is active (`NORMAL` / `INSERT` / `VISUAL` / `COMMAND`).
+    fn vim_pill(status: &StatusBarState) -> Option<Div> {
+        if status.vim_mode == VimModeBadge::Off {
+            return None;
+        }
         let (bg, border, fg) = status.vim_mode.variant().colors_rgb();
-        let vim_label = if status.vim_mode == VimModeBadge::Off {
-            "EDIT"
-        } else {
-            status.vim_mode.label()
-        };
-        div()
-            .h(px(18.0))
-            .px(px(8.0))
-            .flex()
-            .items_center()
-            .rounded(px(4.0))
-            .bg(rgb_hex(bg))
-            .border_1()
-            .border_color(rgb_hex(border))
-            .text_size(px(10.0))
-            .font_weight(FontWeight::BOLD)
-            .text_color(rgb_hex(fg))
-            .child(vim_label)
+        Some(
+            div()
+                .h(px(18.0))
+                .px(px(7.0))
+                .flex()
+                .items_center()
+                .rounded(px(4.0))
+                .bg(rgb_hex(bg))
+                .border_1()
+                .border_color(rgb_hex(border))
+                .text_size(px(10.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb_hex(fg))
+                .child(status.vim_mode.label()),
+        )
     }
 
-    /// Left part of the 26 px status bar: Vim pill, physical worktree path with non-alarming
-    /// accent indicator, Git branch, `Pull main` action, active file, and file-save status.
+    /// Left part of the sleek status bar: optional Vim pill, worktree path accent,
+    /// Git branch, borderless `Pull` action, active file, and non-idle notices.
     fn render_status_left(
         &self,
         status: &StatusBarState,
-        vim_pill: Div,
+        vim_pill: Option<Div>,
         p: Palette,
         cx: &Context<'_, Self>,
     ) -> Div {
@@ -10369,10 +10511,10 @@ impl WorkspaceShell {
             .flex()
             .flex_nowrap()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .min_w(px(0.0))
             .overflow_hidden()
-            .child(vim_pill);
+            .children(vim_pill);
         if let Some(line) = &self.ex_line {
             return left.child(Self::render_ex_line(line, p, cx));
         }
@@ -10388,7 +10530,6 @@ impl WorkspaceShell {
             .map(|(kind, text)| div().text_color(kind_color(kind)).child(text));
         let theme = cx.global::<KovaTheme>();
         let worktree_indicator = theme.worktree_indicator(status.worktree_slot.to_theme_slot());
-        let text_informational = hsla_from_rgba(theme.text().informational);
         let worktree_path_el = status.format_worktree_path().map(|path_label| {
             div()
                 .id("statusbar-worktree-path")
@@ -10398,89 +10539,88 @@ impl WorkspaceShell {
                 .border_l(px(f32::from(worktree_indicator.width_px)))
                 .border_color(hsla_from_rgba(worktree_indicator.color))
                 .rounded(px(2.0))
-                .text_color(p.text_secondary)
+                .text_color(p.text_muted)
                 .font_family("JetBrains Mono")
                 .child(path_label)
         });
         let pull_label = status.pull_main_state.button_label();
+        let file_save_label = status.format_file_save_label();
+        let show_file_save = !matches!(doc_status_kind, StatusKind::Info)
+            || (!file_save_label.is_empty() && !file_save_label.ends_with("Ready"));
+        let active_file_el = (!status.active_file.is_empty() && status.active_file != "No file")
+            .then(|| {
+                div()
+                    .px(px(4.0))
+                    .text_color(p.text_secondary)
+                    .child(status.active_file.clone())
+            });
+        let branch_icon = render_status_branch_icon(p.text_muted);
         left.children(worktree_path_el)
             .child(
                 div()
                     .id("statusbar-git-branch")
-                    .px(px(4.0))
-                    .py(px(1.0))
-                    .rounded(px(2.0))
+                    .h(px(20.0))
+                    .px(px(6.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
                     .text_color(p.text_secondary)
                     .cursor_pointer()
-                    .hover(|style| style.bg(p.hover).text_color(p.text_primary))
+                    .hover(move |style| style.bg(p.hover).text_color(p.text_primary))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.toggle_branches_popup(window, cx);
                     }))
-                    .child(format!("git: {}", status.git_branch)),
+                    .child(branch_icon)
+                    .child(status.git_branch.clone()),
             )
             .child(
                 div()
                     .id("statusbar-pull-main")
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(3.0))
-                    .border_1()
-                    .border_color(p.border_island)
-                    .text_color(p.text_secondary)
+                    .h(px(20.0))
+                    .px(px(6.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .text_color(p.text_muted)
                     .cursor_pointer()
-                    .hover(|style| style.bg(p.hover).text_color(p.text_primary))
+                    .hover(move |style| style.bg(p.hover).text_color(p.text_primary))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.pull_main_from_status_bar(cx);
                     }))
                     .child(pull_label),
             )
-            .child(
-                div()
-                    .text_color(p.text_primary)
-                    .child(status.active_file.clone()),
-            )
-            .child(
-                div()
-                    .text_color(text_informational)
-                    .child(self.status_focus_label(status.focused_region)),
-            )
-            .child(
+            .children(active_file_el)
+            .children(show_file_save.then(|| {
                 div()
                     .id("statusbar-file-save")
+                    .px(px(4.0))
                     .text_color(kind_color(doc_status_kind))
-                    .child(status.format_file_save_label()),
-            )
+                    .child(file_save_label)
+            }))
             .children(config_notice)
     }
 
-    const fn status_focus_label(&self, region: FocusedRegion) -> &'static str {
-        if matches!(region, FocusedRegion::ProjectDock) {
-            match self.dock_layout.left_open {
-                Some(DockToolId::Database) => "Focus: Database",
-                Some(DockToolId::Commit) => "Focus: Git",
-                Some(DockToolId::BuildTools) => "Focus: Maven / Gradle",
-                _ => region.label(),
-            }
-        } else {
-            region.label()
-        }
-    }
-
-    /// Renders a compact coloured pill for status-bar lifecycle indicators (`Port`, `LSP`).
-    fn status_pill(id: &'static str, label: String, variant: BadgeVariant) -> Stateful<Div> {
-        let (bg, border, fg) = variant.colors_rgb();
+    /// Renders a subtle flat status indicator with a colored dot (only shown when active).
+    fn status_dot_item(
+        id: &'static str,
+        label: String,
+        variant: BadgeVariant,
+        p: Palette,
+    ) -> Stateful<Div> {
+        let (_, _, fg) = variant.colors_rgb();
         div()
             .id(id)
-            .h(px(18.0))
+            .h(px(20.0))
             .px(px(6.0))
             .flex()
             .items_center()
-            .rounded(px(3.0))
-            .bg(rgb_hex(bg))
-            .border_1()
-            .border_color(rgb_hex(border))
-            .text_size(px(10.0))
-            .text_color(rgb_hex(fg))
+            .gap(px(5.0))
+            .rounded(px(4.0))
+            .text_size(px(11.0))
+            .text_color(p.text_secondary)
+            .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
+            .child(div().size(px(6.0)).rounded(px(3.0)).bg(rgb_hex(fg)))
             .child(label)
     }
 
@@ -10490,96 +10630,90 @@ impl WorkspaceShell {
         p: Palette,
         cx: &Context<'_, Self>,
     ) -> Div {
-        let fps_color = if status.vim_mode.variant() == BadgeVariant::Accent {
-            p.tab_indicator
-        } else {
-            p.run_icon
-        };
-        let start_color = match self.metrics.cold_start_within_budget {
-            Some(true) => p.run_icon,
-            Some(false) => p.warning,
-            None => p.text_muted,
-        };
-        let port_pill = Self::status_pill(
-            "statusbar-port",
-            status.format_port_label(),
-            status.port_state.badge_variant(),
-        )
-        .cursor_pointer()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                this.ports_popover_open = !this.ports_popover_open;
-                if !this.ports_popover_open {
-                    this.ports_popover_bounds.set(None);
-                }
-                cx.stop_propagation();
-                cx.notify();
-            }),
-        );
-        let lsp_pill = Self::status_pill(
-            "statusbar-lsp",
-            status.format_lsp_label(),
-            status.lsp_status.state.badge_variant(),
-        );
-        let ram_sleeping_label = status.format_ram_and_sleeping_label();
+        let port_item = (!matches!(status.port_state, StatusBarPortState::None)).then(|| {
+            Self::status_dot_item(
+                "statusbar-port",
+                status.format_port_label(),
+                status.port_state.badge_variant(),
+                p,
+            )
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.ports_popover_open = !this.ports_popover_open;
+                    if !this.ports_popover_open {
+                        this.ports_popover_bounds.set(None);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+        });
+        let lsp_item =
+            (!matches!(status.lsp_status.state, crate::LspStatusIndicator::None)).then(|| {
+                Self::status_dot_item(
+                    "statusbar-lsp",
+                    status.format_lsp_label(),
+                    status.lsp_status.state.badge_variant(),
+                    p,
+                )
+            });
+        let focus_badge = self.active_focus_mode_label().map(|label| {
+            div()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(p.active)
+                .text_size(px(10.5))
+                .text_color(p.text_primary)
+                .child(label)
+        });
+        let vim_seq = (!status.vim_sequence.is_empty()).then(|| {
+            div()
+                .font_family("JetBrains Mono")
+                .text_color(p.text_secondary)
+                .child(status.vim_sequence.clone())
+        });
 
         div()
             .flex()
             .flex_nowrap()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .flex_none()
+            .children(vim_seq)
+            .children(port_item)
+            .children(lsp_item)
+            .children(focus_badge)
             .child(
                 div()
+                    .font_family("JetBrains Mono")
+                    .text_size(px(10.5))
                     .text_color(p.text_secondary)
-                    .child(status.vim_sequence.clone()),
+                    .child(status.format_cursor_position()),
             )
-            .child(port_pill)
-            .child(lsp_pill)
             .child(
                 div()
-                    .id("statusbar-ram-sleeping")
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(p.hover)
                     .text_color(p.text_muted)
-                    .child(ram_sleeping_label),
+                    .child(status.language_label.clone()),
             )
             .child(
                 div()
                     .id("statusbar-config-toml")
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(3.0))
-                    .border_1()
-                    .border_color(p.border_island)
-                    .text_color(p.text_secondary)
+                    .h(px(20.0))
+                    .px(px(6.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .text_color(p.text_muted)
                     .cursor_pointer()
-                    .hover(|style| style.bg(p.hover).text_color(p.text_primary))
+                    .hover(move |style| style.bg(p.hover).text_color(p.text_primary))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.open_config_toml_from_status_bar(window, cx);
                     }))
                     .child("config.toml"),
             )
-            .child(div().text_color(p.text_muted).child(self.layout_label()))
-            .child(
-                div()
-                    .text_color(p.text_primary)
-                    .child(status.format_cursor_position()),
-            )
-            .child(
-                div()
-                    .text_color(p.text_secondary)
-                    .child(status.language_label.clone()),
-            )
-            .child(
-                div()
-                    .text_color(start_color)
-                    .child(self.metrics.format_start_label()),
-            )
-            .child(div().text_color(fps_color).child(status.fps_label.clone()))
     }
 
     fn render_statusbar(&self, p: Palette, cx: &Context<'_, Self>) -> Div {
@@ -10590,15 +10724,15 @@ impl WorkspaceShell {
             .h(px(STATUSBAR_HEIGHT_PX))
             .w_full()
             .flex_none()
-            .px(px(8.0))
+            .px(px(10.0))
             .flex()
             .flex_nowrap()
             .items_center()
             .justify_between()
             .overflow_hidden()
             .rounded(px(STATUSBAR_RADIUS_PX))
-            .border_1()
-            .border_color(p.border_island)
+            .border_t_1()
+            .border_color(p.border_subtle)
             .bg(hsla_from_rgba(
                 cx.global::<KovaTheme>().surfaces().statusbar,
             ))

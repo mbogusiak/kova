@@ -2059,27 +2059,42 @@ impl WorkspaceShell {
             .child(div().w(px(2.0)).h(px(16.0)).bg(p.text_primary))
             .child(after.to_owned());
         let card = div()
-            .w(px(380.0))
-            .p(px(14.0))
+            .w(px(400.0))
+            .p(px(16.0))
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .rounded(px(8.0))
+            .gap(px(12.0))
+            .rounded(px(12.0))
             .bg(hsla_from_rgba(theme.surfaces().elevated))
             .border_1()
-            .border_color(p.border_subtle)
+            .border_color(p.border_strong())
             .shadow_lg()
-            .child(prompt.title())
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child(prompt.title()),
+            )
             .child(input)
             .child(
                 div()
                     .flex()
                     .justify_end()
-                    .gap(px(12.0))
+                    .items_center()
+                    .gap(px(8.0))
                     .child(
                         div()
                             .id("git-prompt-cancel")
+                            .h(px(28.0))
+                            .px(px(12.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.0))
+                            .text_color(p.text_secondary)
                             .cursor_pointer()
+                            .hover(move |s| s.bg(p.hover).text_color(p.text_primary))
                             .child("Cancel")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.git_context_prompt = None;
@@ -2089,8 +2104,18 @@ impl WorkspaceShell {
                     .child(
                         div()
                             .id("git-prompt-confirm")
+                            .h(px(28.0))
+                            .px(px(14.0))
+                            .rounded(px(6.0))
+                            .bg(p.tab_indicator)
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(hsla_from_rgba(theme.text().inverse))
                             .cursor_pointer()
-                            .child("OK")
+                            .hover(|s| s.opacity(0.9))
+                            .child("Confirm")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit_git_prompt(window, cx);
                             })),
@@ -2101,6 +2126,7 @@ impl WorkspaceShell {
                 .id("git-context-prompt")
                 .absolute()
                 .inset_0()
+                .bg(hsla_from_rgba(theme.surfaces().overlay))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -3180,7 +3206,7 @@ impl WorkspaceShell {
             .p(px(CONTEXT_MENU_PADDING_PX))
             .flex()
             .flex_col()
-            .rounded(px(8.0))
+            .rounded(px(10.0))
             .bg(elevated)
             .border_1()
             .border_color(border_strong)
@@ -3226,7 +3252,12 @@ impl WorkspaceShell {
                     } else {
                         p.text_muted
                     };
-                    let icon_color = if *enabled { p.run_icon } else { p.text_muted };
+                    let run_icon_color = if *enabled { p.run_icon } else { p.text_muted };
+                    let git_icon_color = if *enabled {
+                        p.text_secondary
+                    } else {
+                        p.text_muted
+                    };
                     let icon_slot = match icon {
                         ContextMenuIcon::Run => div()
                             .w(px(16.0))
@@ -3235,7 +3266,7 @@ impl WorkspaceShell {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(render_run_play_icon(icon_color)),
+                            .child(render_run_play_icon(run_icon_color)),
                         ContextMenuIcon::Debug => div()
                             .w(px(16.0))
                             .h(px(16.0))
@@ -3243,7 +3274,7 @@ impl WorkspaceShell {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(render_tool_icon(DockToolId::Debug, icon_color)),
+                            .child(render_tool_icon(DockToolId::Debug, run_icon_color)),
                         ContextMenuIcon::Git => div()
                             .w(px(16.0))
                             .h(px(16.0))
@@ -3251,9 +3282,7 @@ impl WorkspaceShell {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(13.0))
-                            .text_color(icon_color)
-                            .child(git_icon_for_action(action)),
+                            .child(render_git_menu_icon(action, git_icon_color)),
                         ContextMenuIcon::None => div().w(px(16.0)).h(px(16.0)).flex_none(),
                     };
 
@@ -3261,8 +3290,8 @@ impl WorkspaceShell {
                         .id((card_id, idx))
                         .h(px(CONTEXT_MENU_ROW_HEIGHT_PX))
                         .w_full()
-                        .px(px(8.0))
-                        .rounded(px(5.0))
+                        .px(px(9.0))
+                        .rounded(px(6.0))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -3318,7 +3347,8 @@ impl WorkspaceShell {
                         row = row.child(
                             div()
                                 .flex_none()
-                                .text_size(px(11.0))
+                                .font_family("JetBrains Mono")
+                                .text_size(px(10.5))
                                 .text_color(p.text_muted)
                                 .whitespace_nowrap()
                                 .child(*sc),
@@ -3333,32 +3363,106 @@ impl WorkspaceShell {
     }
 }
 
-fn git_icon_for_action(action: &ContextMenuAction) -> &'static str {
-    match action {
+/// Crisp 13×13 vector icons for Git context submenu items (replaces inconsistent Unicode glyphs).
+fn render_git_menu_icon(action: &ContextMenuAction, color: gpui::Hsla) -> gpui::AnyElement {
+    enum GitGlyph {
+        Plus,
+        History,
+        ArrowUpRight,
+        ArrowDownLeft,
+        ArrowDown,
+        Undo,
+        Branch,
+        Merge,
+        Rebase,
+        Diff,
+    }
+    let glyph = match action {
         ContextMenuAction::Git(
             GitContextCommand::Add | GitContextCommand::NewBranch | GitContextCommand::NewTag,
             _,
-        ) => "+",
+        ) => GitGlyph::Plus,
         ContextMenuAction::Git(
             GitContextCommand::ShowHistory | GitContextCommand::ShowSelectionHistory,
             _,
-        ) => "◷",
+        ) => GitGlyph::History,
         ContextMenuAction::Git(
             GitContextCommand::Push
             | GitContextCommand::OpenOnRemote
             | GitContextCommand::ShowRemotes,
             _,
-        ) => "↗",
-        ContextMenuAction::Git(GitContextCommand::Pull, _) => "↙",
-        ContextMenuAction::Git(GitContextCommand::Fetch, _) => "↓",
+        ) => GitGlyph::ArrowUpRight,
+        ContextMenuAction::Git(GitContextCommand::Pull, _) => GitGlyph::ArrowDownLeft,
+        ContextMenuAction::Git(GitContextCommand::Fetch, _) => GitGlyph::ArrowDown,
         ContextMenuAction::Git(GitContextCommand::Rollback | GitContextCommand::ResetHead, _) => {
-            "↶"
+            GitGlyph::Undo
         }
-        ContextMenuAction::Git(GitContextCommand::Branches, _) => "⑂",
-        ContextMenuAction::Git(GitContextCommand::Merge, _) => "⋔",
-        ContextMenuAction::Git(GitContextCommand::Rebase, _) => "⇡",
-        _ => "⌁",
-    }
+        ContextMenuAction::Git(GitContextCommand::Branches, _) => GitGlyph::Branch,
+        ContextMenuAction::Git(GitContextCommand::Merge, _) => GitGlyph::Merge,
+        ContextMenuAction::Git(GitContextCommand::Rebase, _) => GitGlyph::Rebase,
+        _ => GitGlyph::Diff,
+    };
+    crate::dock::project_icons::vector_icon(13.0, 13.0, move |ox, oy, window| {
+        let segs: &[&[(f32, f32)]] = match glyph {
+            GitGlyph::Plus => &[&[(6.5, 2.5), (6.5, 10.5)], &[(2.5, 6.5), (10.5, 6.5)]],
+            GitGlyph::History => &[
+                &[(6.5, 3.2), (6.5, 6.8), (9.2, 8.2)],
+                &[
+                    (2.2, 6.5),
+                    (3.4, 3.4),
+                    (6.5, 2.2),
+                    (9.6, 3.4),
+                    (10.8, 6.5),
+                    (9.6, 9.6),
+                    (6.5, 10.8),
+                    (3.4, 9.6),
+                ],
+            ],
+            GitGlyph::ArrowUpRight => &[
+                &[(3.2, 9.8), (9.8, 3.2)],
+                &[(5.0, 3.2), (9.8, 3.2), (9.8, 8.0)],
+            ],
+            GitGlyph::ArrowDownLeft => &[
+                &[(9.8, 3.2), (3.2, 9.8)],
+                &[(3.2, 5.0), (3.2, 9.8), (8.0, 9.8)],
+            ],
+            GitGlyph::ArrowDown => &[
+                &[(6.5, 2.4), (6.5, 10.0)],
+                &[(3.4, 7.0), (6.5, 10.2), (9.6, 7.0)],
+            ],
+            GitGlyph::Undo => &[
+                &[(4.8, 3.0), (2.4, 5.2), (4.8, 7.4)],
+                &[
+                    (2.8, 5.2),
+                    (8.6, 5.2),
+                    (10.2, 6.8),
+                    (10.2, 8.4),
+                    (8.6, 10.0),
+                    (5.0, 10.0),
+                ],
+            ],
+            GitGlyph::Branch => &[
+                &[(3.6, 2.4), (3.6, 10.6)],
+                &[(9.4, 3.4), (9.4, 5.8), (3.6, 8.4)],
+            ],
+            GitGlyph::Merge => &[
+                &[(3.6, 2.4), (3.6, 10.6)],
+                &[(9.4, 10.6), (9.4, 7.6), (3.6, 4.6)],
+            ],
+            GitGlyph::Rebase => &[
+                &[(6.5, 10.6), (6.5, 2.8)],
+                &[(3.6, 5.6), (6.5, 2.6), (9.4, 5.6)],
+                &[(3.0, 10.6), (10.0, 10.6)],
+            ],
+            GitGlyph::Diff => &[
+                &[(2.4, 4.6), (10.2, 4.6)],
+                &[(7.8, 2.4), (10.2, 4.6), (7.8, 6.8)],
+                &[(10.6, 8.8), (2.8, 8.8)],
+                &[(5.2, 6.6), (2.8, 8.8), (5.2, 11.0)],
+            ],
+        };
+        crate::dock::project_icons::stroke_segments(window, 1.2, color, segs, ox, oy);
+    })
 }
 
 fn resolve_file_test_targets_on_disk(
