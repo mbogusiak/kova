@@ -655,7 +655,7 @@ impl BranchesPopup {
         }
     }
 
-    /// Returns the index of the currently active repository in [`Self::workspace_repos`].
+    /// Returns the index of the currently active repository in the discovered workspace repos.
     #[must_use]
     pub const fn active_repo_index(&self) -> usize {
         self.active_repo_index

@@ -333,7 +333,7 @@ impl WorktreeUiCoordinator {
     /// returning its [`ProjectId`] and any cached [`WorktreeBarSnapshot`] for instant UI switching
     /// (`KOVA-137`).
     ///
-    /// Callers follow up with [`spawn_worktree_bar_refresh`] on a background worker thread.
+    /// Callers follow up with `spawn_worktree_bar_refresh` on a background worker thread.
     ///
     /// # Errors
     /// Returns [`ProjectError`] when `root` cannot be canonicalized or registered.
