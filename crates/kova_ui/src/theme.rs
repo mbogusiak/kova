@@ -233,16 +233,16 @@ mod tests {
     fn converts_opaque_and_translucent_colors_without_loss() {
         let theme = KovaTheme::islands_dark();
         let canvas = theme.surfaces().canvas;
-        assert_eq!(canvas, RgbaColor::rgb(0x11, 0x12, 0x15));
+        assert_eq!(canvas, RgbaColor::rgb(0x0E, 0x10, 0x14));
 
         let gpui_canvas = rgba_to_gpui(canvas);
-        assert_close(gpui_canvas.r, 17.0 / 255.0);
-        assert_close(gpui_canvas.g, 18.0 / 255.0);
-        assert_close(gpui_canvas.b, 21.0 / 255.0);
+        assert_close(gpui_canvas.r, 14.0 / 255.0);
+        assert_close(gpui_canvas.g, 16.0 / 255.0);
+        assert_close(gpui_canvas.b, 20.0 / 255.0);
         assert_close(gpui_canvas.a, 1.0);
 
         let editor = theme.surfaces().editor;
-        assert_eq!(editor, RgbaColor::rgb(0x1E, 0x1F, 0x22));
+        assert_eq!(editor, RgbaColor::rgb(0x1A, 0x1C, 0x22));
         let hsla_editor = hsla_from_rgba(editor);
         let roundtrip_editor = gpui::Rgba::from(hsla_editor);
         assert_close(roundtrip_editor.r, f32::from(editor.r) / 255.0);
@@ -251,7 +251,7 @@ mod tests {
         assert_close(roundtrip_editor.a, 1.0);
 
         let overlay = theme.surfaces().overlay;
-        assert_eq!(overlay, RgbaColor::rgba(0x09, 0x0C, 0x12, 0xCC));
+        assert_eq!(overlay, RgbaColor::rgba(0x07, 0x08, 0x0B, 0xCC));
         let hsla_overlay = hsla_from_rgba(overlay);
         assert_close(hsla_overlay.a, 204.0 / 255.0);
         let roundtrip_overlay = gpui::Rgba::from(hsla_overlay);

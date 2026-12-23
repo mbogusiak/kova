@@ -23,7 +23,7 @@ members = [
 exclude = ["vendor/xattr"]      # Załatany crate zewnętrzny (patrz [patch.crates-io]), nie członek workspace
 
 [workspace.package]
-version      = "0.1.10"
+version      = "0.1.11"
 edition      = "2024"
 rust-version = "1.85"
 authors      = ["Kova Contributors"]

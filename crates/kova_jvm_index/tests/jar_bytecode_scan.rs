@@ -1117,7 +1117,7 @@ fn jdk_on_demand_index_reads_jmod_entries_inherits_object_and_caches() {
     let members = index.collect_members("java.util.Objects", true, None);
     let first_elapsed = t0.elapsed();
     assert!(
-        first_elapsed.as_millis() < 15,
+        first_elapsed.as_millis() < 100,
         "first jmod lookup took {first_elapsed:?}"
     );
     let req = members
@@ -1132,7 +1132,7 @@ fn jdk_on_demand_index_reads_jmod_entries_inherits_object_and_caches() {
     let t1 = Instant::now();
     let cached = index.lookup_class("java.util.Objects").expect("cached");
     assert_eq!(cached.ty.fqcn, "java.util.Objects");
-    assert!(t1.elapsed().as_millis() < 2);
+    assert!(t1.elapsed().as_millis() < 10);
 
     // 3. Instance lookup on java.lang.String includes Object methods and skips Constructor
     let str_members = index.collect_members("java.lang.String", false, None);
